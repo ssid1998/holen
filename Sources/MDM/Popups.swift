@@ -1,0 +1,160 @@
+import AppKit
+import MDMCore
+import SwiftUI
+
+/// IDM's three pop-ups: "Download File Info" before a download, a progress window while it runs,
+/// and "Download complete" at the end. They are AppKit windows so the local server can open them
+/// even when the main window is closed.
+@MainActor @Observable
+final class Popups {
+    @ObservationIgnored let manager: DownloadManager
+    @ObservationIgnored private var windows: [String: NSWindow] = [:]
+
+    static let askBeforeDownloadKey = "showDownloadFileInfo"
+    static let showProgressKey = "showProgressWindow"
+    static let showCompleteKey = "showDownloadComplete"
+
+    init(manager: DownloadManager) {
+        self.manager = manager
+        UserDefaults.standard.register(defaults: [Self.askBeforeDownloadKey: true, Self.showProgressKey: false, Self.showCompleteKey: true])
+    }
+
+    func confirm(_ request: IncomingDownload) {
+        let draft = DownloadDraft(request: request, directory: manager.downloadDirectory)
+        guard UserDefaults.standard.bool(forKey: Self.askBeforeDownloadKey) else {
+            Task { await draft.load(using: manager); start(draft, now: true) }
+            return
+        }
+        let key = "confirm-\(UUID().uuidString)"
+        present(key: key, title: "Download File Info", resizable: false, floating: true) {
+            DownloadInfoView(draft: draft) { [weak self] now in
+                self?.close(key)
+                self?.start(draft, now: now)
+            } cancel: { [weak self] in
+                self?.close(key)
+            }
+            .environment(self.manager)
+        }
+    }
+
+    /// "Start Download" and "Download Later" both land here.
+    func start(_ draft: DownloadDraft, now: Bool) {
+        let note = draft.note.isEmpty ? nil : draft.note
+        let download: Download
+        switch draft.request {
+        case .direct(let url, let referrer, _, let headers):
+            download = manager.add(url: url, referrer: referrer, fileName: draft.fileName, headers: headers,
+                                   directory: draft.directory, note: note, start: now)
+        case .media(let page, let optionID, _):
+            download = manager.addMedia(page: page, optionID: optionID, fileName: draft.fileName,
+                                        directory: draft.directory, note: note, start: now)
+        }
+        if now, UserDefaults.standard.bool(forKey: Self.showProgressKey) { showProgress(download.id) }
+    }
+
+    func showProgress(_ id: UUID) {
+        let key = "progress-\(id.uuidString)"
+        if let window = windows[key] { return focus(window) }
+        present(key: key, title: "MDM", resizable: false) {
+            DownloadProgressView(id: id) { [weak self] title in
+                self?.windows[key]?.title = title
+            } close: { [weak self] in
+                self?.close(key)
+            }
+            .environment(self.manager)
+        }
+    }
+
+    func finished(_ download: Download) {
+        close("progress-\(download.id.uuidString)")
+        guard UserDefaults.standard.bool(forKey: Self.showCompleteKey) else { return }
+        let key = "complete-\(download.id.uuidString)"
+        present(key: key, title: "Download complete", resizable: false, floating: true) {
+            DownloadCompleteView(download: download) { [weak self] in self?.close(key) }
+        }
+    }
+
+    /// Dialogs that need an answer float above other apps: macOS no longer lets a background app
+    /// bring itself to the front, so a normal window would open behind the browser.
+    private func present(key: String, title: String, resizable: Bool, floating: Bool = false, @ViewBuilder content: () -> some View) {
+        let host = NSHostingController(rootView: content().preferredColorScheme(.light))
+        host.sizingOptions = .preferredContentSize
+        let window = NSWindow(contentViewController: host)
+        window.title = title
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.center()
+        if floating {
+            // Above every normal window, on whichever desktop is showing, including over full-screen apps.
+            window.level = .modalPanel
+            window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        }
+        windows[key] = window
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.windows[key] = nil }
+        }
+        focus(window)
+    }
+
+    private func focus(_ window: NSWindow) {
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+    }
+
+    private func close(_ key: String) {
+        windows.removeValue(forKey: key)?.close()
+    }
+}
+
+/// What the "Download File Info" dialog edits before the download exists.
+@MainActor @Observable
+final class DownloadDraft {
+    let request: IncomingDownload
+    var directory: URL
+    var fileName = ""
+    var note = ""
+    var sizeText = ""
+    var quality = ""
+    var loading = true
+    var problem: String?
+
+    init(request: IncomingDownload, directory: URL) {
+        self.request = request
+        self.directory = directory
+    }
+
+    var address: URL {
+        switch request {
+        case .direct(let url, _, _, _): url
+        case .media(let page, _, _): page
+        }
+    }
+
+    /// Fills in the name and size: from MDM's cached yt-dlp lookup for videos, from one tiny request for files.
+    func load(using manager: DownloadManager) async {
+        defer { loading = false }
+        switch request {
+        case .direct(let url, _, let suggested, let headers):
+            fileName = suggested.flatMap { $0.isEmpty ? nil : MediaCatalog.sanitize($0) } ?? DownloadManager.fileName(from: url)
+            if let size = await RemoteFile.size(of: url, headers: headers) {
+                sizeText = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+            }
+        case .media(let page, let optionID, let title):
+            do {
+                let catalog = try await manager.media.catalog(for: page)
+                let option = catalog.options.first { $0.id == optionID }
+                quality = option?.label ?? ""
+                sizeText = option?.detail ?? ""
+                fileName = catalog.resolve(optionID: optionID)?.fileName ?? MediaCatalog.sanitize(catalog.info.title)
+                if let title, !title.isEmpty {
+                    fileName = MediaCatalog.sanitize(title) + "." + ((fileName as NSString).pathExtension.isEmpty ? "mp4" : (fileName as NSString).pathExtension)
+                }
+            } catch {
+                problem = error.localizedDescription
+                fileName = page.host ?? "video"
+            }
+        }
+    }
+}

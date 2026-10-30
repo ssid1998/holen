@@ -1,0 +1,235 @@
+import Foundation
+
+public enum MediaError: LocalizedError {
+    case ytDlpUnavailable(String)
+    case extractionFailed(String)
+    case unknownOption
+
+    public var errorDescription: String? {
+        switch self {
+        case .ytDlpUnavailable(let reason): "Could not set up yt-dlp: \(reason)"
+        case .extractionFailed(let reason) where reason.contains("confirm you’re not a bot") || reason.contains("confirm you're not a bot"):
+            "YouTube wants to confirm you're not a bot. Sign in to YouTube in your browser, then try again."
+        case .extractionFailed(let reason) where reason.hasPrefix("Unsupported URL") || reason.contains("Unsupported URL:"):
+            "MDM can't find a downloadable video on this page"
+        case .extractionFailed(let reason) where reason.contains("CERTIFICATE_VERIFY_FAILED"):
+            "This site's security certificate isn't trusted by macOS, so MDM won't download from it"
+        case .extractionFailed(let reason):
+            // yt-dlp appends a bug-report plea to many errors; it means nothing to MDM's user.
+            reason.components(separatedBy: "; please report this issue")[0]
+        case .unknownOption: "That quality is no longer available"
+        }
+    }
+}
+
+/// Runs yt-dlp to read a video page. MDM keeps its own self-updating copy of yt-dlp,
+/// because YouTube breaks old versions within weeks. It uses the folder build: the single-file build
+/// unpacks itself on every run, and macOS re-scans those fresh files, which cost about 9 s per probe.
+public actor MediaResolver {
+    private static let releaseURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos.zip")!
+    private static let updateInterval: TimeInterval = 3 * 24 * 3600
+    private static let cacheLifetime: TimeInterval = 15 * 60
+    private static let searchPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+
+    private let installDirectory: URL
+    private var binary: URL { installDirectory.appendingPathComponent("yt-dlp_macos") }
+    private var cache: [URL: (date: Date, catalog: MediaCatalog)] = [:]
+    private var install: Task<Void, Error>?
+    private let cookieDirectory: URL
+    private let trustFile: URL
+    private var trustWritten = false
+    private var cookieJars: [URL: URL] = [:]
+    private var referers: [URL: String] = [:]
+
+    public init(supportDirectory: URL) {
+        installDirectory = supportDirectory.appendingPathComponent("bin/yt-dlp")
+        cookieDirectory = supportDirectory.appendingPathComponent("Cookies")
+        trustFile = supportDirectory.appendingPathComponent("trusted-certificates.pem")
+        try? FileManager.default.removeItem(at: cookieDirectory)
+    }
+
+    /// The browser's cookies for a page, so yt-dlp sees what a signed-in user sees
+    /// (YouTube's bot check, age-restricted and members-only videos).
+    public func remember(cookies: [BrowserCookie], for page: URL) throws {
+        if cookies.isEmpty, cookieJars[page] == nil { return }
+        let contents = BrowserCookie.netscapeFile(cookies)
+        if let jar = cookieJars[page], (try? String(contentsOf: jar, encoding: .utf8)) == contents { return }
+        // Signed in, signed out, or switched accounts: the cached formats may no longer apply.
+        cache[page] = nil
+        guard !cookies.isEmpty else {
+            if let jar = cookieJars.removeValue(forKey: page) { try? FileManager.default.removeItem(at: jar) }
+            return
+        }
+        try FileManager.default.createDirectory(at: cookieDirectory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = cookieJars[page] ?? cookieDirectory.appendingPathComponent("\(UUID().uuidString).txt")
+        try Data(contents.utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        cookieJars[page] = file
+    }
+
+    /// A stream playlist found by the browser usually needs the page that played it as its Referer.
+    public func remember(referer: String?, for page: URL) {
+        guard let referer, !referer.isEmpty, referers[page] != referer else { return }
+        referers[page] = referer
+        cache[page] = nil
+    }
+
+    public static var ffmpeg: URL? { findTool("ffmpeg") }
+
+    static func findTool(_ name: String) -> URL? {
+        searchPaths.map { URL(fileURLWithPath: $0).appendingPathComponent(name) }
+            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    public func catalog(for page: URL) async throws -> MediaCatalog {
+        if let hit = cache[page], Date().timeIntervalSince(hit.date) < Self.cacheLifetime { return hit.catalog }
+        try await ensureInstalled()
+        // YouTube always has plain HTTPS formats, so its HLS manifest is a wasted request.
+        let arguments = ["-J", "--no-playlist", "--no-warnings", "--extractor-args", "youtube:skip=hls"] + sharedArguments(for: page)
+        let result = try await Self.run(binary, arguments + [page.absoluteString], environment: trustEnvironment())
+        guard result.status == 0 else {
+            let line = result.stderr.split(separator: "\n").last { $0.hasPrefix("ERROR") } ?? "yt-dlp failed"
+            throw MediaError.extractionFailed(String(line).replacingOccurrences(of: "ERROR: ", with: ""))
+        }
+        guard let info = try? JSONDecoder().decode(MediaInfo.self, from: result.stdout) else {
+            throw MediaError.extractionFailed("No downloadable video found on this page")
+        }
+        let catalog = MediaCatalog(info: info, canTranscodeContainers: Self.ffmpeg != nil)
+        cache[page] = (Date(), catalog)
+        return catalog
+    }
+
+    private func sharedArguments(for page: URL) -> [String] {
+        var arguments: [String] = []
+        // YouTube needs a JavaScript runtime for most formats; yt-dlp only looks for deno by default.
+        if let (runtime, path) = ["deno", "node", "bun"].lazy.compactMap({ name in Self.findTool(name).map { (name, $0) } }).first {
+            arguments += ["--js-runtimes", "\(runtime):\(path.path)"]
+        }
+        if let jar = cookieJars[page] { arguments += ["--cookies", jar.path] }
+        if let ffmpeg = Self.ffmpeg { arguments += ["--ffmpeg-location", ffmpeg.path] }
+        if let referer = referers[page] { arguments += ["--referer", referer] }
+        // Use the system list written by trustEnvironment() instead of yt-dlp's bundled one.
+        arguments += ["--compat-options", "no-certifi"]
+        if let proxy = SecureDNSProxy.shared.proxyArgument { arguments += ["--proxy", proxy] }
+        return arguments
+    }
+
+    /// A yt-dlp download of a streamed format into `outputBase` plus the format's extension.
+    /// `--continue` lets a paused stream pick up its finished fragments.
+    public func streamJob(page: URL, format: String, outputBase: URL, speedLimit: Int64?,
+                          onProgress: @escaping @Sendable (StreamJob.Progress) -> Void) async throws -> StreamJob {
+        try await ensureInstalled()
+        let arguments = [
+            "--no-playlist", "--newline", "--progress", "--no-simulate", "--continue", "--no-warnings",
+            "--progress-template", StreamJob.progressTemplate, "--print", "after_move:PATH %(filepath)s",
+            "-f", format, "--merge-output-format", "mp4", "-o", outputBase.path + ".%(ext)s",
+        ] + (speedLimit.map { ["--limit-rate", String($0)] } ?? []) + sharedArguments(for: page) + [page.absoluteString]
+        return StreamJob(executable: binary, arguments: arguments, environment: trustEnvironment(), onProgress: onProgress)
+    }
+
+    /// Resolves fresh stream URLs. Stream URLs expire after a few hours, so resuming refreshes them.
+    public func resolve(page: URL, optionID: String, fresh: Bool = false) async throws -> MediaCatalog.Resolved {
+        if fresh { cache[page] = nil }
+        guard let resolved = try await catalog(for: page).resolve(optionID: optionID) else { throw MediaError.unknownOption }
+        return resolved
+    }
+
+    /// Installs yt-dlp if needed and runs it once, so macOS scans the new files before the first real probe.
+    public func prepare() async {
+        guard (try? await ensureInstalled()) != nil else { return }
+        _ = try? await Self.run(binary, ["--version"])
+    }
+
+    private func ensureInstalled() async throws {
+        if let install { return try await install.value }
+        let directory = installDirectory, binary = binary
+        let task = Task {
+            let fm = FileManager.default
+            if fm.isExecutableFile(atPath: binary.path) {
+                let installed = (try? fm.attributesOfItem(atPath: directory.path)[.modificationDate] as? Date) ?? .distantPast
+                if Date().timeIntervalSince(installed) > Self.updateInterval {
+                    Task.detached { try? await Self.download(into: directory) }
+                }
+                return
+            }
+            do {
+                try await Self.download(into: directory)
+            } catch let error as MediaError {
+                throw error
+            } catch {
+                throw MediaError.ytDlpUnavailable(error.localizedDescription)
+            }
+        }
+        install = task
+        do {
+            try await task.value
+        } catch {
+            install = nil
+            throw error
+        }
+    }
+
+    /// Unpacks the latest release next to the current one, then swaps it in.
+    private static func download(into directory: URL) async throws {
+        let fm = FileManager.default
+        let (zip, response) = try await URLSession.shared.download(from: releaseURL)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw MediaError.ytDlpUnavailable("download failed") }
+        let staging = directory.deletingLastPathComponent().appendingPathComponent("yt-dlp-\(UUID().uuidString)")
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+        let unzip = try await run(URL(fileURLWithPath: "/usr/bin/ditto"), ["-x", "-k", zip.path, staging.path])
+        guard unzip.status == 0, fm.isExecutableFile(atPath: staging.appendingPathComponent("yt-dlp_macos").path) else {
+            throw MediaError.ytDlpUnavailable("could not unpack yt-dlp")
+        }
+        try? fm.removeItem(at: directory)
+        try fm.moveItem(at: staging, to: directory)
+        try fm.setAttributes([.modificationDate: Date()], ofItemAtPath: directory.path)
+    }
+
+    struct ProcessResult {
+        var status: Int32
+        var stdout: Data
+        var stderr: String
+    }
+
+    /// Points yt-dlp at the certificates macOS trusts, written once per launch.
+    private func trustEnvironment() -> [String: String] {
+        if !trustWritten {
+            try? Data(SystemTrust.pemBundle().utf8).write(to: trustFile, options: .atomic)
+            trustWritten = true
+        }
+        return ProcessInfo.processInfo.environment.merging(["SSL_CERT_FILE": trustFile.path]) { _, new in new }
+    }
+
+    static func run(_ executable: URL, _ arguments: [String], environment: [String: String]? = nil) async throws -> ProcessResult {
+        try await withCheckedThrowingContinuation { continuation in
+            let process = Process()
+            process.executableURL = executable
+            process.arguments = arguments
+            if let environment { process.environment = environment }
+            let out = Pipe(), err = Pipe()
+            process.standardOutput = out
+            process.standardError = err
+            do {
+                try process.run()
+            } catch {
+                return continuation.resume(throwing: error)
+            }
+            DispatchQueue.global().async {
+                var stderr = Data()
+                let group = DispatchGroup()
+                group.enter()
+                DispatchQueue.global().async {
+                    stderr = err.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                let stdout = out.fileHandleForReading.readDataToEndOfFile()
+                group.wait()
+                process.waitUntilExit()
+                continuation.resume(returning: ProcessResult(status: process.terminationStatus, stdout: stdout,
+                                                             stderr: String(decoding: stderr, as: UTF8.self)))
+            }
+        }
+    }
+}
