@@ -24,6 +24,9 @@ public final class DownloadManager {
     }
 
     @ObservationIgnored public var onFinished: ((Download) -> Void)?
+    @ObservationIgnored public var onInFlightStateChanged: (@Sendable (URL, Bool) async -> Void)?
+    @ObservationIgnored public private(set) var activeInFlightPaths: Set<URL> = []
+    @ObservationIgnored private var reservedOutputPaths: Set<String> = []
     @ObservationIgnored public let media: MediaResolver
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let stateFile: URL
@@ -57,21 +60,49 @@ public final class DownloadManager {
     /// `start: false` is IDM's "Download Later": the download waits in Unfinished until resumed.
     @discardableResult
     public func add(url: URL, referrer: String? = nil, fileName: String? = nil, headers: [String: String] = [:],
-                    directory: URL? = nil, note: String? = nil, start: Bool = true) -> Download {
+                    directory: URL? = nil, note: String? = nil, sourceApp: String? = nil, tag: String? = nil,
+                    start: Bool = true) -> Download {
         let name = fileName.flatMap { $0.isEmpty ? nil : MediaCatalog.sanitize($0) } ?? Self.fileName(from: url)
         var download = Download(source: .direct(url, referrer: referrer), fileName: name, directory: directory ?? downloadDirectory,
-                                parts: [Part(url: url, headers: headers.merging(referrer.map { ["Referer": $0] } ?? [:]) { a, _ in a })])
+                                parts: [Part(url: url, headers: headers.merging(referrer.map { ["Referer": $0] } ?? [:]) { a, _ in a })],
+                                sourceApp: sourceApp, tag: tag)
         download.requestedName = fileName == nil ? nil : name
         return insert(download, note: note, start: start)
     }
 
     @discardableResult
     public func addMedia(page: URL, optionID: String, fileName: String? = nil, directory: URL? = nil,
-                         note: String? = nil, start: Bool = true) -> Download {
+                         note: String? = nil, sourceApp: String? = nil, tag: String? = nil,
+                         start: Bool = true) -> Download {
         var download = Download(source: .media(page: page, optionID: optionID), fileName: fileName.map(MediaCatalog.sanitize) ?? page.host ?? "video",
-                                directory: directory ?? downloadDirectory)
+                                directory: directory ?? downloadDirectory, sourceApp: sourceApp, tag: tag)
         download.requestedName = fileName.map(MediaCatalog.sanitize)
         return insert(download, note: note, start: start)
+    }
+
+    /// Updates a completed download's stored directory and filename when the organizer moves or restores it (F5).
+    @discardableResult
+    public func syncMovedDownload(from sourceURL: URL, to destinationURL: URL) -> Bool {
+        let targetCanonical = sourceURL.standardizedFileURL.resolvingSymlinksInPath().path
+        guard let index = downloads.firstIndex(where: {
+            $0.destination.standardizedFileURL.resolvingSymlinksInPath().path == targetCanonical
+        }) else {
+            return false
+        }
+        downloads[index].directory = destinationURL.deletingLastPathComponent()
+        downloads[index].fileName = destinationURL.lastPathComponent
+        save()
+        return true
+    }
+
+    /// Updates a specific download's stored directory and filename by ID when moved or restored (F5).
+    @discardableResult
+    public func syncMovedDownload(id: UUID, to destinationURL: URL) -> Bool {
+        guard let index = index(of: id) else { return false }
+        downloads[index].directory = destinationURL.deletingLastPathComponent()
+        downloads[index].fileName = destinationURL.lastPathComponent
+        save()
+        return true
     }
 
     private func insert(_ download: Download, note: String?, start: Bool) -> Download {
@@ -196,7 +227,8 @@ public final class DownloadManager {
         save()
         let base = partsDirectory.appendingPathComponent("\(id.uuidString)-stream")
         let speedLimit = downloads[index].speedLimit
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
                 let job = try await media.streamJob(page: page, format: format, outputBase: base,
                                                     speedLimit: speedLimit) { [weak self] progress in
@@ -229,24 +261,47 @@ public final class DownloadManager {
         guard let index = index(of: id) else { return }
         live[id] = nil
         let named = downloads[index].destination.deletingPathExtension().appendingPathExtension(file.pathExtension)
-        let output = Self.uniqueURL(named)
-        do {
-            try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try FileManager.default.moveItem(at: file, to: output)
-            downloads[index].fileName = output.lastPathComponent
-            if let size = try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? Int64 {
-                downloads[index].streamReceived = size
-                downloads[index].streamTotal = size
+        let output = Self.uniqueURL(named, excluding: reservedOutputPaths)
+        let canonical = output.standardizedFileURL.resolvingSymlinksInPath().path
+        reservedOutputPaths.insert(canonical)
+        activeInFlightPaths.insert(output)
+        let source = downloads[index].source
+        let sourceApp = downloads[index].sourceApp
+        Task {
+            await onInFlightStateChanged?(output, true)
+            do {
+                try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: file, to: output)
+                DownloadMetadataWriter.apply(to: output, source: source, agentName: sourceApp)
+                if let idx = self.index(of: id) {
+                    downloads[idx].fileName = output.lastPathComponent
+                    if let size = try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? Int64 {
+                        downloads[idx].streamReceived = size
+                        downloads[idx].streamTotal = size
+                    }
+                    downloads[idx].status = .completed
+                    downloads[idx].finishedAt = Date()
+                    removePartFiles(downloads[idx])
+                    await onInFlightStateChanged?(output, false)
+                    reservedOutputPaths.remove(canonical)
+                    activeInFlightPaths.remove(output)
+                    onFinished?(downloads[idx])
+                } else {
+                    await onInFlightStateChanged?(output, false)
+                    reservedOutputPaths.remove(canonical)
+                    activeInFlightPaths.remove(output)
+                }
+            } catch {
+                await onInFlightStateChanged?(output, false)
+                reservedOutputPaths.remove(canonical)
+                activeInFlightPaths.remove(output)
+                if let idx = self.index(of: id) {
+                    downloads[idx].status = .failed(error.localizedDescription)
+                }
             }
-            downloads[index].status = .completed
-            downloads[index].finishedAt = Date()
-            removePartFiles(downloads[index])
-            onFinished?(downloads[index])
-        } catch {
-            downloads[index].status = .failed(error.localizedDescription)
+            save()
+            pump()
         }
-        save()
-        pump()
     }
 
     private func startTransfers(_ id: UUID) {
@@ -301,14 +356,18 @@ public final class DownloadManager {
         transfers[id] = nil
         live[id] = nil
         let download = downloads[index]
-        let output = Self.uniqueURL(download.destination)
-        // Reserve the name now so another download finishing meanwhile cannot pick it.
-        try? FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: output.path, contents: nil)
+        let output = Self.uniqueURL(download.destination, excluding: reservedOutputPaths)
+        let canonical = output.standardizedFileURL.resolvingSymlinksInPath().path
+        // Reserve the name and register in-flight before creating the 0-byte placeholder (F3).
+        reservedOutputPaths.insert(canonical)
+        activeInFlightPaths.insert(output)
         downloads[index].fileName = output.lastPathComponent
         downloads[index].status = download.parts.count > 1 ? .merging : .downloading
         let inputs = download.parts.indices.map { partFile(id, $0) }
         Task {
+            await onInFlightStateChanged?(output, true)
+            try? FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: output.path, contents: nil)
             do {
                 if inputs.count == 2 {
                     let merged = partsDirectory.appendingPathComponent("\(id.uuidString)-merged.mp4")
@@ -317,12 +376,20 @@ public final class DownloadManager {
                 } else {
                     _ = try FileManager.default.replaceItemAt(output, withItemAt: inputs[0])
                 }
+                DownloadMetadataWriter.apply(to: output, source: download.source, agentName: download.sourceApp)
+                await onInFlightStateChanged?(output, false)
+                reservedOutputPaths.remove(canonical)
+                activeInFlightPaths.remove(output)
                 guard let index = self.index(of: id) else { return }
                 removePartFiles(downloads[index])
                 downloads[index].status = .completed
                 downloads[index].finishedAt = Date()
                 onFinished?(downloads[index])
             } catch {
+                try? FileManager.default.removeItem(at: output)
+                await onInFlightStateChanged?(output, false)
+                reservedOutputPaths.remove(canonical)
+                activeInFlightPaths.remove(output)
                 guard let index = self.index(of: id) else { return }
                 downloads[index].status = .failed(error.localizedDescription)
             }
@@ -408,15 +475,19 @@ public final class DownloadManager {
         return MediaCatalog.sanitize(name)
     }
 
-    static func uniqueURL(_ url: URL) -> URL {
+    static func uniqueURL(_ url: URL, excluding reserved: Set<String> = []) -> URL {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return url }
+        let isTaken: (URL) -> Bool = { candidate in
+            let canonical = candidate.standardizedFileURL.resolvingSymlinksInPath().path
+            return fm.fileExists(atPath: candidate.path) || reserved.contains(canonical)
+        }
+        guard isTaken(url) else { return url }
         let base = url.deletingPathExtension().lastPathComponent
         let ext = url.pathExtension
         for n in 2... {
             let candidate = url.deletingLastPathComponent()
                 .appendingPathComponent(ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)")
-            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            if !isTaken(candidate) { return candidate }
         }
         return url
     }

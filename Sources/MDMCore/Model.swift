@@ -95,8 +95,17 @@ public struct Download: Codable, Identifiable, Equatable, Sendable {
     /// Progress reported by yt-dlp for a streamed download, which has no parts.
     public var streamReceived: Int64?
     public var streamTotal: Int64?
+    public var sourceApp: String?
+    public var tag: String?
 
-    public init(source: Source, fileName: String, directory: URL, parts: [Part] = []) {
+    public init(
+        source: Source,
+        fileName: String,
+        directory: URL,
+        parts: [Part] = [],
+        sourceApp: String? = nil,
+        tag: String? = nil
+    ) {
         self.id = UUID()
         self.source = source
         self.fileName = fileName
@@ -104,6 +113,8 @@ public struct Download: Codable, Identifiable, Equatable, Sendable {
         self.parts = parts
         self.status = .queued
         self.addedAt = Date()
+        self.sourceApp = sourceApp
+        self.tag = tag
     }
 
     public var destination: URL { directory.appendingPathComponent(fileName) }
@@ -128,7 +139,7 @@ public struct Download: Codable, Identifiable, Equatable, Sendable {
 public enum Category: String, CaseIterable, Codable, Sendable {
     case video, music, documents, compressed, programs, other
 
-    static let extensions: [Category: Set<String>] = [
+    public static let extensions: [Category: Set<String>] = [
         .video: ["mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "3gp", "ts", "mpg", "mpeg"],
         .music: ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma", "aiff"],
         .documents: ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "epub", "pages", "numbers", "key", "csv"],

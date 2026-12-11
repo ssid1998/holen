@@ -440,3 +440,165 @@ final class MediaSecurityTests: XCTestCase {
         XCTAssertThrowsError(try MediaResolver.verifySHA256(fileURL: tmp, expectedHex: expected))
     }
 }
+
+import StowOrganizer
+
+final class DownloadOrganizerIntegrationTests: XCTestCase {
+    @MainActor
+    private func makeIsolatedManager(tempRoot: URL) -> (DownloadManager, URL, URL, String) {
+        let support = tempRoot.appendingPathComponent("Support")
+        let downloads = tempRoot.appendingPathComponent("Downloads")
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        let suiteName = "com.siddhanth.stow.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.set(downloads.path, forKey: "downloadDirectory")
+        let manager = DownloadManager(supportDirectory: support, defaults: defaults)
+        return (manager, support, downloads, suiteName)
+    }
+
+    @MainActor
+    func testF3F4F5InFlightRegistrationQuarantineMetadataAndDestinationSync() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StowMDMCoreTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let (manager, support, downloads, suiteName) = makeIsolatedManager(tempRoot: tempRoot)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0,
+            noEvidenceCooldown: 0,
+            stabilityInterval: 0,
+            stabilitySamples: 1
+        ))
+
+        actor EventRecorder {
+            var events: [(path: String, active: Bool)] = []
+            func record(path: String, active: Bool) {
+                events.append((path, active))
+            }
+            func all() -> [(path: String, active: Bool)] { events }
+        }
+        let recorder = EventRecorder()
+
+        manager.onInFlightStateChanged = { url, active in
+            await recorder.record(path: url.path, active: active)
+            if active {
+                await gate.registerInFlight(url: url)
+                // F3: while registered in-flight during finalize, SafetyGate must defer/wait even on 0-byte placeholder.
+                let decision = await gate.evaluateOnce(url: url, in: downloads)
+                XCTAssertNotEqual(decision, .skip(.notDirectChild))
+            } else {
+                await gate.unregisterInFlight(url: url)
+            }
+        }
+
+        let server = try RangeServer(size: 65_536)
+        defer { server.stop() }
+
+        let finishedExpectation = expectation(description: "download finished")
+        var finishedDownload: Download?
+        manager.onFinished = { download in
+            finishedDownload = download
+            finishedExpectation.fulfill()
+        }
+
+        let added = manager.add(
+            url: server.url,
+            referrer: "https://example.com/releases",
+            fileName: "report.pdf",
+            sourceApp: "Chrome",
+            tag: "q4-research"
+        )
+        XCTAssertEqual(added.sourceApp, "Chrome")
+        XCTAssertEqual(added.tag, "q4-research")
+
+        await fulfillment(of: [finishedExpectation], timeout: 10.0)
+        guard let completed = finishedDownload else {
+            return XCTFail("Missing completed download")
+        }
+
+        let fileURL = completed.destination
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // F3: In-flight registration toggled true -> false around finalization.
+        let events = await recorder.all()
+        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(events[0].active, true)
+        XCTAssertEqual(events[1].active, false)
+        XCTAssertEqual(events[0].path, fileURL.path)
+
+        // F4: Quarantine & kMDItemWhereFroms written on finalized file.
+        let quarantineAgent = ExtendedAttributes.quarantineAgentName(at: fileURL)
+        XCTAssertEqual(quarantineAgent, "Chrome")
+        let whereFroms = ExtendedAttributes.whereFromURLs(at: fileURL)
+        XCTAssertEqual(whereFroms, [server.url.absoluteString, "https://example.com/releases"])
+
+        // Also check Info.plist build script sets LSFileQuarantineEnabled.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let buildScript = try String(contentsOf: repoRoot.appendingPathComponent("scripts/build-app.sh"), encoding: .utf8)
+        XCTAssertTrue(buildScript.contains("LSFileQuarantineEnabled"))
+
+        // F5: Move completed download via ExclusiveMover and sync Download.destination back to DownloadManager.
+        let journal = UndoJournal(fileURL: support.appendingPathComponent("undo.jsonl"))
+        let mover = ExclusiveMover(journal: journal, safetyGate: gate)
+        let docsDir = downloads.appendingPathComponent("Documents")
+        let outcome = try await mover.move(
+            sourceURL: fileURL,
+            toDirectory: docsDir,
+            reason: "Extension .pdf",
+            sourceApp: completed.sourceApp,
+            tag: completed.tag
+        )
+        guard case .moved(let moveResult) = outcome else {
+            return XCTFail("Expected .moved outcome, got \(outcome)")
+        }
+
+        let synced = manager.syncMovedDownload(from: moveResult.sourceURL, to: moveResult.destinationURL)
+        XCTAssertTrue(synced)
+        let updatedDownload = manager.downloads.first { $0.id == completed.id }
+        XCTAssertEqual(updatedDownload?.destination.path, moveResult.destinationURL.path)
+        XCTAssertEqual(updatedDownload?.directory.path, docsDir.path)
+        XCTAssertEqual(updatedDownload?.fileName, moveResult.destinationURL.lastPathComponent)
+
+        // Verify persisted downloads.json reflects the updated destination.
+        let reloadedManager = DownloadManager(supportDirectory: support, defaults: UserDefaults(suiteName: suiteName)!)
+        XCTAssertEqual(reloadedManager.downloads.first { $0.id == completed.id }?.destination.path, moveResult.destinationURL.path)
+    }
+
+    func testF3SafetyGateBlocks0BytePlaceholderWhileInFlight() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StowF3Gate-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0,
+            noEvidenceCooldown: 0,
+            stabilityInterval: 0,
+            stabilitySamples: 1
+        ))
+        let placeholder = tempRoot.appendingPathComponent("archive.zip")
+        await gate.registerInFlight(url: placeholder)
+        FileManager.default.createFile(atPath: placeholder.path, contents: nil)
+
+        // Both ScopeFilter (0-byte) and G3 (engineInFlight) ensure placeholder is never ready.
+        let decision0 = await gate.evaluateOnce(url: placeholder, in: tempRoot)
+        XCTAssertEqual(decision0, .skip(.emptyFile))
+
+        // Even if bytes exist before unregistering, G3 engineInFlight still holds it.
+        try Data("partial-bytes".utf8).write(to: placeholder)
+        let decisionInFlight = await gate.evaluateOnce(url: placeholder, in: tempRoot)
+        XCTAssertEqual(decisionInFlight, .wait(.engineInFlight))
+
+        await gate.unregisterInFlight(url: placeholder)
+        let decisionReady = await gate.evaluateOnce(url: placeholder, in: tempRoot)
+        guard case .ready = decisionReady else {
+            return XCTFail("Expected .ready after unregistering in-flight, got \(decisionReady)")
+        }
+    }
+}

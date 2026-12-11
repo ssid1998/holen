@@ -25,7 +25,9 @@ public enum RecentStoreError: LocalizedError, Equatable {
 }
 
 /// Maintains up to `maxItems` (default 30) newest sorted files as 0-byte APFS hardlinks
-/// inside `recentDirectory` for Apple's Dock pop-up. Trims older links without touching originals.
+/// inside `recentDirectory` for Apple's Dock pop-up.
+/// Trims older links and prunes orphaned hardlinks (`st_nlink == 1` or missing originals)
+/// so deleted files' bytes are never kept alive on disk.
 public actor RecentDownloadsHardlinkStore {
     public let recentDirectory: URL
     public let indexFileURL: URL
@@ -42,7 +44,15 @@ public actor RecentDownloadsHardlinkStore {
         self.recentDirectory = recentDirectory
         self.indexFileURL = indexFileURL
         self.maxItems = max(1, maxItems)
-        self.cachedEntries = Self.loadEntries(from: indexFileURL)
+        var loaded = Self.loadEntries(from: indexFileURL)
+        _ = Self.performReconcile(
+            entries: &loaded,
+            recentDirectory: recentDirectory,
+            indexFileURL: indexFileURL,
+            maxCollisionAttempts: maxCollisionAttempts,
+            trackedDestinationPaths: nil
+        )
+        self.cachedEntries = loaded
     }
 
     public func entries() -> [RecentHardlinkEntry] {
@@ -52,6 +62,8 @@ public actor RecentDownloadsHardlinkStore {
     /// Creates a 0-byte APFS hardlink to `originalURL` in `recentDirectory` and trims oldest beyond `maxItems`.
     @discardableResult
     public func add(originalURL: URL, addedAt: Date = Date()) throws -> RecentHardlinkEntry {
+        _ = reconcileLocked(trackedDestinationPaths: nil)
+
         let (fp, st) = try FileFingerprint.inspect(originalURL)
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw RecentStoreError.originalNotRegularFile
@@ -69,28 +81,7 @@ public actor RecentDownloadsHardlinkStore {
             _ = Darwin.unlink(existing.linkPath)
         }
 
-        let baseName = originalURL.lastPathComponent
-        var createdLinkURL: URL?
-        for attempt in 1...maxCollisionAttempts {
-            let name = ExclusiveMover.candidateFileName(baseName: baseName, attempt: attempt)
-            let candidate = recentDirectory.appendingPathComponent(name)
-            if Darwin.link(originalURL.path, candidate.path) == 0 {
-                createdLinkURL = candidate
-                break
-            }
-            let err = errno
-            if err == EEXIST {
-                continue
-            }
-            if err == EXDEV {
-                throw RecentStoreError.crossVolumeUnsupported
-            }
-            throw RecentStoreError.linkFailed(code: err, message: String(cString: strerror(err)))
-        }
-
-        guard let linkURL = createdLinkURL else {
-            throw RecentStoreError.tooManyCollisions
-        }
+        let linkURL = try createHardlink(to: originalURL)
 
         let entry = RecentHardlinkEntry(
             originalPath: originalURL.path,
@@ -108,12 +99,10 @@ public actor RecentDownloadsHardlinkStore {
 
     /// Removes the hardlink for `originalURL` from `recentDirectory` without affecting `originalURL`.
     public func remove(originalURL: URL) {
-        let canonical = originalURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let canonical = Self.canonicalPath(originalURL)
         var changed = false
         cachedEntries.removeAll { entry in
-            let entryCanonical = URL(fileURLWithPath: entry.originalPath)
-                .standardizedFileURL.resolvingSymlinksInPath().path
-            if entry.originalPath == originalURL.path || entryCanonical == canonical {
+            if entry.originalPath == originalURL.path || Self.canonicalPath(URL(fileURLWithPath: entry.originalPath)) == canonical {
                 _ = Darwin.unlink(entry.linkPath)
                 changed = true
                 return true
@@ -125,23 +114,186 @@ public actor RecentDownloadsHardlinkStore {
         }
     }
 
-    /// Removes stale entries whose original file or hardlink no longer exists or no longer shares the same inode.
-    public func reconcile() {
+    /// Reconciles tracked entries and `recentDirectory` against disk state:
+    /// - Prunes entries whose sorted original was deleted, trashed, or removed from `trackedDestinationPaths`.
+    /// - Relinks entries when a safe-save replaced the original at the same path with a new inode.
+    /// - Unlinks any orphaned regular file inside `recentDirectory` whose link count dropped to `st_nlink == 1`.
+    @discardableResult
+    public func reconcile(trackedDestinationPaths: Set<String>? = nil) -> Int {
+        reconcileLocked(trackedDestinationPaths: trackedDestinationPaths)
+    }
+
+    /// Rebuilds the recent links from completed entries in `UndoJournal`.
+    @discardableResult
+    public func rebuild(from journal: UndoJournal) async throws -> Int {
+        let completed = try await journal.entries()
+            .filter { $0.status == .completed && $0.destinationURL != nil }
+            .sorted { $0.timestamp > $1.timestamp }
+
+        let activePaths = Set(completed.compactMap { $0.destinationURL }.map { Self.canonicalPath($0) })
+        _ = reconcileLocked(trackedDestinationPaths: activePaths)
+
+        var addedCount = 0
+        for entry in completed.prefix(maxItems).reversed() {
+            guard let dest = entry.destinationURL,
+                  FileManager.default.fileExists(atPath: dest.path) else {
+                continue
+            }
+            let alreadyLinked = cachedEntries.contains {
+                Self.canonicalPath(URL(fileURLWithPath: $0.originalPath)) == Self.canonicalPath(dest)
+            }
+            if !alreadyLinked, (try? add(originalURL: dest, addedAt: entry.timestamp)) != nil {
+                addedCount += 1
+            }
+        }
+        _ = reconcileLocked(trackedDestinationPaths: activePaths)
+        return addedCount
+    }
+
+    // MARK: - Internal Helpers
+
+    @discardableResult
+    private func reconcileLocked(trackedDestinationPaths: Set<String>?) -> Int {
+        Self.performReconcile(
+            entries: &cachedEntries,
+            recentDirectory: recentDirectory,
+            indexFileURL: indexFileURL,
+            maxCollisionAttempts: maxCollisionAttempts,
+            trackedDestinationPaths: trackedDestinationPaths
+        )
+    }
+
+    @discardableResult
+    private static func performReconcile(
+        entries: inout [RecentHardlinkEntry],
+        recentDirectory: URL,
+        indexFileURL: URL,
+        maxCollisionAttempts: Int,
+        trackedDestinationPaths: Set<String>?
+    ) -> Int {
+        let canonicalTracked: Set<String>? = trackedDestinationPaths.map { paths in
+            Set(paths.map { canonicalPath(URL(fileURLWithPath: $0)) })
+        }
+
+        var prunedOrUpdated = 0
         var changed = false
-        cachedEntries.removeAll { entry in
-            guard let (origFP, _) = try? FileFingerprint.inspect(URL(fileURLWithPath: entry.originalPath)),
-                  let (linkFP, _) = try? FileFingerprint.inspect(URL(fileURLWithPath: entry.linkPath)),
-                  origFP.volumeID == linkFP.volumeID,
-                  origFP.inode == linkFP.inode else {
+        var updatedEntries: [RecentHardlinkEntry] = []
+
+        for entry in entries {
+            let origURL = URL(fileURLWithPath: entry.originalPath)
+            let linkURL = URL(fileURLWithPath: entry.linkPath)
+
+            if let canonicalTracked,
+               !canonicalTracked.contains(canonicalPath(origURL)) {
+                _ = Darwin.unlink(entry.linkPath)
+                prunedOrUpdated += 1
+                changed = true
+                continue
+            }
+
+            guard let (linkFP, linkStat) = try? FileFingerprint.inspect(linkURL) else {
+                prunedOrUpdated += 1
+                changed = true
+                continue
+            }
+
+            guard let (origFP, origStat) = try? FileFingerprint.inspect(origURL),
+                  (origStat.st_mode & S_IFMT) == S_IFREG else {
+                // Sorted original was deleted or moved away; unlink our hardlink so disk bytes are freed.
+                _ = Darwin.unlink(entry.linkPath)
+                prunedOrUpdated += 1
+                changed = true
+                continue
+            }
+
+            if origFP.volumeID == linkFP.volumeID && origFP.inode == linkFP.inode {
+                if linkStat.st_nlink <= 1 {
+                    // Safety invariant: a valid hardlink must have >= 2 links (original + recent link).
+                    _ = Darwin.unlink(entry.linkPath)
+                    prunedOrUpdated += 1
+                    changed = true
+                    continue
+                }
+                updatedEntries.append(entry)
+            } else {
+                // Original at the same path was replaced (e.g., app safe-save): drop old inode link and relink.
                 _ = Darwin.unlink(entry.linkPath)
                 changed = true
-                return true
+                prunedOrUpdated += 1
+                if let newLinkURL = try? createHardlink(
+                    to: origURL,
+                    in: recentDirectory,
+                    maxCollisionAttempts: maxCollisionAttempts
+                ) {
+                    updatedEntries.append(RecentHardlinkEntry(
+                        originalPath: entry.originalPath,
+                        linkPath: newLinkURL.path,
+                        fingerprint: origFP,
+                        addedAt: entry.addedAt
+                    ))
+                }
             }
-            return false
         }
+
+        entries = updatedEntries
+
+        // Also sweep any untracked orphan hardlink files sitting inside recentDirectory with st_nlink == 1.
+        let trackedLinkPaths = Set(entries.map { canonicalPath(URL(fileURLWithPath: $0.linkPath)) })
+        if let children = try? FileManager.default.contentsOfDirectory(
+            at: recentDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for child in children {
+                let childCanonical = canonicalPath(child)
+                guard !trackedLinkPaths.contains(childCanonical) else { continue }
+                var st = Darwin.stat()
+                if lstat(child.path, &st) == 0,
+                   (st.st_mode & S_IFMT) == S_IFREG,
+                   st.st_nlink <= 1 {
+                    _ = Darwin.unlink(child.path)
+                    prunedOrUpdated += 1
+                    changed = true
+                }
+            }
+        }
+
         if changed {
-            try? saveEntries()
+            try? writeEntries(entries, to: indexFileURL)
         }
+        return prunedOrUpdated
+    }
+
+    private func createHardlink(to originalURL: URL) throws -> URL {
+        try Self.createHardlink(
+            to: originalURL,
+            in: recentDirectory,
+            maxCollisionAttempts: maxCollisionAttempts
+        )
+    }
+
+    private static func createHardlink(
+        to originalURL: URL,
+        in recentDirectory: URL,
+        maxCollisionAttempts: Int
+    ) throws -> URL {
+        let baseName = originalURL.lastPathComponent
+        for attempt in 1...maxCollisionAttempts {
+            let name = ExclusiveMover.candidateFileName(baseName: baseName, attempt: attempt)
+            let candidate = recentDirectory.appendingPathComponent(name)
+            if Darwin.link(originalURL.path, candidate.path) == 0 {
+                return candidate
+            }
+            let err = errno
+            if err == EEXIST {
+                continue
+            }
+            if err == EXDEV {
+                throw RecentStoreError.crossVolumeUnsupported
+            }
+            throw RecentStoreError.linkFailed(code: err, message: String(cString: strerror(err)))
+        }
+        throw RecentStoreError.tooManyCollisions
     }
 
     private func trimExcessLocked() {
@@ -152,6 +304,10 @@ public actor RecentDownloadsHardlinkStore {
     }
 
     private func saveEntries() throws {
+        try Self.writeEntries(cachedEntries, to: indexFileURL)
+    }
+
+    private static func writeEntries(_ entries: [RecentHardlinkEntry], to indexFileURL: URL) throws {
         try FileManager.default.createDirectory(
             at: indexFileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -159,7 +315,7 @@ public actor RecentDownloadsHardlinkStore {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(cachedEntries)
+        let data = try encoder.encode(entries)
         try data.write(to: indexFileURL, options: .atomic)
     }
 
@@ -168,5 +324,10 @@ public actor RecentDownloadsHardlinkStore {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return (try? decoder.decode([RecentHardlinkEntry].self, from: data)) ?? []
+    }
+
+    private static func canonicalPath(_ url: URL) -> String {
+        let parent = url.deletingLastPathComponent().resolvingSymlinksInPath()
+        return parent.appendingPathComponent(url.lastPathComponent).path
     }
 }

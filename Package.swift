@@ -6,9 +6,9 @@ let package = Package(
     platforms: [.macOS(.v14)],
     targets: [
         .target(name: "MDMCore"),
-        .target(name: "StowOrganizer"),
+        .target(name: "StowOrganizer", dependencies: ["MDMCore"]),
         .executableTarget(name: "Stow", dependencies: ["MDMCore", "StowOrganizer"]),
-        .testTarget(name: "MDMCoreTests", dependencies: ["MDMCore"], resources: [.copy("Fixtures")]),
-        .testTarget(name: "StowOrganizerTests", dependencies: ["StowOrganizer"]),
+        .testTarget(name: "MDMCoreTests", dependencies: ["MDMCore", "StowOrganizer"], resources: [.copy("Fixtures")]),
+        .testTarget(name: "StowOrganizerTests", dependencies: ["StowOrganizer", "MDMCore"]),
     ]
 )

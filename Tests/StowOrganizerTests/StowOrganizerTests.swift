@@ -658,3 +658,337 @@ final class RecentDownloadsHardlinkStoreTests: XCTestCase {
         XCTAssertEqual(FileFingerprint.linkCount(of: extras[32]), 2)
     }
 }
+
+// MARK: - S2 Tests (Hardlink Pruning, SL-01, FS-06, D4)
+
+import MDMCore
+
+extension RecentDownloadsHardlinkStoreTests {
+    func testReconcilePrunesOrphanedHardlinkWhenSortedOriginalIsDeleted() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+
+        let indexURL = sandbox.support.appendingPathComponent("recent-index.json")
+        let store = RecentDownloadsHardlinkStore(
+            recentDirectory: sandbox.recent,
+            indexFileURL: indexURL,
+            maxItems: 30
+        )
+
+        let docsDir = sandbox.downloads.appendingPathComponent("Documents")
+        let original = try sandbox.writeFile(in: docsDir, name: "contract.pdf", contents: "important-bytes")
+        let entry = try await store.add(originalURL: original)
+        XCTAssertEqual(FileFingerprint.linkCount(of: original), 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: entry.linkPath))
+
+        // User deletes the sorted original; recent link would otherwise keep bytes alive with st_nlink == 1.
+        try FileManager.default.removeItem(at: original)
+        XCTAssertEqual(FileFingerprint.linkCount(of: URL(fileURLWithPath: entry.linkPath)), 1)
+
+        let pruned = await store.reconcile()
+        XCTAssertEqual(pruned, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: entry.linkPath))
+        let remaining = await store.entries()
+        XCTAssertTrue(remaining.isEmpty)
+
+        // Also verify untracked st_nlink == 1 orphan inside recentDirectory is swept on init/reconcile.
+        let orphan = try sandbox.writeFile(in: sandbox.recent, name: "stray-orphan.txt", contents: "orphan")
+        XCTAssertEqual(FileFingerprint.linkCount(of: orphan), 1)
+        let reloaded = RecentDownloadsHardlinkStore(
+            recentDirectory: sandbox.recent,
+            indexFileURL: indexURL,
+            maxItems: 30
+        )
+        let reloadedEntries = await reloaded.entries()
+        XCTAssertTrue(reloadedEntries.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+    }
+
+    func testReconcileRelinksSafeSaveAndHonorsTrackedDestinationPaths() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+
+        let indexURL = sandbox.support.appendingPathComponent("recent-index.json")
+        let store = RecentDownloadsHardlinkStore(
+            recentDirectory: sandbox.recent,
+            indexFileURL: indexURL,
+            maxItems: 30
+        )
+
+        let docsDir = sandbox.downloads.appendingPathComponent("Documents")
+        let original = try sandbox.writeFile(in: docsDir, name: "notes.txt", contents: "v1")
+        let firstEntry = try await store.add(originalURL: original)
+
+        // Simulate atomic safe-save (replace original with new file -> new inode).
+        let tempReplacement = try sandbox.writeFile(in: sandbox.root, name: "notes.tmp", contents: "v2-updated")
+        _ = try FileManager.default.replaceItemAt(original, withItemAt: tempReplacement)
+
+        let reconciled = await store.reconcile()
+        XCTAssertEqual(reconciled, 1)
+        let updatedEntries = await store.entries()
+        XCTAssertEqual(updatedEntries.count, 1)
+        XCTAssertNotEqual(updatedEntries[0].fingerprint.inode, firstEntry.fingerprint.inode)
+        XCTAssertEqual(try String(contentsOfFile: updatedEntries[0].linkPath, encoding: .utf8), "v2-updated")
+
+        // If trackedDestinationPaths no longer includes `original`, prune the recent link without deleting `original`.
+        let dropped = await store.reconcile(trackedDestinationPaths: [])
+        XCTAssertEqual(dropped, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: updatedEntries[0].linkPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
+    }
+}
+
+final class SL01_Layer1ClassifierTests: XCTestCase {
+    func testLayer1PrecedenceAndReadableReasonsOffline() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+
+        let config = Layer1Configuration(
+            userRules: [
+                ClassificationRule(
+                    name: "Q4 Tax PDFs",
+                    destinationFolder: "Taxes-2026",
+                    tag: "q4-tax",
+                    fileExtension: "pdf"
+                ),
+            ],
+            domainFolders: Layer1Configuration.defaultDomainFolders,
+            tagFolders: ["research": "Papers"],
+            sourceAppFolders: ["Figma": "Design"],
+            filenamePatterns: Layer1Configuration.defaultFilenamePatterns,
+            extensionFolders: Layer1Configuration.defaultExtensionFolders
+        )
+
+        // 1. User rule beats domain, tag, filename, and extension.
+        let taxPDF = try sandbox.writeFile(name: "invoice-q4.pdf", contents: "pdf")
+        let ruleMatch = Layer1Classifier.classify(
+            fileURL: taxPDF,
+            metadata: SourceMetadata(
+                sourceApp: "Chrome",
+                sourceURLs: ["https://arxiv.org/pdf/1234.pdf"],
+                tag: "q4-tax"
+            ),
+            configuration: config
+        )
+        XCTAssertEqual(ruleMatch?.destinationFolder, "Taxes-2026")
+        XCTAssertEqual(ruleMatch?.reason, "Rule: Q4 Tax PDFs")
+
+        // 2. Source domain (via kMDItemWhereFroms) beats filename pattern & extension.
+        let arxivPDF = try sandbox.writeFile(name: "receipt-paper.pdf", contents: "pdf")
+        try ExtendedAttributes.set(
+            ExtendedAttributes.whereFromsKey,
+            data: try PropertyListSerialization.data(
+                fromPropertyList: ["https://arxiv.org/pdf/2501.0001.pdf"],
+                format: .binary,
+                options: 0
+            ),
+            at: arxivPDF
+        )
+        let domainMatch = Layer1Classifier.classify(fileURL: arxivPDF, metadata: nil, configuration: config)
+        XCTAssertEqual(domainMatch?.destinationFolder, "Research")
+        XCTAssertEqual(domainMatch?.reason, "Domain: arxiv.org")
+
+        // 3. Tag / Source App beats filename pattern & extension.
+        let taggedCSV = try sandbox.writeFile(name: "invoice.csv", contents: "a,b")
+        let tagMatch = Layer1Classifier.classify(
+            fileURL: taggedCSV,
+            metadata: SourceMetadata(sourceApp: "Terminal", tag: "research"),
+            configuration: config
+        )
+        XCTAssertEqual(tagMatch?.destinationFolder, "Papers")
+        XCTAssertEqual(tagMatch?.reason, "Tag: research")
+
+        let figmaZip = try sandbox.writeFile(name: "export.zip", contents: "zip")
+        let appMatch = Layer1Classifier.classify(
+            fileURL: figmaZip,
+            metadata: SourceMetadata(sourceApp: "Figma"),
+            configuration: config
+        )
+        XCTAssertEqual(appMatch?.destinationFolder, "Design")
+        XCTAssertEqual(appMatch?.reason, "App: Figma")
+
+        // 4. Filename pattern beats generic extension.
+        let invoicePDF = try sandbox.writeFile(name: "acme-invoice-nov.pdf", contents: "pdf")
+        let patternMatch = Layer1Classifier.classify(fileURL: invoicePDF, metadata: nil, configuration: config)
+        XCTAssertEqual(patternMatch?.destinationFolder, "Invoices")
+        XCTAssertEqual(patternMatch?.reason, "Pattern: Invoice/Receipt")
+
+        // 5. Extension seeded from MDMCore.Category.
+        let archive = try sandbox.writeFile(name: "bundle.7z", contents: "7z")
+        let extMatch = Layer1Classifier.classify(fileURL: archive, metadata: nil, configuration: config)
+        XCTAssertEqual(extMatch?.destinationFolder, "Archives")
+        XCTAssertEqual(extMatch?.reason, "Extension .7z")
+        XCTAssertEqual(extMatch?.isGenericExtensionOnly, true)
+
+        // 6. Unknown extension returns nil (leaves file in place).
+        let unknown = try sandbox.writeFile(name: "weights.custombin", contents: "bin")
+        XCTAssertNil(Layer1Classifier.classify(fileURL: unknown, metadata: nil, configuration: config))
+    }
+
+    func testSourceMetadataStoreNeverGuessesTerminalWithoutMetadataOrOpenFD() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+
+        let store = SourceMetadataStore(storageURL: sandbox.support.appendingPathComponent("source-meta.json"))
+        let plainFile = try sandbox.writeFile(name: "script-output.csv", contents: "x,y")
+
+        let noMeta = await store.captureFromDisk(url: plainFile, openPIDs: [])
+        XCTAssertNil(noMeta.sourceApp)
+        XCTAssertNil(noMeta.tag)
+
+        // Quarantine attribute normalizes "Google Chrome" -> "Chrome".
+        let chromeFile = try sandbox.writeFile(name: "report.pdf", contents: "pdf")
+        try ExtendedAttributes.set(
+            ExtendedAttributes.quarantineKey,
+            data: Data("0081;65f00000;Google Chrome;UUID-1".utf8),
+            at: chromeFile
+        )
+        let chromeMeta = await store.captureFromDisk(url: chromeFile)
+        XCTAssertEqual(chromeMeta.sourceApp, "Chrome")
+    }
+}
+
+final class FS06_SweepPlanTests: XCTestCase {
+    func testPreviewMatchesApplyWithExclusionsAndExistingSubfoldersUntouched() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0,
+            noEvidenceCooldown: 0,
+            stabilityInterval: 0.05,
+            stabilitySamples: 2
+        ))
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        let recent = RecentDownloadsHardlinkStore(
+            recentDirectory: sandbox.recent,
+            indexFileURL: sandbox.support.appendingPathComponent("recent.json")
+        )
+        let mover = ExclusiveMover(journal: journal, safetyGate: gate, recentStore: recent)
+        let metadataStore = SourceMetadataStore(storageURL: sandbox.support.appendingPathComponent("meta.json"))
+        let planner = SweepPlanner(
+            safetyGate: gate,
+            mover: mover,
+            metadataStore: metadataStore,
+            policyStateURL: sandbox.support.appendingPathComponent("policy.json")
+        )
+
+        // 2 pre-existing user subfolders with nested files (must remain 100% untouched).
+        let taxesFolder = sandbox.downloads.appendingPathComponent("Taxes-2025")
+        let nestedKeep = try sandbox.writeFile(in: taxesFolder, name: "w2.pdf", contents: "keep-w2")
+        let emptyUserFolder = sandbox.downloads.appendingPathComponent("EmptyUserFolder")
+        try FileManager.default.createDirectory(at: emptyUserFolder, withIntermediateDirectories: true)
+
+        // 25 mixed top-level files: 20 matched + 5 unknown extension (or 25 matched and 3 unchecked).
+        // Per FS-06: create 25 sortable mixed files + 2 existing subfolders, uncheck 3, sweep 22!
+        var createdFiles: [URL] = []
+        let extensions = ["pdf", "png", "dmg", "zip", "txt"]
+        for idx in 1...25 {
+            let ext = extensions[(idx - 1) % extensions.count]
+            let file = try sandbox.writeFile(name: "file-\(idx).\(ext)", contents: "payload-\(idx)")
+            createdFiles.append(file)
+        }
+        // Plus an unknown extension file that should remain untouched.
+        let unknownFile = try sandbox.writeFile(name: "mystery.xyzunknown", contents: "unknown")
+
+        // Before first Preview Sweep, D4 auto-sort is disabled.
+        let eligibleBefore = await planner.isAutoSortEligible(for: createdFiles[0])
+        XCTAssertFalse(eligibleBefore)
+
+        // Dry-run preview must create zero destination folders and move zero files.
+        var plan = await planner.preview(in: sandbox.downloads)
+        XCTAssertEqual(plan.items.count, 25)
+        XCTAssertTrue(plan.skipped.contains { $0.sourceURL.lastPathComponent == "mystery.xyzunknown" })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sandbox.downloads.appendingPathComponent("Documents").path))
+        for file in createdFiles {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        }
+
+        // Uncheck 3 items from the plan.
+        let excludedIDs = Set(plan.items.prefix(3).map(\.id))
+        let excludedNames = Set(plan.items.prefix(3).map { $0.sourceURL.lastPathComponent })
+        plan.exclude(ids: excludedIDs)
+
+        let result = await planner.apply(plan)
+        XCTAssertEqual(result.moved.count, 22)
+        XCTAssertEqual(result.skippedExcluded.count, 3)
+        XCTAssertTrue(result.failures.isEmpty)
+
+        // Verify 100% parity between dry-run plan and moved items / UndoJournal.
+        let journalEntries = try await journal.entries()
+        XCTAssertEqual(journalEntries.count, 22)
+        for item in plan.items where !excludedIDs.contains(item.id) {
+            let matchingMove = result.moved.first { $0.sourceURL.path == item.sourceURL.path }
+            XCTAssertNotNil(matchingMove)
+            XCTAssertEqual(matchingMove?.destinationURL.deletingLastPathComponent().path, item.destinationDirectory.path)
+            XCTAssertEqual(matchingMove?.fingerprint, item.fingerprint)
+            let jEntry = journalEntries.first { $0.id == matchingMove?.entryID }
+            XCTAssertEqual(jEntry?.reason, item.reason)
+        }
+
+        // Verify the 3 unchecked items, unknown file, and 2 subfolders stayed untouched.
+        for name in excludedNames {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sandbox.downloads.appendingPathComponent(name).path))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unknownFile.path))
+        XCTAssertEqual(try String(contentsOf: nestedKeep, encoding: .utf8), "keep-w2")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: emptyUserFolder.path))
+
+        // D4: after first Preview Sweep, remaining baseline files are still NOT auto-sorted,
+        // while brand-new arrivals ARE auto-sort eligible!
+        let remainingExcluded = sandbox.downloads.appendingPathComponent(excludedNames.first!)
+        let isBaselineEligible = await planner.isAutoSortEligible(for: remainingExcluded)
+        XCTAssertFalse(isBaselineEligible)
+        let brandNew = try sandbox.writeFile(name: "fresh-arrival.pdf", contents: "new-pdf")
+        let isNewEligible = await planner.isAutoSortEligible(for: brandNew)
+        XCTAssertTrue(isNewEligible)
+        let autoPlan = await planner.planAutoSortItem(at: brandNew, in: sandbox.downloads)
+        XCTAssertEqual(autoPlan?.items.count, 1)
+        let autoResult = await planner.apply(autoPlan!)
+        XCTAssertEqual(autoResult.moved.count, 1)
+    }
+
+    func testApplySkipsModifiedFileAndEnforcesExistingFolderApproval() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0,
+            noEvidenceCooldown: 0,
+            stabilityInterval: 0,
+            stabilitySamples: 1
+        ))
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        let mover = ExclusiveMover(journal: journal, safetyGate: gate)
+        let metadataStore = SourceMetadataStore()
+        let planner = SweepPlanner(safetyGate: gate, mover: mover, metadataStore: metadataStore)
+
+        // Pre-existing user folder named "Documents" without Stow's xattr mark.
+        let existingDocs = sandbox.downloads.appendingPathComponent("Documents")
+        let keepDoc = try sandbox.writeFile(in: existingDocs, name: "existing.pdf", contents: "keep-me")
+
+        let pdf1 = try sandbox.writeFile(name: "new-1.pdf", contents: "one")
+        let pdf2 = try sandbox.writeFile(name: "new-2.pdf", contents: "two")
+
+        let plan = await planner.preview(in: sandbox.downloads)
+        XCTAssertEqual(plan.unapprovedExistingFolders.map(\.path), [existingDocs.path])
+        XCTAssertTrue(plan.items.allSatisfy(\.requiresFolderApproval))
+
+        // Modify pdf2 on disk after preview -> apply must skip it as changed even when folder is approved.
+        try Data("two-mutated".utf8).write(to: pdf2)
+
+        // First apply without approval: moves nothing into unapproved folder.
+        let unapprovedResult = await planner.apply(plan)
+        XCTAssertTrue(unapprovedResult.moved.isEmpty)
+        XCTAssertEqual(unapprovedResult.skippedAwaitingFolderApproval.count, 1)
+        XCTAssertEqual(unapprovedResult.skippedGateOrChanged.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pdf1.path))
+
+        // Now approve "Documents" folder and re-apply: pdf1 moves, pdf2 still skipped as changed, existing.pdf untouched.
+        let approvedResult = await planner.apply(plan, approvedExistingFolders: [existingDocs])
+        XCTAssertEqual(approvedResult.moved.count, 1)
+        XCTAssertEqual(approvedResult.moved[0].sourceURL.lastPathComponent, "new-1.pdf")
+        XCTAssertEqual(approvedResult.skippedGateOrChanged.count, 1)
+        XCTAssertEqual(try String(contentsOf: keepDoc, encoding: .utf8), "keep-me")
+    }
+}
