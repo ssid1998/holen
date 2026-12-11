@@ -2,11 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "MDM",
+    name: "Stow",
     platforms: [.macOS(.v14)],
     targets: [
         .target(name: "MDMCore"),
-        .executableTarget(name: "MDM", dependencies: ["MDMCore"]),
+        .target(name: "StowOrganizer"),
+        .executableTarget(name: "Stow", dependencies: ["MDMCore", "StowOrganizer"]),
         .testTarget(name: "MDMCoreTests", dependencies: ["MDMCore"], resources: [.copy("Fixtures")]),
+        .testTarget(name: "StowOrganizerTests", dependencies: ["StowOrganizer"]),
     ]
 )

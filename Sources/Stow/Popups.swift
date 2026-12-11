@@ -55,7 +55,7 @@ final class Popups {
     func showProgress(_ id: UUID) {
         let key = "progress-\(id.uuidString)"
         if let window = windows[key] { return focus(window) }
-        present(key: key, title: "MDM", resizable: false) {
+        present(key: key, title: "Stow", resizable: false) {
             DownloadProgressView(id: id) { [weak self] title in
                 self?.windows[key]?.title = title
             } close: { [weak self] in
@@ -77,13 +77,14 @@ final class Popups {
     /// Dialogs that need an answer float above other apps: macOS no longer lets a background app
     /// bring itself to the front, so a normal window would open behind the browser.
     private func present(key: String, title: String, resizable: Bool, floating: Bool = false, @ViewBuilder content: () -> some View) {
-        let host = NSHostingController(rootView: content().preferredColorScheme(.light))
+        let mode = AppearanceMode(rawValue: UserDefaults.standard.string(forKey: AppearanceMode.defaultsKey) ?? "") ?? .system
+        let host = NSHostingController(rootView: content().preferredColorScheme(mode.colorScheme))
         host.sizingOptions = .preferredContentSize
         let window = NSWindow(contentViewController: host)
         window.title = title
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .aqua)
+        window.appearance = mode.nsAppearance
         window.center()
         if floating {
             // Above every normal window, on whichever desktop is showing, including over full-screen apps.

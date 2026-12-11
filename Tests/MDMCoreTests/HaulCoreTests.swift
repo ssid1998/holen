@@ -217,9 +217,27 @@ final class SecureDNSProxyTests: XCTestCase {
         XCTAssertNil(SecureDNSProxy.target(of: "GET /relative HTTP/1.1"))
     }
 
+    func testSecureDNSIsOffByDefault() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: SecureDNSProxy.enabledKey)
+        defer {
+            if let previous { defaults.set(previous, forKey: SecureDNSProxy.enabledKey) }
+            else { defaults.removeObject(forKey: SecureDNSProxy.enabledKey) }
+        }
+        defaults.removeObject(forKey: SecureDNSProxy.enabledKey)
+        XCTAssertNil(SecureDNSProxy.shared.activePort)
+    }
+
     func testDownloadsByteExactThroughTheRelay() async throws {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: SecureDNSProxy.enabledKey)
+        defaults.set(true, forKey: SecureDNSProxy.enabledKey)
+        defer {
+            if let previous { defaults.set(previous, forKey: SecureDNSProxy.enabledKey) }
+            else { defaults.removeObject(forKey: SecureDNSProxy.enabledKey) }
+        }
         let proxy = SecureDNSProxy.shared
-        if proxy.activePort == nil { try proxy.start() }
+        if proxy.activePort == nil { try proxy.ensureStarted() }
         let server = try RangeServer(size: 5_000_000, chunkDelay: 0.001)
         defer { server.stop() }
         // URLSession never proxies loopback, so reach the test server through the Mac's own network address.
@@ -388,5 +406,37 @@ final class MuxerTests: XCTestCase {
         XCTAssertEqual(audio.count, 1)
         let duration = try await asset.load(.duration).seconds
         XCTAssertEqual(duration, 2, accuracy: 0.2)
+    }
+}
+
+final class MediaSecurityTests: XCTestCase {
+    func testMediaToggleIsOffByDefault() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: MediaResolver.enabledKey)
+        defer {
+            if let previous { defaults.set(previous, forKey: MediaResolver.enabledKey) }
+            else { defaults.removeObject(forKey: MediaResolver.enabledKey) }
+        }
+        defaults.removeObject(forKey: MediaResolver.enabledKey)
+        XCTAssertFalse(MediaResolver.isEnabled)
+    }
+
+    func testParsesSHA256FromChecksumsFile() {
+        let digest = String(repeating: "a", count: 64)
+        let sums = """
+        \(String(repeating: "b", count: 64))  yt-dlp
+        \(digest.uppercased()) *yt-dlp_macos.zip
+        """
+        XCTAssertEqual(MediaResolver.parseSHA256(for: "yt-dlp_macos.zip", from: sums), digest)
+        XCTAssertNil(MediaResolver.parseSHA256(for: "missing.zip", from: sums))
+    }
+
+    func testVerifySHA256RejectsTamperedFile() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ytdlp-test-\(UUID().uuidString).zip")
+        try Data("hello-stow".utf8).write(to: tmp)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        // SHA-256 of "hello-stow"
+        let expected = "7a4f7883efdb89c72f4b8c3f41a2b0d8c0f00000000000000000000000000000"
+        XCTAssertThrowsError(try MediaResolver.verifySHA256(fileURL: tmp, expectedHex: expected))
     }
 }

@@ -39,7 +39,7 @@ struct AddURLSheet: View {
                 .onSubmit(next)
             switch phase {
             case .editing:
-                Text(isVideoPage ? "MDM will look up the available qualities." : "Paste a file link or a video page.")
+                Text(isVideoPage ? "Stow will look up the available qualities." : "Paste a file link or a video page.")
                     .font(.callout).foregroundStyle(.secondary)
             case .probing:
                 HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Finding qualities…") }

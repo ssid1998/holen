@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum MediaError: LocalizedError {
@@ -26,7 +27,12 @@ public enum MediaError: LocalizedError {
 /// because YouTube breaks old versions within weeks. It uses the folder build: the single-file build
 /// unpacks itself on every run, and macOS re-scans those fresh files, which cost about 9 s per probe.
 public actor MediaResolver {
+    public static let enabledKey = "mediaDownloadsEnabled"
+    public static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+
+    private static let assetName = "yt-dlp_macos.zip"
     private static let releaseURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos.zip")!
+    private static let checksumsURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS")!
     private static let updateInterval: TimeInterval = 3 * 24 * 3600
     private static let cacheLifetime: TimeInterval = 15 * 60
     private static let searchPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
@@ -170,11 +176,52 @@ public actor MediaResolver {
         }
     }
 
-    /// Unpacks the latest release next to the current one, then swaps it in.
+    /// Extracts the expected lowercase SHA-256 hex digest for `assetName` from a `SHA2-256SUMS` file.
+    static func parseSHA256(for assetName: String, from sumsText: String) -> String? {
+        for rawLine in sumsText.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 2 else { continue }
+            let hash = String(parts[0]).lowercased()
+            let filePart = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            let normalizedFile = filePart.hasPrefix("*") ? String(filePart.dropFirst()) : filePart
+            if normalizedFile == assetName || normalizedFile.hasSuffix("/" + assetName) {
+                guard hash.count == 64, hash.allSatisfy({ $0.isHexDigit }) else { return nil }
+                return hash
+            }
+        }
+        return nil
+    }
+
+    /// Computes streaming SHA-256 for a file and verifies it against `expectedHex`.
+    static func verifySHA256(fileURL: URL, expectedHex: String) throws {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        let actualHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        guard actualHex == expectedHex.lowercased() else {
+            throw MediaError.ytDlpUnavailable("yt-dlp checksum verification failed")
+        }
+    }
+
+    /// Unpacks the latest release next to the current one after SHA-256 verification, then swaps it in.
     private static func download(into directory: URL) async throws {
         let fm = FileManager.default
+        let (sumsData, sumsResponse) = try await URLSession.shared.data(from: checksumsURL)
+        guard (sumsResponse as? HTTPURLResponse)?.statusCode == 200,
+              let sumsText = String(data: sumsData, encoding: .utf8),
+              let expectedHash = parseSHA256(for: assetName, from: sumsText) else {
+            throw MediaError.ytDlpUnavailable("could not fetch yt-dlp SHA-256 checksums")
+        }
         let (zip, response) = try await URLSession.shared.download(from: releaseURL)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw MediaError.ytDlpUnavailable("download failed") }
+        try verifySHA256(fileURL: zip, expectedHex: expectedHash)
         let staging = directory.deletingLastPathComponent().appendingPathComponent("yt-dlp-\(UUID().uuidString)")
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: staging) }

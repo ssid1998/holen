@@ -7,7 +7,7 @@ import Network
 /// end to end inside the CONNECT tunnel, so certificates are checked as usual.
 public final class SecureDNSProxy: @unchecked Sendable {
     public static let shared = SecureDNSProxy()
-    static let enabledKey = "useSecureDNS"
+    public static let enabledKey = "useSecureDNS"
 
     private let queue = DispatchQueue(label: "mdm.secure-dns")
     private var listener: NWListener?
@@ -18,7 +18,12 @@ public final class SecureDNSProxy: @unchecked Sendable {
 
     /// The proxy's port while it runs and the user has secure DNS on.
     public var activePort: UInt16? {
-        UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? true ? queue.sync { _port } : nil
+        UserDefaults.standard.bool(forKey: Self.enabledKey) ? queue.sync { _port } : nil
+    }
+
+    public func ensureStarted() throws {
+        if queue.sync(execute: { listener != nil }) { return }
+        try start()
     }
 
     /// For yt-dlp's `--proxy`.

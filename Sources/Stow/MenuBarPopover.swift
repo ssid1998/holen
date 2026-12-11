@@ -27,7 +27,7 @@ struct MenuBarPopover: View {
         let speed = manager.live.values.reduce(0) { $0 + $1.speed }
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(running.isEmpty ? "MDM" : "MDM · \(running.count) active").font(.headline)
+                Text(running.isEmpty ? "Stow" : "Stow · \(running.count) active").font(.headline)
                 Spacer()
                 if speed > 1 { Text(Format.speed(speed)).monospacedDigit().foregroundStyle(.secondary) }
             }

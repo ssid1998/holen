@@ -1,18 +1,19 @@
 #!/bin/sh
-# Builds dist/MDM.app (universal, ad-hoc signed) and dist/MDM.zip.
+# Builds dist/Stow.app (universal, ad-hoc signed) and dist/Stow.zip.
 set -eu
 cd "$(dirname "$0")/.."
 
 swift build -c release --arch arm64 --arch x86_64
-BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/MDM"
+BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/Stow"
 
-# The version is the latest release tag, so Options and the extension show which build is running.
 VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')"
 VERSION="${VERSION:-1.0}"
-APP=dist/MDM.app
+APP=dist/Stow.app
 rm -rf dist
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/MDM"
+cp "$BIN" "$APP/Contents/MacOS/Stow"
+cp LICENSE "$APP/Contents/Resources/LICENSE"
+cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
 swift scripts/make-icon.swift dist/AppIcon.iconset
 iconutil -c icns dist/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
@@ -28,10 +29,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>MDM</string>
-  <key>CFBundleDisplayName</key><string>MDM</string>
-  <key>CFBundleIdentifier</key><string>com.rizaardiyanto.mdm</string>
-  <key>CFBundleExecutable</key><string>MDM</string>
+  <key>CFBundleName</key><string>Stow</string>
+  <key>CFBundleDisplayName</key><string>Stow</string>
+  <key>CFBundleIdentifier</key><string>com.siddhanth.stow</string>
+  <key>CFBundleExecutable</key><string>Stow</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
@@ -42,8 +43,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
-      <key>CFBundleURLName</key><string>com.rizaardiyanto.mdm</string>
-      <key>CFBundleURLSchemes</key><array><string>mdm</string></array>
+      <key>CFBundleURLName</key><string>com.siddhanth.stow</string>
+      <key>CFBundleURLSchemes</key><array><string>stow</string></array>
     </dict>
   </array>
 </dict>
@@ -51,5 +52,5 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 codesign --force --deep --sign - "$APP"
-ditto -c -k --keepParent "$APP" dist/MDM.zip
+ditto -c -k --keepParent "$APP" dist/Stow.zip
 echo "Built $APP"
