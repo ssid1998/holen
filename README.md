@@ -1,5 +1,5 @@
-# Whisk (Working Codename)
+# Stow
 
-Smart macOS download manager & Downloads organizer (native Swift / SwiftUI / AppKit, forked from `rizaardiyanto1412/mdm` under MIT).
+Smart macOS download manager and Downloads organizer, built in native Swift / SwiftUI / AppKit.
 
-> Status: Phase 1 planning & setup. Product name and Phase 1 decisions pending final sign-off before Phase 2 implementation begins.
+Forked from [rizaardiyanto1412/mdm](https://github.com/rizaardiyanto1412/mdm) (`MIT`). See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

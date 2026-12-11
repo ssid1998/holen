@@ -1,0 +1,56 @@
+{
+ "title": "x36xhzz",
+ "duration": 634,
+ "formats": [
+  {
+   "format_id": "240",
+   "ext": "mp4",
+   "vcodec": "avc1.42000d",
+   "acodec": "mp4a.40.5",
+   "height": 184,
+   "tbr": 246.44,
+   "protocol": "m3u8_native",
+   "url": "https://media.example/240"
+  },
+  {
+   "format_id": "380",
+   "ext": "mp4",
+   "vcodec": "avc1.420016",
+   "acodec": "mp4a.40.5",
+   "height": 288,
+   "tbr": 460.56,
+   "protocol": "m3u8_native",
+   "url": "https://media.example/380"
+  },
+  {
+   "format_id": "480",
+   "ext": "mp4",
+   "vcodec": "avc1.64001f",
+   "acodec": "mp4a.40.2",
+   "height": 480,
+   "tbr": 836.28,
+   "protocol": "m3u8_native",
+   "url": "https://media.example/480"
+  },
+  {
+   "format_id": "720",
+   "ext": "mp4",
+   "vcodec": "avc1.64001f",
+   "acodec": "mp4a.40.2",
+   "height": 720,
+   "tbr": 2149.28,
+   "protocol": "m3u8_native",
+   "url": "https://media.example/720"
+  },
+  {
+   "format_id": "1080",
+   "ext": "mp4",
+   "vcodec": "avc1.640028",
+   "acodec": "mp4a.40.2",
+   "height": 1080,
+   "tbr": 6221.6,
+   "protocol": "m3u8_native",
+   "url": "https://media.example/1080"
+  }
+ ]
+}
