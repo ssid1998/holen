@@ -85,7 +85,7 @@ try {
   await page.locator('video').evaluate(video => video.play());
   const shadow = await shadowSession(page);
   await waitFor(() => shadow(root => !!root.querySelector('.pill')), 'Video overlay did not mount');
-  assert.equal(await page.locator('mdm-video-download').evaluate(host => host.shadowRoot), null);
+  assert.equal(await page.locator('stow-video-download').evaluate(host => host.shadowRoot), null);
   await page.locator('video').hover();
   await waitFor(() => shadow(root => getComputedStyle(root.querySelector('.pill')).opacity === '1'), 'Pill did not fade in');
   await page.screenshot({ path: `${artifacts}/button.png` });
@@ -157,8 +157,8 @@ try {
     document.querySelector('h1').after(button);
   });
   await page.getByRole('button', { name: 'Test fullscreen' }).click();
-  await waitFor(() => page.evaluate(() => document.querySelector('mdm-video-download')?.parentElement === document.fullscreenElement), 'Overlay missing in fullscreen').catch(async error => {
-    log(JSON.stringify(await page.evaluate(() => ({ fullscreen: document.fullscreenElement?.outerHTML.slice(0, 100), hosts: [...document.querySelectorAll('mdm-video-download')].map(host => ({ parent: host.parentElement?.tagName, id: host.parentElement?.id })), enabled: document.fullscreenEnabled }))));
+  await waitFor(() => page.evaluate(() => document.querySelector('stow-video-download')?.parentElement === document.fullscreenElement), 'Overlay missing in fullscreen').catch(async error => {
+    log(JSON.stringify(await page.evaluate(() => ({ fullscreen: document.fullscreenElement?.outerHTML.slice(0, 100), hosts: [...document.querySelectorAll('stow-video-download')].map(host => ({ parent: host.parentElement?.tagName, id: host.parentElement?.id })), enabled: document.fullscreenEnabled }))));
     await page.screenshot({ path: `${artifacts}/fullscreen-failure.png` });
     throw error;
   });
@@ -168,7 +168,7 @@ try {
     document.dispatchEvent(new Event('yt-navigate-finish'));
     document.querySelector('video').replaceWith(document.querySelector('video').cloneNode(true));
   });
-  await waitFor(() => page.locator('mdm-video-download').count().then(count => count === 1), 'SPA left orphan overlays');
+  await waitFor(() => page.locator('stow-video-download').count().then(count => count === 1), 'SPA left orphan overlays');
   log('PASS fullscreen reparenting and SPA video replacement');
 
   // A feed holds many videos, so each one must resolve to its own post, not the page it sits on.
@@ -230,13 +230,13 @@ try {
     await youtube.locator('.ytp-size-button').click();
     await waitFor(() => youtube.evaluate(() => {
       const video = document.querySelector('video').getBoundingClientRect();
-      const host = document.querySelector('mdm-video-download').getBoundingClientRect();
+      const host = document.querySelector('stow-video-download').getBoundingClientRect();
       return video.width > 0 && Math.abs(host.top - video.top - 12) < 2 && Math.abs(host.right - video.right) < 20;
     }), 'YouTube theater overlay did not follow video');
     await youtube.locator('video').first().hover();
     await youtube.screenshot({ path: `${artifacts}/youtube-theater.png` });
     await youtube.locator('.ytp-fullscreen-button').click();
-    await waitFor(() => youtube.evaluate(() => document.fullscreenElement && document.querySelector('mdm-video-download').parentElement === document.fullscreenElement), 'YouTube fullscreen overlay missing');
+    await waitFor(() => youtube.evaluate(() => document.fullscreenElement && document.querySelector('stow-video-download').parentElement === document.fullscreenElement), 'YouTube fullscreen overlay missing');
     await youtube.locator('video').first().hover();
     await youtube.screenshot({ path: `${artifacts}/youtube-fullscreen.png` });
     await youtube.evaluate(() => document.exitFullscreen());

@@ -339,20 +339,31 @@ final class ChangedFileTests: XCTestCase {
 }
 
 final class LocalServerTests: XCTestCase {
-    private func request(host: String?, origin: String? = nil, client: String? = "extension") -> LocalServer.Request {
+    private func request(
+        method: String = "GET",
+        host: String?,
+        origin: String? = nil,
+        client: String? = "extension"
+    ) -> LocalServer.Request {
         var headers: [String: String] = [:]
         headers["host"] = host
         headers["origin"] = origin
-        headers["x-mdm-client"] = client
-        return LocalServer.Request(method: "GET", path: "/v1/ping", headers: headers, body: Data())
+        headers[LocalServer.clientHeaderName] = client
+        return LocalServer.Request(method: method, path: "/v1/ping", headers: headers, body: Data())
     }
 
-    func testOnlyTheExtensionOnLoopbackIsTrusted() {
-        XCTAssertTrue(LocalServer.isTrusted(request(host: "127.0.0.1:47321", origin: "chrome-extension://abc")))
-        XCTAssertTrue(LocalServer.isTrusted(request(host: "127.0.0.1:47321")))
-        XCTAssertFalse(LocalServer.isTrusted(request(host: "evil.example:47321")), "DNS rebinding")
-        XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:47321", origin: "https://evil.example")))
-        XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:47321", client: nil)))
+    func testOnlyPinnedExtensionOrCLIOnLoopbackIsTrusted() {
+        let port = LocalServer.port
+        let pinnedOrigin = "chrome-extension://\(LocalServer.defaultPinnedExtensionID)"
+        XCTAssertTrue(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: pinnedOrigin)))
+        XCTAssertTrue(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)")))
+        XCTAssertTrue(LocalServer.isTrusted(request(host: "localhost:\(port)", client: "cli")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "OPTIONS", host: "127.0.0.1:\(port)", origin: pinnedOrigin)), "CORS preflight refused")
+        XCTAssertFalse(LocalServer.isTrusted(request(host: "evil.example:\(port)", origin: pinnedOrigin)), "DNS rebinding")
+        XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: "https://evil.example")))
+        XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: "chrome-extension://otherextensionid")))
+        XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: pinnedOrigin, client: "cli")))
+        XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", client: nil)))
     }
 
     func testForgetsCookiesAfterSignOut() async throws {
@@ -385,10 +396,10 @@ final class LocalServerTests: XCTestCase {
     }
 
     func testParseWaitsForFullBody() {
-        let head = "POST /v1/download HTTP/1.1\r\nX-MDM-Client: extension\r\nContent-Length: 4\r\n\r\n"
+        let head = "POST /v1/download HTTP/1.1\r\nX-Stow-Client: extension\r\nContent-Length: 4\r\n\r\n"
         XCTAssertNil(LocalServer.parse(Data((head + "ab").utf8)))
         let request = LocalServer.parse(Data((head + "abcd").utf8))
-        XCTAssertEqual(request?.headers["x-mdm-client"], "extension")
+        XCTAssertEqual(request?.headers[LocalServer.clientHeaderName], "extension")
         XCTAssertEqual(request?.body, Data("abcd".utf8))
     }
 }
@@ -599,6 +610,379 @@ final class DownloadOrganizerIntegrationTests: XCTestCase {
         let decisionReady = await gate.evaluateOnce(url: placeholder, in: tempRoot)
         guard case .ready = decisionReady else {
             return XCTFail("Expected .ready after unregistering in-flight, got \(decisionReady)")
+        }
+    }
+}
+
+final class S3BridgeAndCLIIntegrationTests: XCTestCase {
+    @MainActor
+    private func makeFixture() async throws -> (
+        tempRoot: URL,
+        downloads: URL,
+        support: URL,
+        manager: DownloadManager,
+        authStore: BridgeAuthStore,
+        safetyGate: SafetyGate,
+        metadataStore: SourceMetadataStore,
+        server: LocalServer,
+        port: UInt16,
+        suiteName: String
+    ) {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StowS3Bridge-\(UUID().uuidString)")
+        let downloads = tempRoot.appendingPathComponent("Downloads")
+        let support = tempRoot.appendingPathComponent("Support")
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+
+        let suiteName = "com.siddhanth.stow.s3tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.set(downloads.path, forKey: "downloadDirectory")
+        let manager = DownloadManager(supportDirectory: support, defaults: defaults)
+        let authStore = BridgeAuthStore(supportDirectory: support)
+        let safetyGate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0,
+            noEvidenceCooldown: 0,
+            stabilityInterval: 0,
+            stabilitySamples: 1
+        ))
+        let metadataStore = SourceMetadataStore(storageURL: support.appendingPathComponent("source-metadata.json"))
+
+        let handler = ExtensionAPI.handler(
+            for: manager,
+            authStore: authStore,
+            watchedRoots: { [downloads] },
+            mediaEnabled: { false },
+            onAnnotate: { req in
+                await metadataStore.annotate(
+                    url: req.fileURL,
+                    sourceApp: req.sourceApp,
+                    sourceURLs: req.sourceURL.map { [$0] } ?? [],
+                    tag: req.tag
+                )
+                if req.sourceURL != nil {
+                    await safetyGate.markDownloadEvidence(for: req.fileURL)
+                }
+            },
+            onHold: { fileURL, seconds in
+                await safetyGate.hold(url: fileURL, duration: seconds)
+            },
+            onRequest: { incoming in
+                if case .direct(let url, let referrer, let fileName, let headers, let sourceApp, let tag) = incoming {
+                    manager.add(
+                        url: url,
+                        referrer: referrer,
+                        fileName: fileName,
+                        headers: headers,
+                        directory: downloads,
+                        sourceApp: sourceApp,
+                        tag: tag,
+                        start: false
+                    )
+                }
+            }
+        )
+
+        let server = LocalServer(port: 0, authStore: authStore, handler: handler)
+        let port = try await server.startAndWait()
+        return (tempRoot, downloads, support, manager, authStore, safetyGate, metadataStore, server, port, suiteName)
+    }
+
+    private func sendHTTP(
+        method: String,
+        port: UInt16,
+        path: String,
+        headers: [String: String],
+        body: Any? = nil
+    ) async throws -> (Int, [String: Any]) {
+        let url = URL(string: "http://127.0.0.1:\(port)\(path)")!
+        var req = URLRequest(url: url, timeoutInterval: 5)
+        req.httpMethod = method
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as! HTTPURLResponse).statusCode
+        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        return (status, json)
+    }
+
+    @MainActor
+    func testTokenFile0600OneTimePairingAndUnauthorizedRejections() async throws {
+        let f = try await makeFixture()
+        defer {
+            f.server.stop()
+            UserDefaults.standard.removePersistentDomain(forName: f.suiteName)
+            try? FileManager.default.removeItem(at: f.tempRoot)
+        }
+
+        // Verify api-token exists with 0600 permissions.
+        var st = Darwin.stat()
+        XCTAssertEqual(stat(f.authStore.apiTokenURL.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        // 1. Unauthenticated / invalid bearer -> 401.
+        let (unauthStatus, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "cli"]
+        )
+        XCTAssertEqual(unauthStatus, 401)
+
+        let (badBearerStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/files/hold",
+            headers: ["X-Stow-Client": "cli", "Authorization": "Bearer wrong-token"],
+            body: ["path": f.downloads.appendingPathComponent("x.pdf").path, "seconds": 60]
+        )
+        XCTAssertEqual(badBearerStatus, 401)
+
+        // 2. Unpinned extension origin -> 403.
+        let code = f.authStore.currentPairingCode()
+        let (badOriginStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": "chrome-extension://unpinnedid"],
+            body: ["pairingCode": code]
+        )
+        XCTAssertEqual(badOriginStatus, 403)
+
+        // 3. Valid one-time pairing from pinned extension origin -> 200; replay -> 403.
+        let pinnedOrigin = "chrome-extension://\(LocalServer.defaultPinnedExtensionID)"
+        let (pairStatus, pairJSON) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": pinnedOrigin],
+            body: ["pairingCode": code]
+        )
+        XCTAssertEqual(pairStatus, 200)
+        let extToken = try XCTUnwrap(pairJSON["token"] as? String)
+        XCTAssertEqual(pairJSON["mediaEnabled"] as? Bool, false)
+
+        let (replayStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": pinnedOrigin],
+            body: ["pairingCode": code]
+        )
+        XCTAssertEqual(replayStatus, 403)
+
+        // 4. Paired token accesses /v1/ping -> 200; media endpoints gated -> 403 when Media is OFF.
+        let (pingStatus, pingJSON) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Authorization": "Bearer \(extToken)"]
+        )
+        XCTAssertEqual(pingStatus, 200)
+        XCTAssertEqual(pingJSON["app"] as? String, "Stow")
+        XCTAssertEqual(pingJSON["mediaEnabled"] as? Bool, false)
+
+        let (probeStatus, probeJSON) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/media/probe",
+            headers: ["X-Stow-Client": "extension", "Authorization": "Bearer \(extToken)"],
+            body: ["pageURL": "https://example.com/video"]
+        )
+        XCTAssertEqual(probeStatus, 403)
+        XCTAssertTrue((probeJSON["error"] as? String)?.localizedCaseInsensitiveContains("disabled") ?? false)
+
+        let (mediaDLStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/media/download",
+            headers: ["X-Stow-Client": "extension", "Authorization": "Bearer \(extToken)"],
+            body: ["pageURL": "https://example.com/video", "optionID": "18"]
+        )
+        XCTAssertEqual(mediaDLStatus, 403)
+    }
+
+    @MainActor
+    func testAnnotateHoldDownloadTagAndPathTraversalRejectionBS01() async throws {
+        let f = try await makeFixture()
+        let rangeServer = try RangeServer(size: 1024)
+        defer {
+            rangeServer.stop()
+            f.server.stop()
+            UserDefaults.standard.removePersistentDomain(forName: f.suiteName)
+            try? FileManager.default.removeItem(at: f.tempRoot)
+        }
+
+        let cliToken = f.authStore.currentAPIToken()
+        let cliHeaders = ["X-Stow-Client": "cli", "Authorization": "Bearer \(cliToken)"]
+
+        // Create a real file in watched Downloads, a nested file, and an escaping symlink.
+        let reportURL = f.downloads.appendingPathComponent("report.pdf")
+        try Data("%PDF-1.4 payload".utf8).write(to: reportURL)
+
+        let subfolder = f.downloads.appendingPathComponent("Subfolder")
+        try FileManager.default.createDirectory(at: subfolder, withIntermediateDirectories: true)
+        let nestedURL = subfolder.appendingPathComponent("nested.pdf")
+        try Data("nested".utf8).write(to: nestedURL)
+
+        let outsideTarget = f.tempRoot.appendingPathComponent("outside-secret.txt")
+        try Data("secret".utf8).write(to: outsideTarget)
+        let symlinkEscape = f.downloads.appendingPathComponent("escape.txt")
+        try FileManager.default.createSymbolicLink(at: symlinkEscape, withDestinationURL: outsideTarget)
+
+        // Valid /v1/files/annotate.
+        let (annotateStatus, annotateJSON) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/files/annotate",
+            headers: cliHeaders,
+            body: [
+                "path": reportURL.path,
+                "sourceApp": "Search",
+                "url": "https://example.com/report.pdf",
+                "tag": "q4-research",
+            ]
+        )
+        XCTAssertEqual(annotateStatus, 200)
+        XCTAssertEqual(annotateJSON["sourceApp"] as? String, "Search")
+        XCTAssertEqual(annotateJSON["tag"] as? String, "q4-research")
+
+        let storedMeta = await f.metadataStore.metadata(for: reportURL)
+        XCTAssertEqual(storedMeta?.sourceApp, "Search")
+        XCTAssertEqual(storedMeta?.tag, "q4-research")
+        XCTAssertEqual(storedMeta?.primaryDomain, "example.com")
+
+        // Valid /v1/files/hold -> SafetyGate defers file.
+        let (holdStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/files/hold",
+            headers: cliHeaders,
+            body: ["path": reportURL.path, "seconds": 300]
+        )
+        XCTAssertEqual(holdStatus, 200)
+        let holdDecision = await f.safetyGate.evaluateOnce(url: reportURL, in: f.downloads)
+        guard case .wait(.held) = holdDecision else {
+            return XCTFail("Expected SafetyGate to hold file, got \(holdDecision)")
+        }
+
+        // BS-01: Path traversal, outside paths, nested paths, and symlink escapes must return 403.
+        for badPath in [
+            "../../etc/passwd",
+            "/etc/passwd",
+            f.downloads.path + "/../../etc/passwd",
+            nestedURL.path,
+            symlinkEscape.path,
+        ] {
+            let (badAnnotate, _) = try await sendHTTP(
+                method: "POST",
+                port: f.port,
+                path: "/v1/files/annotate",
+                headers: cliHeaders,
+                body: ["path": badPath, "sourceApp": "Terminal"]
+            )
+            XCTAssertEqual(badAnnotate, 403, "Expected 403 for annotate path \(badPath)")
+
+            let (badHold, _) = try await sendHTTP(
+                method: "POST",
+                port: f.port,
+                path: "/v1/files/hold",
+                headers: cliHeaders,
+                body: ["path": badPath, "seconds": 60]
+            )
+            XCTAssertEqual(badHold, 403, "Expected 403 for hold path \(badPath)")
+        }
+        let outsideMeta = await f.metadataStore.metadata(for: outsideTarget)
+        XCTAssertNil(outsideMeta)
+
+        // Valid /v1/download with sourceApp and tag.
+        let (dlStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/download",
+            headers: cliHeaders,
+            body: [
+                "url": rangeServer.url.absoluteString,
+                "fileName": "brief.pdf",
+                "sourceApp": "Brave",
+                "tag": "q4-research",
+            ]
+        )
+        XCTAssertEqual(dlStatus, 200)
+        XCTAssertEqual(f.manager.downloads.first?.sourceApp, "Brave")
+        XCTAssertEqual(f.manager.downloads.first?.tag, "q4-research")
+    }
+
+    @MainActor
+    func testStowCLIGetAnnotateAndHoldSubcommands() async throws {
+        let f = try await makeFixture()
+        let rangeServer = try RangeServer(size: 512)
+        defer {
+            rangeServer.stop()
+            f.server.stop()
+            UserDefaults.standard.removePersistentDomain(forName: f.suiteName)
+            try? FileManager.default.removeItem(at: f.tempRoot)
+        }
+
+        let exportURL = f.downloads.appendingPathComponent("export.csv")
+        try Data("a,b\n1,2\n".utf8).write(to: exportURL)
+
+        let env = [
+            "STOW_PORT": String(f.port),
+            "STOW_API_TOKEN": f.authStore.currentAPIToken(),
+        ]
+
+        // 1. stow get <url> --tag q4-research
+        let getOpts = try StowCLIParser.parse(
+            arguments: ["get", rangeServer.url.absoluteString, "--tag", "q4-research", "--filename", "cli-report.pdf"],
+            environment: env,
+            currentDirectory: f.downloads
+        )
+        _ = try await StowCLIRunner.execute(options: getOpts)
+        XCTAssertEqual(f.manager.downloads.first?.sourceApp, "Terminal")
+        XCTAssertEqual(f.manager.downloads.first?.tag, "q4-research")
+        XCTAssertEqual(f.manager.downloads.first?.fileName, "cli-report.pdf")
+
+        // 2. stow annotate <path> --source Search --tag q4-research
+        let annotateOpts = try StowCLIParser.parse(
+            arguments: ["annotate", "export.csv", "--source", "Search", "--tag", "finance-q4"],
+            environment: env,
+            currentDirectory: f.downloads
+        )
+        _ = try await StowCLIRunner.execute(options: annotateOpts)
+        let meta = await f.metadataStore.metadata(for: exportURL)
+        XCTAssertEqual(meta?.sourceApp, "Search")
+        XCTAssertEqual(meta?.tag, "finance-q4")
+
+        // 3. stow hold <path> --minutes 30 (reads token directly from 0600 token file)
+        let holdOpts = try StowCLIParser.parse(
+            arguments: ["hold", exportURL.path, "--minutes", "30", "--port", String(f.port), "--token-file", f.authStore.apiTokenURL.path],
+            environment: [:],
+            currentDirectory: f.downloads
+        )
+        _ = try await StowCLIRunner.execute(options: holdOpts)
+        let holdDecision = await f.safetyGate.evaluateOnce(url: exportURL, in: f.downloads)
+        guard case .wait(.held) = holdDecision else {
+            return XCTFail("Expected CLI hold to register in SafetyGate, got \(holdDecision)")
+        }
+
+        // 4. stow hold on path outside watched root fails cleanly.
+        let badHoldOpts = try StowCLIParser.parse(
+            arguments: ["hold", "/etc/passwd", "--seconds", "30"],
+            environment: env,
+            currentDirectory: f.downloads
+        )
+        do {
+            _ = try await StowCLIRunner.execute(options: badHoldOpts)
+            XCTFail("Expected CLI hold outside watched folder to fail")
+        } catch let error as StowCLIError {
+            guard case .httpError(let status, _) = error else {
+                return XCTFail("Expected httpError, got \(error)")
+            }
+            XCTAssertEqual(status, 403)
         }
     }
 }

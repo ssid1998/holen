@@ -1,10 +1,11 @@
 (() => {
   const overlays = new Map();
-  const arrow = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 16v5h14v-5"/></svg>';
+  const arrow = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 16v5h14v-5"/></svg>';
   const send = message => chrome.runtime.sendMessage(message);
   const http = url => /^https?:\/\//i.test(url || '');
   let scheduled = false;
-  // Probing a page takes a couple of seconds, so it starts on hover and the click reuses the result.
+  let mediaEnabled = false;
+
   const probes = new Map();
   function probeFor(url) {
     if (!probes.has(url)) {
@@ -21,8 +22,6 @@
     return probes.get(url);
   }
 
-  // Feeds show many videos on one page, so a video's address is the post it sits in, not the page.
-  // Each entry matches a post's own link path on that site.
   const postLinks = [
     [/(^|\.)(x|twitter)\.com$/, /^\/[^/]+\/status\/\d+/],
     [/(^|\.)instagram\.com$/, /^\/(p|reel|reels|tv)\/[\w-]+/],
@@ -42,7 +41,6 @@
 
   function pageURL(video) {
     const page = new URL(location.href);
-    // YouTube's main player belongs to the page; its sidebar is full of other videos' links.
     if (video?.closest('#movie_player, #shorts-player')) return canonical(page);
     const pattern = postLinks.find(([host]) => host.test(page.hostname))?.[1];
     if (pattern && video) {
@@ -58,19 +56,26 @@
   }
 
   function createOverlay(video) {
-    const host = document.createElement('mdm-video-download');
+    const host = document.createElement('stow-video-download');
     host.style.cssText = 'all:initial!important;position:fixed!important;z-index:2147483647!important;pointer-events:none!important;';
     const root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = `<style>
       :host { color-scheme:dark; } * { box-sizing:border-box; }
-      button { font:500 13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#fff;cursor:pointer;border:0; }
-      .pill { display:flex;gap:7px;align-items:center;padding:8px 12px;border-radius:20px;background:rgba(24,27,34,.88);box-shadow:0 2px 12px #0005;backdrop-filter:blur(12px);opacity:0;transition:opacity .16s;pointer-events:none; }
-      .pill.visible,.pill:focus-visible { opacity:1;pointer-events:auto; } button:hover { background:#343c4d; } button:focus-visible { outline:2px solid #7daeff;outline-offset:2px; }
-      .menu { position:absolute;right:0;top:42px;width:290px;max-width:calc(100vw - 24px);max-height:60vh;overflow:auto;border:1px solid #ffffff24;border-radius:12px;background:#1b1e26;box-shadow:0 8px 32px #0007;padding:6px;pointer-events:auto;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#e8eaf0; }
-      [hidden] { display:none!important; } .title { padding:9px 10px;color:#abb4c5;font-weight:600;overflow-wrap:anywhere; }
-      .row { width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;text-align:left;padding:11px 10px;border-radius:7px;background:transparent; } .detail { font-size:12px;color:#a7b2c5;white-space:nowrap; } .status { padding:12px 10px;line-height:1.5;overflow-wrap:anywhere; } .spinner { display:inline-block;width:12px;height:12px;margin-right:8px;border:2px solid #72809b;border-top-color:#fff;border-radius:50%;animation:spin .8s linear infinite; } @keyframes spin { to { transform:rotate(360deg); } }
-    </style><button class="pill" aria-label="Download this video" aria-haspopup="menu" aria-expanded="false">${arrow}Download</button><div class="menu" role="menu" hidden></div>`;
-    const pill = root.querySelector('.pill');
+      button { font:500 12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#dadada;cursor:pointer;border:0; }
+      .action { display:flex;gap:6px;align-items:center;padding:7px 10px;border-radius:8px;border:1px solid #363636;background:#1e1e1e;opacity:0;transition:opacity .14s;pointer-events:none; }
+      .action.visible,.action:focus-visible { opacity:1;pointer-events:auto; }
+      button:hover { background:#363636; }
+      button:focus-visible { outline:2px solid #f59e0b;outline-offset:2px; }
+      .menu { position:absolute;right:0;top:38px;width:284px;max-width:calc(100vw - 24px);max-height:60vh;overflow:auto;border:1px solid #363636;border-radius:10px;background:#1e1e1e;padding:4px;pointer-events:auto;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#dadada; }
+      [hidden] { display:none!important; }
+      .title { padding:8px 10px;color:#bababa;font-weight:600;overflow-wrap:anywhere;border-bottom:1px solid #363636;margin-bottom:2px; }
+      .row { width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;text-align:left;padding:8px 10px;border-radius:4px;background:transparent; }
+      .detail { font-size:11px;color:#999999;white-space:nowrap;font-variant-numeric:tabular-nums; }
+      .status { padding:10px;line-height:1.45;color:#bababa;overflow-wrap:anywhere; }
+      .spinner { display:inline-block;width:11px;height:11px;margin-right:8px;border:2px solid #5a5a5a;border-top-color:#f59e0b;border-radius:50%;animation:spin .8s linear infinite; }
+      @keyframes spin { to { transform:rotate(360deg); } }
+    </style><button class="action" aria-label="Download this video" aria-haspopup="menu" aria-expanded="false">${arrow}Download</button><div class="menu" role="menu" hidden></div>`;
+    const actionBtn = root.querySelector('.action');
     const menu = root.querySelector('.menu');
     let generation = 0;
     let hovered = false;
@@ -79,7 +84,7 @@
     function close() {
       generation++;
       menu.hidden = true;
-      pill.setAttribute('aria-expanded', 'false');
+      actionBtn.setAttribute('aria-expanded', 'false');
       update();
     }
     function status(text, spinner = false) {
@@ -109,19 +114,16 @@
       return button;
     }
     async function handoff(message, token) {
-      status('Sending to MDM…', true);
+      status('Sending to Stow…', true);
       try {
         const result = await send(message);
         if (generation !== token) return;
         if (!result.ok) { status(result.error); return; }
-        // MDM takes over with its own Download File Info window, so the menu just goes away.
         close();
       } catch {
-        if (generation === token) status('Reload this page to reconnect to MDM');
+        if (generation === token) status('Reload this page to reconnect to Stow');
       }
     }
-    // yt-dlp didn't recognize the page, so offer what the browser itself loaded for this tab:
-    // stream playlists (probed by MDM for their qualities) and plain video files.
     async function showSniffed(error, token) {
       const found = await send({ type: 'sniffed' }).catch(() => null);
       if (token !== generation) return;
@@ -133,7 +135,6 @@
       for (const playlist of playlists) {
         const result = await send({ type: 'probe', pageURL: playlist.url, referer: snapshot.referrer }).catch(() => null);
         if (token !== generation) return;
-        // The first playlist is normally the master list of qualities; later ones are single levels of it.
         if (result?.ok && result.data.options?.length) { sections.push({ playlist, options: result.data.options }); break; }
       }
       if (!sections.length && !files.length) {
@@ -171,40 +172,45 @@
           for (const option of result.data.options) {
             row(option.label, option.detail, () => handoff({ type: 'mediaDownload', pageURL: snapshot.pageURL, optionID: option.id }, token));
           }
+        } else if (result.code === 'media_disabled') {
+          mediaEnabled = false;
+          close();
+        } else if (result.code === 'unpaired') {
+          status('Pair this extension in the Stow toolbar popup first.');
         } else if (result.code === 'unreachable') {
-          status("MDM isn't running");
-          row('Open MDM', '', async () => {
+          status("Stow isn't running");
+          row('Open Stow', '', async () => {
             const opening = await send({ type: 'open' });
             if (token !== generation) return;
             if (!opening.ok) { status(opening.error); return; }
-            status('Waiting for MDM…', true);
+            status('Waiting for Stow…', true);
             for (let attempt = 0; attempt < 6 && token === generation; attempt++) {
               await new Promise(resolve => setTimeout(resolve, 1000));
               if (token !== generation) return;
               const ping = await send({ type: 'ping' });
               if (ping.ok) { await probe(token); return; }
             }
-            if (token === generation) status("MDM isn't running. Open MDM and try again.");
+            if (token === generation) status("Stow isn't running. Open Stow and try again.");
           });
         } else {
           await showSniffed(result.error, token);
         }
       } catch {
-        if (token === generation) status('Reload this page to reconnect to MDM');
+        if (generation === token) status('Reload this page to reconnect to Stow');
       }
       update();
     }
-    pill.addEventListener('click', () => {
+    actionBtn.addEventListener('click', () => {
       if (!menu.hidden) { close(); return; }
       for (const overlay of overlays.values()) overlay.close();
       snapshot = { pageURL: pageURL(video), referrer: location.href, source: video.currentSrc };
       menu.hidden = false;
-      pill.setAttribute('aria-expanded', 'true');
+      actionBtn.setAttribute('aria-expanded', 'true');
       probe(++generation);
       update();
     });
-    // Players stack controls and ads over the <video>, so hover is decided by geometry, not by events on it.
     function track(x, y) {
+      if (!mediaEnabled) return;
       const rect = video.getBoundingClientRect();
       const inside = x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
       if (inside === hovered) return;
@@ -216,6 +222,12 @@
     resize.observe(video);
 
     function update() {
+      if (!mediaEnabled) {
+        host.style.setProperty('display', 'none', 'important');
+        actionBtn.classList.remove('visible');
+        actionBtn.tabIndex = -1;
+        return;
+      }
       const rect = video.getBoundingClientRect();
       const style = getComputedStyle(video);
       const visible = rect.width >= 240 && rect.height >= 135 && rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth && style.visibility === 'visible' && style.display !== 'none';
@@ -225,8 +237,8 @@
       host.style.setProperty('display', visible ? 'block' : 'none', 'important');
       host.style.setProperty('top', `${Math.max(8, rect.top + 12)}px`, 'important');
       host.style.setProperty('left', `${Math.max(8, Math.min(innerWidth - 116, rect.right - 116))}px`, 'important');
-      pill.classList.toggle('visible', hovered || !menu.hidden);
-      pill.tabIndex = visible ? 0 : -1;
+      actionBtn.classList.toggle('visible', hovered || !menu.hidden);
+      actionBtn.tabIndex = visible ? 0 : -1;
     }
     update();
     return { host, close, update, track, destroy() {
@@ -238,6 +250,13 @@
 
   function scan() {
     scheduled = false;
+    if (!mediaEnabled) {
+      for (const [video, overlay] of overlays) {
+        overlay.destroy();
+        overlays.delete(video);
+      }
+      return;
+    }
     for (const [video, overlay] of overlays) {
       if (!video.isConnected) { overlay.destroy(); overlays.delete(video); }
       else overlay.update();
@@ -266,7 +285,23 @@
   addEventListener('scroll', schedule, true);
   addEventListener('resize', schedule);
   new MutationObserver(records => {
-    if (records.some(record => !record.target.closest?.('mdm-video-download'))) schedule();
+    if (records.some(record => !record.target.closest?.('stow-video-download'))) schedule();
   }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'src', 'hidden'] });
-  scan();
+
+  chrome.storage.local.get('mediaEnabled').then(({ mediaEnabled: saved = false }) => {
+    mediaEnabled = Boolean(saved);
+    scan();
+  }).catch(() => {});
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && Object.hasOwn(changes, 'mediaEnabled')) {
+      mediaEnabled = Boolean(changes.mediaEnabled.newValue);
+      scan();
+    }
+  });
+  send({ type: 'ping' }).then(result => {
+    if (result?.ok) {
+      mediaEnabled = Boolean(result.data?.mediaEnabled);
+      scan();
+    }
+  }).catch(() => {});
 })();

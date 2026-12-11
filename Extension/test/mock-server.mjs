@@ -7,7 +7,7 @@ export const qualities = {
     { id: '140', label: 'M4A audio', detail: '9.8 MB' },
   ],
 };
-export async function startMock({ port = 47321, log = console.log } = {}) {
+export async function startMock({ port = 47832, log = console.log } = {}) {
   const requests = [];
   const state = { probeFails: false, probeDelay: 150 };
   const server = http.createServer(async (request, response) => {
@@ -20,11 +20,11 @@ export async function startMock({ port = 47321, log = console.log } = {}) {
     requests.push(entry);
     log(JSON.stringify(entry));
     response.setHeader('Content-Type', 'application/json');
-    if (request.headers['x-mdm-client'] !== 'extension' || request.method === 'OPTIONS') {
+    if (request.headers['x-stow-client'] !== 'extension' || request.method === 'OPTIONS') {
       response.writeHead(403).end('{"error":"Forbidden"}'); return;
     }
     if (request.method === 'GET' && request.url === '/v1/ping') {
-      response.end('{"app":"MDM","version":"1.0"}'); return;
+      response.end('{"app":"Stow","version":"1.0"}'); return;
     }
     if (request.method === 'POST' && request.url === '/v1/media/probe') {
       await new Promise(resolve => setTimeout(resolve, state.probeDelay));
@@ -44,5 +44,5 @@ export async function startMock({ port = 47321, log = console.log } = {}) {
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   await startMock();
-  console.log('MDM mock listening on http://127.0.0.1:47321');
+  console.log('Stow mock listening on http://127.0.0.1:47832');
 }

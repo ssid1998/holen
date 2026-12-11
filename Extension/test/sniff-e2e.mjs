@@ -42,7 +42,7 @@ const tab = await context.newPage();
 await tab.goto(`http://127.0.0.1:${server.address().port}/`);
 await waitFor(() => tab.evaluate(() => document.getElementById('v').readyState >= 2), 'hls.js starts playback', 30000);
 assert.match(await tab.evaluate(() => document.getElementById('v').currentSrc), /^blob:/, 'player uses a blob, so there is no file URL to read');
-await waitFor(async () => (await tab.locator('mdm-video-download').count()) > 0, 'overlay attaches', 15000);
+await waitFor(async () => (await tab.locator('stow-video-download').count()) > 0, 'overlay attaches', 15000);
 
 const cdp = await context.newCDPSession(tab);
 await cdp.send('DOM.enable');

@@ -1,3 +1,44 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>MDM</title><link rel="stylesheet" href="popup.css"></head>
-<body><header><img src="icons/32.png" width="28" height="28" alt=""><h1>MDM</h1></header><p id="status" role="status">Connecting…</p><button id="open" hidden>Open MDM</button><label><span>Capture browser downloads</span><input id="capture" type="checkbox" role="switch"></label><script src="popup.js"></script></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Stow</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/32.png" width="24" height="24" alt="">
+    <h1>Stow</h1>
+  </header>
+  <p id="status" role="status">Connecting…</p>
+
+  <section id="pair-section" hidden>
+    <label class="stack" for="pairing-code">Pairing code</label>
+    <div class="pair-row">
+      <input id="pairing-code" type="text" placeholder="Enter code from Stow" autocomplete="off" spellcheck="false">
+      <button id="pair-btn" class="primary" type="button">Pair</button>
+    </div>
+    <p id="pair-error" class="error" hidden></p>
+  </section>
+
+  <button id="open" class="primary" type="button" hidden>Open Stow</button>
+
+  <div class="settings">
+    <label class="toggle-row">
+      <span>Capture browser downloads</span>
+      <input id="capture" type="checkbox" role="switch">
+    </label>
+    <label class="toggle-row">
+      <span>Source label</span>
+      <select id="source-app">
+        <option value="Auto">Auto</option>
+        <option value="Chrome">Chrome</option>
+        <option value="Brave">Brave</option>
+        <option value="Dia">Dia</option>
+        <option value="Arc">Arc</option>
+      </select>
+    </label>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

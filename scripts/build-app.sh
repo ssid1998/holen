@@ -4,14 +4,17 @@ set -eu
 cd "$(dirname "$0")/.."
 
 swift build -c release --arch arm64 --arch x86_64
-BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/Stow"
+BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+BIN="$BIN_DIR/Stow"
+CLI_BIN="$BIN_DIR/StowCLI"
 
 VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')"
 VERSION="${VERSION:-1.0}"
 APP=dist/Stow.app
 rm -rf dist
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Stow"
+cp "$CLI_BIN" "$APP/Contents/Helpers/stow"
 cp LICENSE "$APP/Contents/Resources/LICENSE"
 cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 

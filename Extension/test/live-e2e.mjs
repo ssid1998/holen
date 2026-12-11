@@ -25,7 +25,7 @@ async function waitFor(check, message, timeout) {
   throw new Error(message);
 }
 
-const ping = await fetch('http://127.0.0.1:47321/v1/ping', { headers: { 'X-MDM-Client': 'extension' } }).catch(() => null);
+const ping = await fetch('http://127.0.0.1:47832/v1/ping', { headers: { 'X-Stow-Client': 'extension' } }).catch(() => null);
 assert.ok(ping?.ok, 'MDM app is running');
 const before = new Set(downloads().map(d => d.id));
 
@@ -39,7 +39,7 @@ await page.goto(target, { waitUntil: 'domcontentloaded' });
 const video = page.locator('video').first();
 await video.waitFor({ state: 'visible', timeout: 30000 });
 // Content scripts load at document_idle, which comes late on ad-heavy pages.
-await waitFor(async () => (await page.locator('mdm-video-download').count()) > 0, 'extension overlay attaches', 30000);
+await waitFor(async () => (await page.locator('stow-video-download').count()) > 0, 'extension overlay attaches', 30000);
 await video.hover({ force: true });
 const at = await video.boundingBox();
 await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2, { steps: 5 });

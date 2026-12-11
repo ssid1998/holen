@@ -1,5 +1,6 @@
 import AppKit
 import MDMCore
+import StowOrganizer
 import SwiftUI
 import UserNotifications
 
@@ -79,6 +80,9 @@ struct StowApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let manager: DownloadManager
     let popups: Popups
+    let authStore: BridgeAuthStore
+    let safetyGate: SafetyGate
+    let metadataStore: SourceMetadataStore
     private var server: LocalServer?
 
     override init() {
@@ -87,7 +91,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         let manager = MainActor.assumeIsolated { DownloadManager(supportDirectory: support) }
         self.manager = manager
-        popups = MainActor.assumeIsolated { Popups(manager: manager) }
+        self.popups = MainActor.assumeIsolated { Popups(manager: manager) }
+        self.authStore = BridgeAuthStore(supportDirectory: support)
+        self.safetyGate = SafetyGate()
+        self.metadataStore = SourceMetadataStore(storageURL: support.appendingPathComponent("source-metadata.json"))
         super.init()
     }
 
@@ -99,10 +106,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSLog("Stow: secure DNS relay failed to start: \(error)")
             }
         }
-        let popups = popups
-        let server = LocalServer(handler: ExtensionAPI.handler(for: manager) { request in
-            popups.confirm(request)
-        })
+
+        let safetyGate = self.safetyGate
+        let metadataStore = self.metadataStore
+        let manager = self.manager
+        let popups = self.popups
+
+        MainActor.assumeIsolated {
+            manager.onInFlightStateChanged = { url, active in
+                if active {
+                    await safetyGate.registerInFlight(url: url)
+                } else {
+                    await safetyGate.unregisterInFlight(url: url)
+                }
+            }
+        }
+
+        let handler = ExtensionAPI.handler(
+            for: manager,
+            authStore: authStore,
+            watchedRoots: {
+                await MainActor.run { [manager.downloadDirectory] }
+            },
+            mediaEnabled: {
+                MediaResolver.isEnabled
+            },
+            onAnnotate: { annotation in
+                await metadataStore.annotate(
+                    url: annotation.fileURL,
+                    sourceApp: annotation.sourceApp,
+                    sourceURLs: annotation.sourceURL.map { [$0] } ?? [],
+                    tag: annotation.tag
+                )
+                if annotation.sourceURL != nil {
+                    await safetyGate.markDownloadEvidence(for: annotation.fileURL)
+                }
+            },
+            onHold: { fileURL, seconds in
+                await safetyGate.hold(url: fileURL, duration: seconds)
+            },
+            onRequest: { request in
+                popups.confirm(request)
+            }
+        )
+
+        let server = LocalServer(authStore: authStore, handler: handler)
         do {
             try server.start()
         } catch {
@@ -117,19 +165,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
-        manager.onFinished = { [popups] download in
-            popups.finished(download)
-            guard Bundle.main.bundleIdentifier != nil, !UserDefaults.standard.bool(forKey: Popups.showCompleteKey) else { return }
-            let content = UNMutableNotificationContent()
-            content.title = "Download complete"
-            content.body = download.fileName
-            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: download.id.uuidString, content: content, trigger: nil))
+        MainActor.assumeIsolated {
+            manager.onFinished = { [popups] download in
+                Task {
+                    await metadataStore.annotate(
+                        url: download.destination,
+                        sourceApp: download.sourceApp,
+                        sourceURLs: DownloadMetadataWriter.whereFromURLs(for: download.source),
+                        tag: download.tag
+                    )
+                }
+                popups.finished(download)
+                guard Bundle.main.bundleIdentifier != nil, !UserDefaults.standard.bool(forKey: Popups.showCompleteKey) else { return }
+                let content = UNMutableNotificationContent()
+                content.title = "Download complete"
+                content.body = download.fileName
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: download.id.uuidString, content: content, trigger: nil))
+            }
         }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        server?.stop()
         MainActor.assumeIsolated {
             manager.pauseAll()
             manager.save()

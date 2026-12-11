@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "MDM",
+  "name": "Stow",
   "version": "1.0.0",
-  "description": "Send downloads and video qualities to MDM for macOS.",
+  "description": "Send downloads and media to Stow for macOS.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnSRFPjUgpczyMg9KCl/vtYAyc/RmZ/lxr6Ux4WeyaTvLI5KhZK9Vf4dAdwHWX7IZdLYin9yB6USH86fao+padTe/aS8g+Sq3MKlnqUriAxR/vAsS6Jbo17O5X/GcU4CZuFCYjOItoL1Mxp6c2HMG+F7FzM95XsJidGVNqo5+nNAA63mqXJEPy/oufpg6N7jX7wXK/tmQAbFb6yIgMNG3uihro/iocHAmUgwZgA0WuEnvSaSjRsfBtpsn4YAPvk/zpH86hmTyA7Ar7jHfOfbzJFTzOJ0TYXX2tzr7Jxd3OXxIQCeVIzlt/Y1x6qOpI8IpuOUB1pN/PxXdhabqx2iZJwIDAQAB",
   "permissions": [
     "downloads",
     "cookies",
@@ -13,7 +14,7 @@
   ],
   "host_permissions": [
     "<all_urls>",
-    "http://127.0.0.1:47321/*"
+    "http://127.0.0.1:47832/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -33,7 +34,7 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "MDM"
+    "default_title": "Stow"
   },
   "icons": {
     "16": "icons/16.png",

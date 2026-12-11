@@ -42,9 +42,9 @@ final class Popups {
         let note = draft.note.isEmpty ? nil : draft.note
         let download: Download
         switch draft.request {
-        case .direct(let url, let referrer, _, let headers):
+        case .direct(let url, let referrer, _, let headers, let sourceApp, let tag):
             download = manager.add(url: url, referrer: referrer, fileName: draft.fileName, headers: headers,
-                                   directory: draft.directory, note: note, start: now)
+                                   directory: draft.directory, note: note, sourceApp: sourceApp, tag: tag, start: now)
         case .media(let page, let optionID, _):
             download = manager.addMedia(page: page, optionID: optionID, fileName: draft.fileName,
                                         directory: draft.directory, note: note, start: now)
@@ -128,7 +128,7 @@ final class DownloadDraft {
 
     var address: URL {
         switch request {
-        case .direct(let url, _, _, _): url
+        case .direct(let url, _, _, _, _, _): url
         case .media(let page, _, _): page
         }
     }
@@ -137,7 +137,7 @@ final class DownloadDraft {
     func load(using manager: DownloadManager) async {
         defer { loading = false }
         switch request {
-        case .direct(let url, _, let suggested, let headers):
+        case .direct(let url, _, let suggested, let headers, _, _):
             fileName = suggested.flatMap { $0.isEmpty ? nil : MediaCatalog.sanitize($0) } ?? DownloadManager.fileName(from: url)
             if let size = await RemoteFile.size(of: url, headers: headers) {
                 sizeText = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)

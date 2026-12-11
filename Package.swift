@@ -8,6 +8,7 @@ let package = Package(
         .target(name: "MDMCore"),
         .target(name: "StowOrganizer", dependencies: ["MDMCore"]),
         .executableTarget(name: "Stow", dependencies: ["MDMCore", "StowOrganizer"]),
+        .executableTarget(name: "StowCLI", dependencies: ["MDMCore"]),
         .testTarget(name: "MDMCoreTests", dependencies: ["MDMCore", "StowOrganizer"], resources: [.copy("Fixtures")]),
         .testTarget(name: "StowOrganizerTests", dependencies: ["StowOrganizer", "MDMCore"]),
     ]

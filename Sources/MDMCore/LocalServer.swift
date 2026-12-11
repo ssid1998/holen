@@ -1,22 +1,36 @@
 import Foundation
 import Network
 
-/// The loopback HTTP API the browser extension calls (see docs/local-api.md).
-/// Requests must carry `X-MDM-Client: extension`. Browsers only send custom headers cross-origin after a
-/// CORS preflight, and the server rejects every preflight, so ordinary web pages cannot reach it.
+/// Loopback-only HTTP bridge (`127.0.0.1`) for the Stow MV3 browser extension and `StowCLI` (AD-16, AD-17).
+/// Refuses CORS preflights (`OPTIONS`), validates `Host` (DNS-rebinding defense), pins the Chromium extension
+/// origin, and enforces per-user `0600` bearer tokens / single-use extension pairing tokens.
 public final class LocalServer: @unchecked Sendable {
-    public static let port: UInt16 = 47321
+    public static let port: UInt16 = 47832
+    public static let clientHeaderName = "x-stow-client"
+    public static let defaultPinnedExtensionID = "hhcbngbkcdoheoaeookijgabbcgdgnbp"
 
     public struct Request: Sendable {
         public var method: String
         public var path: String
         public var headers: [String: String]
         public var body: Data
+
+        public init(method: String, path: String, headers: [String: String], body: Data) {
+            self.method = method
+            self.path = path
+            self.headers = headers
+            self.body = body
+        }
     }
 
     public struct Response: Sendable {
         public var status: Int
         public var body: Data
+
+        public init(status: Int, body: Data) {
+            self.status = status
+            self.body = body
+        }
 
         public static func json(_ value: some Encodable, status: Int = 200) -> Response {
             Response(status: status, body: (try? JSONEncoder().encode(value)) ?? Data())
@@ -29,28 +43,110 @@ public final class LocalServer: @unchecked Sendable {
 
     public typealias Handler = @Sendable (Request) async -> Response
 
-    private let handler: Handler
-    private let queue = DispatchQueue(label: "mdm.server")
-    private var listener: NWListener?
+    public let configuredPort: UInt16
+    public let authStore: BridgeAuthStore?
+    public let pinnedExtensionID: String
+    public private(set) var boundPort: UInt16
 
-    public init(handler: @escaping Handler) {
+    private let handler: Handler
+    private let queue = DispatchQueue(label: "com.siddhanth.stow.localserver")
+    private var listener: NWListener?
+    private var isStopped = false
+
+    public init(
+        port: UInt16 = LocalServer.port,
+        authStore: BridgeAuthStore? = nil,
+        pinnedExtensionID: String = LocalServer.defaultPinnedExtensionID,
+        handler: @escaping Handler
+    ) {
+        self.configuredPort = port
+        self.boundPort = port
+        self.authStore = authStore
+        self.pinnedExtensionID = pinnedExtensionID
         self.handler = handler
     }
 
     public func start() throws {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Self.port)!)
+        let endpointPort = NWEndpoint.Port(rawValue: configuredPort) ?? .any
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: endpointPort)
         let listener = try NWListener(using: parameters)
+        isStopped = false
         listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
-        // The port can still be held for a moment by a MDM that just quit, so keep trying.
-        listener.stateUpdateHandler = { [weak self] state in
-            guard case .failed = state, let self else { return }
-            listener.cancel()
-            self.queue.asyncAfter(deadline: .now() + 1) { try? self.start() }
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard let self, let listener else { return }
+            switch state {
+            case .ready:
+                if let actual = listener.port?.rawValue, actual != 0 {
+                    self.boundPort = actual
+                }
+            case .failed:
+                guard !self.isStopped else { return }
+                listener.cancel()
+                self.queue.asyncAfter(deadline: .now() + 1) {
+                    guard !self.isStopped else { return }
+                    try? self.start()
+                }
+            default:
+                break
+            }
         }
         listener.start(queue: queue)
         self.listener = listener
+    }
+
+    /// Starts the server and waits until the loopback socket is bound and ready (useful for ephemeral `port: 0` tests).
+    @discardableResult
+    public func startAndWait(timeoutSeconds: TimeInterval = 2.0) async throws -> UInt16 {
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let endpointPort = NWEndpoint.Port(rawValue: configuredPort) ?? .any
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: endpointPort)
+        let listener = try NWListener(using: parameters)
+        isStopped = false
+        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            var resumed = false
+            let resumeOnce: (Result<UInt16, Error>) -> Void = { result in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(with: result)
+            }
+
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self, let listener else { return }
+                switch state {
+                case .ready:
+                    let actual = listener.port?.rawValue ?? self.configuredPort
+                    self.boundPort = actual
+                    resumeOnce(.success(actual))
+                case .failed(let error):
+                    listener.cancel()
+                    resumeOnce(.failure(error))
+                case .cancelled:
+                    resumeOnce(.failure(CancellationError()))
+                default:
+                    break
+                }
+            }
+
+            self.queue.asyncAfter(deadline: .now() + timeoutSeconds) {
+                resumeOnce(.failure(URLError(.timedOut)))
+            }
+
+            listener.start(queue: queue)
+            self.listener = listener
+        }
+    }
+
+    public func stop() {
+        queue.sync {
+            isStopped = true
+            listener?.cancel()
+            listener = nil
+        }
     }
 
     private func accept(_ connection: NWConnection) {
@@ -77,24 +173,66 @@ public final class LocalServer: @unchecked Sendable {
         }
     }
 
-    private func route(_ request: Request) async -> Response {
-        guard Self.isTrusted(request) else { return .error("Forbidden", status: 403) }
+    func route(_ request: Request) async -> Response {
+        let activePort = boundPort != 0 ? boundPort : configuredPort
+        guard Self.isTrusted(request, port: activePort, pinnedExtensionID: pinnedExtensionID) else {
+            return .error("Forbidden", status: 403)
+        }
+        if let authStore {
+            let isPairRequest = request.method == "POST" && request.path == "/v1/pair"
+            if !isPairRequest {
+                guard let token = Self.bearerToken(from: request),
+                      authStore.isValidBearerToken(token, clientType: request.headers[Self.clientHeaderName]) else {
+                    return .error("Unauthorized", status: 401)
+                }
+            }
+        }
         return await handler(request)
     }
 
     private func send(_ response: Response, on connection: NWConnection) {
-        let reason = [200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found"][response.status] ?? "Error"
+        let reason = [
+            200: "OK",
+            400: "Bad Request",
+            401: "Unauthorized",
+            403: "Forbidden",
+            404: "Not Found",
+            422: "Unprocessable Entity",
+            502: "Bad Gateway",
+            503: "Service Unavailable",
+        ][response.status] ?? "Error"
         let head = "HTTP/1.1 \(response.status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(response.body.count)\r\nConnection: close\r\n\r\n"
         connection.send(content: Data(head.utf8) + response.body, completion: .contentProcessed { _ in connection.cancel() })
     }
 
-    /// The custom header blocks cross-origin pages (it forces a preflight, which is refused).
-    /// The Host check blocks DNS rebinding, where a page's own hostname is pointed at 127.0.0.1.
-    static func isTrusted(_ request: Request) -> Bool {
-        guard request.method != "OPTIONS", request.headers["x-mdm-client"] == "extension",
-              ["127.0.0.1:\(port)", "localhost:\(port)"].contains(request.headers["host"]?.lowercased()) else { return false }
-        guard let origin = request.headers["origin"] else { return true }
-        return origin.hasPrefix("chrome-extension://")
+    /// Rejects CORS preflights (`OPTIONS`), non-loopback `Host` headers (DNS rebinding), missing `X-Stow-Client`,
+    /// and any `Origin` other than the pinned MV3 extension ID.
+    public static func isTrusted(
+        _ request: Request,
+        port: UInt16 = LocalServer.port,
+        pinnedExtensionID: String = LocalServer.defaultPinnedExtensionID
+    ) -> Bool {
+        guard request.method != "OPTIONS",
+              let client = request.headers[clientHeaderName]?.lowercased(),
+              client == "extension" || client == "cli",
+              let host = request.headers["host"]?.lowercased(),
+              ["127.0.0.1:\(port)", "localhost:\(port)"].contains(host) else {
+            return false
+        }
+        if let origin = request.headers["origin"] {
+            guard client == "extension" else { return false }
+            let expectedOrigin = "chrome-extension://\(pinnedExtensionID)".lowercased()
+            return origin.lowercased() == expectedOrigin
+        }
+        return true
+    }
+
+    public static func bearerToken(from request: Request) -> String? {
+        guard let auth = request.headers["authorization"] else { return nil }
+        let parts = auth.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        guard parts.count == 2, parts[0].lowercased() == "bearer" else { return nil }
+        let token = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
     }
 
     /// Returns a request once the headers and the full body have arrived.

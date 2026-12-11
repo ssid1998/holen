@@ -1,53 +1,136 @@
-const baseURL = 'http://127.0.0.1:47321';
+const baseURL = 'http://127.0.0.1:47832';
 const isHTTP = value => typeof value === 'string' && /^https?:\/\//i.test(value);
 
-async function api(path, body) {
+async function getStoredAuth() {
+  const { authToken = '', sourceAppOverride = 'Auto', mediaEnabled = false } =
+    await chrome.storage.local.get(['authToken', 'sourceAppOverride', 'mediaEnabled']);
+  return { authToken, sourceAppOverride, mediaEnabled: Boolean(mediaEnabled) };
+}
+
+async function detectSourceApp() {
+  const { sourceAppOverride } = await getStoredAuth();
+  if (sourceAppOverride && sourceAppOverride !== 'Auto') {
+    return sourceAppOverride;
+  }
+  try {
+    if (navigator.brave && typeof navigator.brave.isBrave === 'function' && await navigator.brave.isBrave()) {
+      return 'Brave';
+    }
+  } catch {}
+  const ua = navigator.userAgent || '';
+  if (/\bArc\b/i.test(ua)) return 'Arc';
+  if (/\bDia\b/i.test(ua)) return 'Dia';
+  if (/\bBrave\b/i.test(ua)) return 'Brave';
+  return 'Chrome';
+}
+
+async function api(path, body, { requireAuth = true } = {}) {
+  const { authToken } = await getStoredAuth();
+  if (requireAuth && !authToken) {
+    throw { code: 'unpaired', message: 'Pair extension with Stow' };
+  }
+
   let response;
   try {
     response = await fetch(baseURL + path, {
       method: body ? 'POST' : 'GET',
-      headers: { 'X-MDM-Client': 'extension', ...(body && { 'Content-Type': 'application/json' }) },
+      headers: {
+        'X-Stow-Client': 'extension',
+        ...(authToken && { Authorization: `Bearer ${authToken}` }),
+        ...(body && { 'Content-Type': 'application/json' }),
+      },
       ...(body && { body: JSON.stringify(body) }),
       // Probing runs yt-dlp; /v1/download test-fetches the file (up to 10 s) before answering.
       signal: AbortSignal.timeout({ '/v1/media/probe': 24000, '/v1/download': 15000 }[path] ?? 3000),
     });
   } catch {
-    throw { code: 'unreachable', message: "MDM isn't running" };
+    throw { code: 'unreachable', message: "Stow isn't running" };
   }
-  const data = await response.json();
-  if (!response.ok) throw { code: 'api', message: data.error || 'MDM could not complete this request' };
+
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {}
+
+  if (response.status === 401) {
+    throw { code: 'unpaired', message: data.error || 'Pair extension with Stow' };
+  }
+  if (!response.ok) {
+    const isMediaDisabled = response.status === 403 && /media/i.test(data.error || '');
+    throw {
+      code: isMediaDisabled ? 'media_disabled' : 'api',
+      message: data.error || 'Stow could not complete this request',
+    };
+  }
   return data;
 }
 
-async function download({ url, referrer, fileName, mime }) {
+async function ping() {
+  const data = await api('/v1/ping');
+  await chrome.storage.local.set({ mediaEnabled: Boolean(data.mediaEnabled) });
+  return data;
+}
+
+async function pair(pairingCode) {
+  const code = String(pairingCode || '').trim();
+  if (!code) throw { code: 'invalid', message: 'Enter the pairing code shown in Stow' };
+  const data = await api('/v1/pair', { pairingCode: code }, { requireAuth: false });
+  if (!data.token) throw { code: 'api', message: 'Pairing did not return a token' };
+  await chrome.storage.local.set({
+    authToken: data.token,
+    mediaEnabled: Boolean(data.mediaEnabled),
+  });
+  return data;
+}
+
+async function download({ url, referrer, fileName, mime, tag }) {
   if (!isHTTP(url)) throw { code: 'invalid', message: 'This download URL is not supported' };
   const cookies = await chrome.cookies.getAll({ url });
+  const sourceApp = await detectSourceApp();
   return api('/v1/download', {
-    url, referrer, fileName, mime,
+    url,
+    referrer,
+    fileName,
+    mime,
+    sourceApp,
+    ...(tag && { tag }),
     cookies: cookies.map(cookie => `${cookie.name}=${cookie.value}`).join('; '),
     userAgent: navigator.userAgent,
   });
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const { capture = true } = await chrome.storage.local.get('capture');
-  await chrome.storage.local.set({ capture });
+  const { capture = true, mediaEnabled = false, sourceAppOverride = 'Auto' } =
+    await chrome.storage.local.get(['capture', 'mediaEnabled', 'sourceAppOverride']);
+  await chrome.storage.local.set({ capture, mediaEnabled: Boolean(mediaEnabled), sourceAppOverride });
   await chrome.contextMenus.removeAll();
-  chrome.contextMenus.create({ id: 'mdm-download', title: 'Download with MDM', contexts: ['link'], targetUrlPatterns: ['http://*/*', 'https://*/*'] });
+  chrome.contextMenus.create({
+    id: 'stow-download',
+    title: 'Download with Stow',
+    contexts: ['link'],
+    targetUrlPatterns: ['http://*/*', 'https://*/*'],
+  });
 });
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return;
   const actions = {
-    ping: () => api('/v1/ping'),
+    ping: () => ping(),
+    pair: () => pair(message.pairingCode),
     probe: async () => {
+      const { mediaEnabled } = await getStoredAuth();
+      if (!mediaEnabled) throw { code: 'media_disabled', message: 'Media downloads are disabled in Stow' };
       const cookies = (await chrome.cookies.getAll({ url: message.pageURL }))
         .map(({ name, value, domain, path, secure, expirationDate }) => ({ name, value, domain, path, secure, expirationDate }));
       return api('/v1/media/probe', { pageURL: message.pageURL, cookies, referer: message.referer });
     },
-    mediaDownload: () => api('/v1/media/download', { pageURL: message.pageURL, optionID: message.optionID, title: message.title }),
+    mediaDownload: async () => {
+      const { mediaEnabled } = await getStoredAuth();
+      if (!mediaEnabled) throw { code: 'media_disabled', message: 'Media downloads are disabled in Stow' };
+      return api('/v1/media/download', { pageURL: message.pageURL, optionID: message.optionID, title: message.title });
+    },
     download: () => download(message),
-    open: () => chrome.tabs.create({ url: 'mdm://open' }),
+    open: () => chrome.tabs.create({ url: 'stow://open' }),
     sniffed: () => sniffedFor(sender.tab?.id),
   };
   if (!Object.hasOwn(actions, message.type)) return;
@@ -59,7 +142,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 });
 
 // The browser waits here for a file name before it shows its own "Save As" box, so taking the download
-// at this point means that box never appears. If MDM declines, suggest() lets the browser carry on.
+// at this point means that box never appears. If Stow declines, suggest() lets the browser carry on.
 chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   handOff(item).then(taken => {
     if (!taken) return suggest();
@@ -74,29 +157,27 @@ async function handOff(item) {
   const { capture = true } = await chrome.storage.local.get('capture');
   if (!capture) return false;
   try {
-    await api('/v1/ping');
+    await ping();
     const fileName = item.filename.split(/[\\/]/).pop() || new URL(url).pathname.split('/').pop();
     await download({ url, referrer: item.referrer, fileName, mime: item.mime });
     return true;
   } catch (error) {
-    console.info('MDM left the browser download in place:', error.message);
+    console.info('Stow left the browser download in place:', error.message);
     return false;
   }
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== 'mdm-download') return;
+  if (info.menuItemId !== 'stow-download') return;
   try {
     await download({ url: info.linkUrl, referrer: info.pageUrl || tab?.url });
   } catch (error) {
-    console.warn('MDM could not receive this link:', error.message);
+    console.warn('Stow could not receive this link:', error.message);
     await chrome.action.openPopup();
   }
 });
 
-// Media sniffing, like IDM: remember the video files and stream playlists each tab actually loads,
-// so pages yt-dlp doesn't understand can still be downloaded. Kept in session storage because
-// the service worker can be stopped between events.
+// Media sniffing: remember the video files and stream playlists each tab loads when Media is enabled.
 const sniffKey = tabId => `sniff:${tabId}`;
 let sniffWrites = Promise.resolve();
 
@@ -122,7 +203,6 @@ chrome.webRequest.onHeadersReceived.addListener(details => {
   const range = header(details.responseHeaders, 'content-range')?.split('/')[1];
   const size = Number(range || header(details.responseHeaders, 'content-length')) || null;
   const key = sniffKey(details.tabId);
-  // Requests land in bursts; chaining the read-modify-write keeps one from overwriting another.
   sniffWrites = sniffWrites.then(async () => {
     const list = ((await chrome.storage.session.get(key))[key] || []).filter(item => item.url !== details.url);
     list.push({ url: details.url, kind, size: kind === 'file' ? size : null });
