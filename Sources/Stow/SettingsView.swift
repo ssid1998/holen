@@ -248,7 +248,7 @@ struct SettingsView: View {
 
     private var media: some View {
         Form {
-            Toggle("Enable video/audio downloads (yt-dlp)", isOn: Binding(
+            Toggle("Enable video and audio downloads", isOn: Binding(
                 get: { mediaDownloadsEnabled },
                 set: { enabled in
                     if enabled {
@@ -263,7 +263,7 @@ struct SettingsView: View {
             ))
             .disabled(mediaBusy)
 
-            Text("Off by default. Turning this on downloads and verifies yt-dlp.")
+            Text("Off by default. Turning this on prepares and verifies the media helper (using an existing yt-dlp if installed).")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 

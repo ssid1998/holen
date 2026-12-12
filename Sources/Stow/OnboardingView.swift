@@ -7,9 +7,9 @@ struct OnboardingView: View {
     enum Step: Int, CaseIterable {
         case access, sorter, categories, browser, media
 
-        var title: String {
+        func title(canOfferDockSetup: Bool) -> String {
             switch self {
-            case .access: "Folder & Dock Access"
+            case .access: canOfferDockSetup ? "Folder & Dock Access" : "Folder Access"
             case .sorter: "Choose Your AI Sorter"
             case .categories: "Choose Your Folders"
             case .browser: "Connect Your Browser"
@@ -66,7 +66,7 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(step.rawValue + 1) of \(Step.allCases.count)").font(Theme.captionFont).foregroundStyle(.secondary)
-                Text(step.title).font(Theme.sheetHeading).accessibilityAddTraits(.isHeader)
+                Text(step.title(canOfferDockSetup: organizer.canOfferDockSetup)).font(Theme.sheetHeading).accessibilityAddTraits(.isHeader)
             }
             switch step {
             case .access: accessStep
@@ -223,7 +223,7 @@ struct OnboardingView: View {
                 Text("Video and audio downloads are disabled in this isolated session.")
                     .foregroundStyle(.secondary)
             } else {
-                Text("Holen can download video and audio from supported pages. This uses a separate helper that Holen downloads when you enable the feature.")
+                Text("Holen can download video and audio from supported pages using a separate helper (reusing yt-dlp if already installed).")
                     .fixedSize(horizontal: false, vertical: true)
                 Toggle("Enable video and audio downloads", isOn: $wantsMediaDownloads)
                     .disabled(working)
