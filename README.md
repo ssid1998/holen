@@ -23,34 +23,27 @@
 <p align="center">
   <img src="assets/holen-dark.png" width="820" alt="Holen main window showing the Transfers, By Type, and Organizer sidebar, monochrome toolbar, and bottom inspector">
   <br>
-  <sub>Holen Beta window (dark appearance, Amber accent). Active development build — not release-ready yet.</sub>
+  <sub>Holen Beta, dark appearance, Amber accent, fresh install with an empty list.</sub>
 </p>
 
 > **Development only:** S4 UI and file-safety work is still in progress. Holen is not signed, notarized, or release-ready yet. Do **not** run development or beta builds against your real `~/Downloads` or live Dock preferences until the safety and acceptance gates in [docs/ROADMAP.md](docs/ROADMAP.md) pass.
 
 ## At a glance
 
-| | | |
-| :--- | :--- | :--- |
-| ⚡️ **Fast downloads** | Multi-connection HTTP/S with pause, resume, speed limits, and an 8-segment inspector | |
-| 🗂️ **Sorted, safely** | Offline Layer 1 rules first; files move only after downloads finish and checks pass | |
-| 🤖 **On-device AI (optional)** | Apple Foundation Models, local models, Ollama, or explicit cloud/BYOK — never silent fallback | |
-| ↩️ **Undo everything** | Every move is logged; one click restores files to Downloads | |
-| 🌐 **Browser capture** | Chrome, Brave, Dia, and Arc extension with one-time pairing | |
-| 🔒 **Private by default** | Sorting runs on your Mac; no telemetry, no account | |
-
-## What it does
-
-- **Downloads at full speed.** Splits HTTP/HTTPS transfers across multiple connections with pause, resume, speed limits, and an 8-segment bottom inspector.
-- **Sorts offline first.** Deterministic Layer 1 rules route new arrivals using file extensions, filename patterns, and download metadata without calling an AI service.
-- **Keeps AI optional.** Layer 2 category suggestions are opt-in (Apple on-device Foundation Models where available, local Ollama, or explicit cloud/BYOK) with no silent local-to-cloud fallback.
-- **Protects existing files.** Active `.crdownload` / `.part` / `.download` transfers and existing subfolders stay untouched unless you explicitly preview and approve a Tidy sweep.
-- **Records every move.** Moves are logged to a JSON Lines Undo journal (`Undo Log` and 1-click restore), with unresolved recovery and filesystem edge cases still under active hardening.
+| Feature | What it does |
+| :--- | :--- |
+| **Fast downloads** | Multi-connection HTTP/S transfers with pause, resume, speed limits, and an 8-segment bottom inspector. |
+| **Sorts offline first** | Deterministic Layer 1 rules route new arrivals by type, filename pattern, and download metadata, with no AI service involved. |
+| **AI only if you ask** | Optional Layer 2 suggestions from Apple on-device models, a downloaded local model, Ollama, or your own key. No silent local-to-cloud fallback. |
+| **Existing files protected** | Partial transfers (`.crdownload` / `.part` / `.download`) and existing subfolders stay untouched unless you preview and approve a Tidy sweep. |
+| **Every move undoable** | Each move is written to an Undo journal, and `Undo Log` restores files to Downloads in one click. |
+| **Browser capture** | Chrome, Brave, Dia, and Arc extension with one-time pairing over a loopback bridge. |
+| **Private by default** | Sorting runs on your Mac. No account, no telemetry. |
 
 ## How it works
 
 <p align="center">
-  <img src="assets/architecture.png" width="880" alt="Holen architecture: Browser extension and CLI connect over 127.0.0.1:47832 to the Holen Mac app (SwiftUI + MDMCore), which hands saved files to StowOrganizer (SafetyGate, Layer 1 rules, optional local AI, ExclusiveMover + Undo) into sorted subfolders">
+  <img src="assets/architecture.png" width="880" alt="Holen architecture: browser extension and CLI reach the Holen app over 127.0.0.1:47832, the StowOrganizer module applies cool-down, offline rules and optional local AI, then hands sorted files to Downloads subfolders with undo and recent links">
 </p>
 
 The SwiftUI Mac app (`Stow` target) and `MDMCore` transfer engine handle downloads and the local bridge; `StowOrganizer` watches incoming arrivals, waits out cool-down and stability checks, classifies locally, and moves finished files while recording each step in the Undo journal.
