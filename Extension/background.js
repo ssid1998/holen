@@ -22,6 +22,10 @@ async function detectSourceApp() {
   if (/\bDia\b/i.test(ua)) return 'Dia';
   if (/\bBrave\b/i.test(ua)) return 'Brave';
   if (/\bSearch\b/i.test(ua)) return 'Search';
+  if (!/\bChrome\b/i.test(ua) && /\bSafari\b/i.test(ua)) {
+    const extURL = typeof chrome?.runtime?.getURL === 'function' ? chrome.runtime.getURL('') : '';
+    return extURL.startsWith('chrome-extension://') ? 'Search' : 'Safari';
+  }
   return 'Chrome';
 }
 
@@ -86,7 +90,7 @@ async function pair(pairingCode) {
 
 async function download({ url, referrer, fileName, mime, tag }) {
   if (!isHTTP(url)) throw { code: 'invalid', message: 'This download URL is not supported' };
-  const cookies = await chrome.cookies.getAll({ url });
+  const cookies = await chrome.cookies.getAll({ url }).catch(() => []);
   const sourceApp = await detectSourceApp();
   return api('/v1/download', {
     url,
@@ -131,6 +135,18 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       return api('/v1/media/download', { pageURL: message.pageURL, optionID: message.optionID, title: message.title });
     },
     download: () => download(message),
+    captureClick: async () => {
+      if (!isHTTP(message.url)) return { taken: false };
+      const { capture = true, authToken = '' } = await chrome.storage.local.get(['capture', 'authToken']);
+      if (!capture || !authToken) return { taken: false };
+      await ping();
+      await download({
+        url: message.url,
+        referrer: message.referrer,
+        fileName: message.fileName,
+      });
+      return { taken: true };
+    },
     open: () => chrome.tabs.create({ url: 'stow://open' }),
     sniffed: () => sniffedFor(sender.tab?.id),
   };

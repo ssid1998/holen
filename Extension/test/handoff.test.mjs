@@ -4,7 +4,9 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const BACKGROUND_PATH = process.env.STOW_BACKGROUND || new URL('../background.js', import.meta.url).pathname;
+const CONTENT_PATH = new URL('../content.js', import.meta.url).pathname;
 const backgroundSource = readFileSync(BACKGROUND_PATH, 'utf8');
+const contentSource = readFileSync(CONTENT_PATH, 'utf8');
 
 /**
  * Creates an isolated VM harness for Extension/background.js with mocked
@@ -13,6 +15,7 @@ const backgroundSource = readFileSync(BACKGROUND_PATH, 'utf8');
 function createExtensionHarness({
   initialStorage = { capture: true, authToken: 'test-token', mediaEnabled: false, sourceAppOverride: 'Auto' },
   userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+  extensionURL = 'chrome-extension://mock-extension-id/',
   isBrave = false,
   cookies = [{ name: 'sid', value: 'abc123', domain: 'example.com', path: '/', secure: true }],
   storageGetError = null,
@@ -41,6 +44,7 @@ function createExtensionHarness({
   const chrome = {
     runtime: {
       id: 'mock-extension-id',
+      getURL: (path = '') => `${extensionURL}${path}`,
       onInstalled: { addListener: fn => listeners.onInstalled.push(fn) },
       onMessage: { addListener: fn => listeners.onMessage.push(fn) },
     },
@@ -460,6 +464,123 @@ test('Search browser detection and sourceAppOverride work on handoff', async () 
   await hOverride.triggerDownload({ id: 1005, url: 'https://example.com/search2.pdf', filename: 'search2.pdf' });
   const overrideReq = hOverride.stowRequests.find(r => r.path === '/v1/download');
   assert.equal(overrideReq.body.sourceApp, 'Search');
+
+  // Search uses WebKit Safari UA with chrome-extension:// origin
+  const hWebKitSearch = createExtensionHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    extensionURL: 'chrome-extension://olpnlnlpgigifiifhfhncpdnndnpggkj/',
+  });
+  const clickRes = await hWebKitSearch.sendRuntimeMessage({
+    type: 'captureClick',
+    url: 'https://huggingface.co/mlx-community/Nanbeige4.3-3B-oQ8e/resolve/main/model.safetensors?download=true',
+    referrer: 'https://huggingface.co/mlx-community/Nanbeige4.3-3B-oQ8e/tree/main',
+    fileName: 'model.safetensors',
+  });
+  assert.equal(clickRes.ok, true);
+  assert.equal(clickRes.data.taken, true);
+  const clickReq = hWebKitSearch.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(clickReq.body.sourceApp, 'Search');
+  assert.equal(clickReq.body.fileName, 'model.safetensors');
+});
+
+test('content.js captures download link clicks in Search (WebKit) and falls back cleanly on rejection', async () => {
+  function runContentHarness({ userAgent, sendMessage }) {
+    const docListeners = new Map();
+    const sentMessages = [];
+    const fallbackClicks = [];
+    const documentElement = {};
+    const anchor = {
+      href: 'https://huggingface.co/mlx-community/Nanbeige4.3-3B-oQ8e/resolve/main/model.safetensors?download=true',
+      isConnected: true,
+      hasAttribute: name => name === 'download',
+      getAttribute: name => (name === 'download' ? '' : null),
+      closest: () => anchor,
+      click() {
+        const ev = {
+          button: 0,
+          defaultPrevented: false,
+          target: anchor,
+          preventDefault() { this.defaultPrevented = true; },
+        };
+        for (const fn of (docListeners.get('click') || [])) fn(ev);
+        if (!ev.defaultPrevented) fallbackClicks.push(anchor.href);
+      },
+    };
+    class Element {}
+    Object.setPrototypeOf(anchor, Element.prototype);
+
+    const context = vm.createContext({
+      Element,
+      URL,
+      location: { href: 'https://huggingface.co/mlx-community/Nanbeige4.3-3B-oQ8e/tree/main', assign() {} },
+      navigator: { userAgent },
+      document: {
+        documentElement,
+        addEventListener: (type, fn) => {
+          if (!docListeners.has(type)) docListeners.set(type, []);
+          docListeners.get(type).push(fn);
+        },
+        querySelectorAll: () => [],
+      },
+      addEventListener() {},
+      MutationObserver: class { observe() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      requestAnimationFrame: () => 0,
+      chrome: {
+        storage: {
+          local: { get: async () => ({ mediaEnabled: false, capture: true, authToken: 'tok' }) },
+          onChanged: { addListener() {} },
+        },
+        runtime: {
+          sendMessage: async msg => {
+            sentMessages.push(msg);
+            return sendMessage(msg);
+          },
+        },
+      },
+      Promise,
+      Set,
+      Map,
+      Object,
+      Boolean,
+      setTimeout,
+      clearTimeout,
+    });
+    vm.runInContext(contentSource, context, { filename: CONTENT_PATH });
+    return { docListeners, sentMessages, fallbackClicks, anchor };
+  }
+
+  // 1. Search (WebKit UA): prevents browser download and hands off via captureClick
+  const taken = runContentHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    sendMessage: async msg => (msg.type === 'captureClick' ? { ok: true, data: { taken: true } } : { ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  const evTaken = { button: 0, defaultPrevented: false, target: taken.anchor, preventDefault() { this.defaultPrevented = true; } };
+  for (const fn of (taken.docListeners.get('click') || [])) fn(evTaken);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(evTaken.defaultPrevented, true);
+  assert.equal(taken.sentMessages.some(m => m.type === 'captureClick' && m.fileName === 'model.safetensors'), true);
+  assert.equal(taken.fallbackClicks.length, 0);
+
+  // 2. Search fallback when Holen rejects: replays click without re-intercepting
+  const rejected = runContentHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    sendMessage: async msg => (msg.type === 'captureClick' ? { ok: false, code: 'api', error: 'Denied' } : { ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  const evRejected = { button: 0, defaultPrevented: false, target: rejected.anchor, preventDefault() { this.defaultPrevented = true; } };
+  for (const fn of (rejected.docListeners.get('click') || [])) fn(evRejected);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(rejected.fallbackClicks.length, 1);
+
+  // 3. Chrome UA: does not attach click interceptor (leaves downloads to onDeterminingFilename)
+  const chromeHarness = runContentHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+    sendMessage: async () => ({ ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(chromeHarness.docListeners.has('click'), false);
 });
 
 if (process.env.STOW_TEST_PORT) {

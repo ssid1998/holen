@@ -3,8 +3,34 @@
   const arrow = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 16v5h14v-5"/></svg>';
   const send = message => chrome.runtime.sendMessage(message);
   const http = url => /^https?:\/\//i.test(url || '');
+  const isWebKitBrowser = !/\bChrome\b/i.test(navigator.userAgent || '') && /\bSafari\b/i.test(navigator.userAgent || '');
+  const downloadPathExt = /\.(dmg|pkg|zip|tar|gz|tgz|bz2|xz|zst|7z|rar|iso|img|exe|msi|deb|rpm|appimage|apk|ipa|safetensors|gguf|onnx|bin|pt|pth|ckpt|torrent|mp3|wav|flac|m4a|mp4|mov|mkv|webm|avi|epub|csv|xlsx|docx|pptx)$/i;
   let scheduled = false;
   let mediaEnabled = false;
+  let captureReady = false;
+  let bypassNextClick = false;
+  const inFlightClicks = new Set();
+
+  function isDownloadLink(link, parsedURL) {
+    if (link.hasAttribute('download')) return true;
+    const dl = (parsedURL.searchParams.get('download') || '').toLowerCase();
+    if (dl === '1' || dl === 'true') return true;
+    const disp = (parsedURL.searchParams.get('response-content-disposition') || '').toLowerCase();
+    if (disp.includes('attachment')) return true;
+    return downloadPathExt.test(parsedURL.pathname);
+  }
+
+  function suggestedFileName(link, parsedURL) {
+    const attr = link.getAttribute('download');
+    if (attr && attr.trim()) return attr.trim();
+    const raw = parsedURL.pathname.split('/').pop() || '';
+    try {
+      const decoded = decodeURIComponent(raw);
+      return decoded || undefined;
+    } catch {
+      return raw || undefined;
+    }
+  }
 
   const probes = new Map();
   function probeFor(url) {
@@ -271,6 +297,53 @@
   document.addEventListener('pointerdown', event => {
     for (const overlay of overlays.values()) if (!event.composedPath().includes(overlay.host)) overlay.close();
   }, true);
+  function replayClick(link, parsedURL) {
+    bypassNextClick = true;
+    try {
+      if (link.isConnected) link.click();
+      else location.assign(parsedURL.href);
+    } finally {
+      bypassNextClick = false;
+    }
+  }
+
+  if (isWebKitBrowser) {
+    document.addEventListener('click', event => {
+      if (bypassNextClick) {
+        bypassNextClick = false;
+        return;
+      }
+      if (!captureReady || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const link = target?.closest?.('a[href]');
+      if (!link) return;
+      let parsedURL;
+      try {
+        parsedURL = new URL(link.href, location.href);
+      } catch {
+        return;
+      }
+      if (!http(parsedURL.href) || !isDownloadLink(link, parsedURL)) return;
+      event.preventDefault();
+      if (inFlightClicks.has(parsedURL.href)) return;
+      inFlightClicks.add(parsedURL.href);
+      send({
+        type: 'captureClick',
+        url: parsedURL.href,
+        referrer: location.href,
+        fileName: suggestedFileName(link, parsedURL),
+      }).then(result => {
+        if (result?.ok && result?.data?.taken) return;
+        replayClick(link, parsedURL);
+      }, () => {
+        replayClick(link, parsedURL);
+      }).finally(() => {
+        inFlightClicks.delete(parsedURL.href);
+      });
+    }, true);
+  }
   document.addEventListener('pointermove', event => {
     for (const overlay of overlays.values()) overlay.track(event.clientX, event.clientY);
   }, { capture: true, passive: true });
@@ -288,14 +361,21 @@
     if (records.some(record => !record.target.closest?.('stow-video-download'))) schedule();
   }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'src', 'hidden'] });
 
-  chrome.storage.local.get('mediaEnabled').then(({ mediaEnabled: saved = false }) => {
+  chrome.storage.local.get(['mediaEnabled', 'capture', 'authToken']).then(({ mediaEnabled: saved = false, capture = true, authToken = '' }) => {
     mediaEnabled = Boolean(saved);
+    captureReady = capture !== false && Boolean(authToken);
     scan();
   }).catch(() => {});
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && Object.hasOwn(changes, 'mediaEnabled')) {
+    if (area !== 'local') return;
+    if (Object.hasOwn(changes, 'mediaEnabled')) {
       mediaEnabled = Boolean(changes.mediaEnabled.newValue);
       scan();
+    }
+    if (Object.hasOwn(changes, 'capture') || Object.hasOwn(changes, 'authToken')) {
+      chrome.storage.local.get(['capture', 'authToken']).then(({ capture = true, authToken = '' }) => {
+        captureReady = capture !== false && Boolean(authToken);
+      }).catch(() => {});
     }
   });
   send({ type: 'ping' }).then(result => {
