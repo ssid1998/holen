@@ -1,79 +1,62 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.png">
-    <img src="assets/hero-light.png" width="820" alt="Holen — Your Downloads folder, sorted before you look. macOS 14 and later · optional on-device AI · one-click Undo · source available">
-  </picture>
+  <img src="assets/icon.png" width="104" alt="Holen app icon">
 </p>
 
-<p align="center">
-  <strong>A macOS download manager and Downloads organizer that pulls files fast and sorts them safely.</strong><br>
-  Multi-connection HTTP/S · Browser extension · Offline rules · Optional AI · 1-click Undo
-</p>
+<h1 align="center">Holen</h1>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/macOS-14%2B-1f1f1f?style=flat-square&logo=apple&logoColor=white" alt="macOS 14 and later">
-  <img src="https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 5.10 and later">
-  <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License">
-  <img src="https://img.shields.io/badge/status-beta%20build-amber?style=flat-square" alt="Status: beta build">
-</p>
+<p align="center"><strong>A macOS download manager that pulls files fast and sorts them into folders.</strong><br>
+macOS 14 and later · Chromium extension · offline rules · optional on-device AI · MIT</p>
 
 ---
 
 <p align="center">
-  <img src="assets/holen-dark.png" width="820" alt="Holen main window showing the Transfers, By Type, and Organizer sidebar, monochrome toolbar, and bottom inspector">
+  <img src="assets/holen-dark.png" width="820" alt="Holen window: Transfers, By Type, and Organizer sidebar, toolbar, and empty download list">
   <br>
-  <sub>Holen Beta, dark appearance, Amber accent, fresh install with an empty list.</sub>
+  <sub>Holen Beta, dark appearance, empty list.</sub>
 </p>
 
-> **Development only:** S4 UI and file-safety work is still in progress. Holen is not signed, notarized, or release-ready yet. Do **not** run development or beta builds against your real `~/Downloads` or live Dock preferences until the safety and acceptance gates in [docs/ROADMAP.md](docs/ROADMAP.md) pass.
+> **Development build.** Not signed, notarized, or release-ready. Do not point it at your real `~/Downloads` until the gates in [docs/ROADMAP.md](docs/ROADMAP.md) pass.
 
-## At a glance
+## What it does
 
-| Feature | What it does |
-| :--- | :--- |
-| **Fast downloads** | Multi-connection HTTP/S transfers with pause, resume, speed limits, and an 8-segment bottom inspector. |
-| **Sorts offline first** | Deterministic Layer 1 rules route new arrivals by type, filename pattern, and download metadata, with no AI service involved. |
-| **AI only if you ask** | Optional Layer 2 suggestions from Apple on-device models, a downloaded local model, Ollama, or your own key. No silent local-to-cloud fallback. |
-| **Existing files protected** | Partial transfers (`.crdownload` / `.part` / `.download`) and existing subfolders stay untouched unless you preview and approve a Tidy sweep. |
-| **Every move undoable** | Each move is written to an Undo journal, and `Undo Log` restores files to Downloads in one click. |
-| **Browser capture** | Chrome, Brave, Dia, and Arc extension with one-time pairing over a loopback bridge. |
-| **Private by default** | Sorting runs on your Mac. No account, no telemetry. |
+- **Downloads in parallel.** Multi-connection HTTP/S with pause, resume, speed limits, and a per-download inspector.
+- **Sorts offline first.** Rules route new files by type, filename, and source. No account, no telemetry.
+- **Uses AI only when asked.** Apple on-device models, a local model, Ollama, or your own key. Never a silent cloud fallback.
+- **Leaves existing files alone.** Partial downloads and existing folders stay untouched until you preview and approve.
+- **Undoes any move.** Every move is journaled; Undo Log puts the file back in one click.
+- **Captures browser downloads.** Extension for Chrome, Brave, Dia, and Arc, paired with a one-time code.
 
 ## How it works
 
 <p align="center">
-  <img src="assets/architecture.png" width="880" alt="Holen architecture: browser extension and CLI reach the Holen app over 127.0.0.1:47832, the StowOrganizer module applies cool-down, offline rules and optional local AI, then hands sorted files to Downloads subfolders with undo and recent links">
+  <img src="assets/architecture.png" width="880" alt="Sources feed the Holen app over a local bridge; the organizer applies offline rules and optional local AI, then moves files into Downloads subfolders with undo">
 </p>
 
-The SwiftUI Mac app (`Stow` target) and `MDMCore` transfer engine handle downloads and the local bridge; `StowOrganizer` watches incoming arrivals, waits out cool-down and stability checks, classifies locally, and moves finished files while recording each step in the Undo journal.
+Sources send files to the app. The organizer waits for each transfer to finish, classifies it, moves it, and records the move. Partial downloads and existing folders are never touched without a preview.
 
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `Sources/Stow` | SwiftUI/AppKit app (`Stow` target, `StowApp` entry point): table, 8-segment inspector, organizer preview, Undo, settings, onboarding, and menu-bar popover |
-| `Sources/MDMCore` | Inherited transfer engine (`rizaardiyanto1412/mdm` fork), multi-connection range downloads, optional media tools (off by default), and `LocalServer` |
-| `Sources/StowOrganizer` | Watcher, `SafetyGate`, deterministic `Layer1Classifier`, `SweepPlan`, `ExclusiveMover`, `UndoJournal`, recent-files hardlink store, and in-progress AI/Dock components |
-| `Sources/StowCLI` | Local bridge CLI (`get`, `annotate`, `hold`), packaged inside the app bundle as `Contents/Helpers/stow` |
-| `Extension` | Manifest V3 Chromium extension (Chrome, Brave, Dia, Arc) with one-time pairing, download capture, context menu, and optional media overlay |
-| `scripts/` | Universal (`arm64` + `x86_64`) app packager (`scripts/build-app.sh`), icon generator, and ad-hoc signing helper |
-| `Tests/` | `MDMCoreTests` and `StowOrganizerTests` isolated transfer, bridge, Dock plist, and temporary-folder safety tests |
-| `docs/` | Roadmap, progress/decisions, safety findings, and inherited upstream notes |
+| `Sources/Stow` | SwiftUI app: transfers table, inspector, organizer preview, undo, settings, onboarding |
+| `Sources/MDMCore` | Transfer engine (fork of `rizaardiyanto1412/mdm`), range downloads, local bridge |
+| `Sources/StowOrganizer` | Watcher, safety gate, offline classifier, mover, undo journal, recent files |
+| `Sources/StowCLI` | Bridge CLI (`get`, `annotate`, `hold`), shipped as `Contents/Helpers/stow` |
+| `Extension` | Manifest V3 extension for Chrome, Brave, Dia, and Arc |
+| `scripts/` | Universal app packager, icon generator, ad-hoc signing helper |
+| `Tests/` | Isolated transfer, bridge, Dock, and temporary-folder safety tests |
+| `docs/` | Roadmap, decisions, safety reports |
 
-## Branches
+## Build and test
 
-| Branch | Focus |
-| --- | --- |
-| `main` | Core download manager, safety engine, local bridge/CLI, 72 pt 8-segment inspector, and documentation |
-| `feat/onboarding-ai-defaults` | 4-step onboarding, baseline folder guard, Direct Local Model (`llama.cpp`) engine, weight-bumped Amber extension icons, and de-duplicated sidebar `Folders` |
-| `feat/torrents` | Early `v1.1` Torrent UI, staging isolation, and engine IPC scaffolding (Transfer helper daemon deferred to `v1.1`) |
+Requires macOS 14+, Xcode command-line tools, Swift 5.10+, and Node.js. No third-party Swift packages.
 
-## Build and isolated test
+```sh
+swift test
+node Extension/test/handoff.test.mjs
+```
 
-**Requirements:** macOS 14+, Xcode command-line tools, Swift 5.10+ (zero third-party Swift package dependencies), and Node.js for extension tests. Apple Foundation Models require macOS 26+ hardware/OS support.
-
-To package a universal (`arm64` + `x86_64`) ad-hoc signed beta bundle and launch it safely inside an isolated temporary root (note: `--stow-test-root` disables the loopback HTTP bridge):
+To build the universal beta bundle and run it in a throwaway folder:
 
 ```sh
 scratch="$(mktemp -d "${TMPDIR%/}/stow-test.XXXXXX")"
@@ -82,29 +65,26 @@ mkdir -p "$scratch/test-root"
 open -n -a "$scratch/build/Holen Beta.app" --args "--stow-test-root=$scratch/test-root"
 ```
 
-To inspect the CLI or run the isolated Swift and extension test suites (use only temporary folders and synthetic fixtures):
+`--stow-test-root` disables the local bridge. Browser end-to-end scripts in `Extension/test/` need Playwright and a browser; simulated tests are not live browser acceptance.
 
-```sh
-swift run StowCLI --help
-swift test
-node Extension/test/handoff.test.mjs
-```
+## Browsers and CLI
 
-Browser E2E scripts under `Extension/test/` have separate Playwright and browser prerequisites; simulated handoff tests do not establish live browser acceptance.
+- **Extension:** load `Extension/` unpacked from `chrome://extensions`, then pair with the code shown in Holen.
+- **CLI:** `Contents/Helpers/stow` supports `get`, `annotate`, and `hold`.
+- **Ports:** the bridge listens on `127.0.0.1:47832` with per-client tokens.
 
-## Connecting browsers and CLI
-
-- **Chromium extension (`Extension/`):** Load unpacked in Chrome, Brave, Dia, or Arc via `chrome://extensions` (Developer mode), then pair with the one-time code shown in Holen. The extension talks to `LocalServer` on `127.0.0.1:47832` with per-client scoped tokens. See [Extension/README.md](Extension/README.md).
-- **`stow` CLI (`Contents/Helpers/stow`):** Supports `get`, `annotate`, and `hold` against the local bridge.
-
-> **`docs/local-api.md` is stale upstream MDM documentation:** its port, auth, and route paths do not match Holen's current bridge. Inspect `Sources/MDMCore/LocalServer.swift` instead.
+`docs/local-api.md` is stale upstream documentation. Read `Sources/MDMCore/LocalServer.swift` instead.
 
 ## Status
 
-S0–S3 are complete in history; S4 UI, safety hardening, and S5 optional AI work are in progress across `main` and the feature branches. A static safety review identified three release blockers (canonical destination-root enforcement with `mkdirat`, existing-folder approval race, and torn-tail/unresolved journal recovery flow) plus additional edge cases. Live Dock `Recent Downloads` drag-and-drop (`DS-01`), live multi-browser matrix, accessibility/VoiceOver acceptance, and Developer ID signing/notarization remain open before `v1.0`.
+Core downloads, safety engine, CLI, and browser capture work. Still open before `v1.0`:
 
-- [Progress, decisions, and safety review](docs/PROGRESS_AND_DECISIONS.md)
-- [Roadmap and release gates](docs/ROADMAP.md)
-- [MIT License](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md)
+- Canonical destination-root enforcement, folder-approval race, and journal recovery fixes.
+- Live Dock drag-and-drop, live browser matrix, and VoiceOver acceptance.
+- Developer ID signing and notarization.
 
-Holen is a fork of [rizaardiyanto1412/mdm](https://github.com/rizaardiyanto1412/mdm). Holen is the confirmed product name; internal Swift target names, bundle IDs, support directories, and the `stow` CLI keep their existing identifiers pending a later compatibility migration.
+See [roadmap](docs/ROADMAP.md) and [progress and decisions](docs/PROGRESS_AND_DECISIONS.md).
+
+## Credits
+
+Holen is a fork of [rizaardiyanto1412/mdm](https://github.com/rizaardiyanto1412/mdm) under the [MIT License](LICENSE). Internal target names, bundle IDs, and the `stow` CLI keep their upstream identifiers.
