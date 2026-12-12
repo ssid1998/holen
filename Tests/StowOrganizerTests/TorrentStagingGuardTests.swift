@@ -252,4 +252,52 @@ final class TorrentStagingGuardTests: XCTestCase {
         }
         XCTAssertTrue(evidence.explicitlyReported)
     }
+
+    @MainActor
+    func testTorrentManagerMapsMissingHelperAndHandoffFailureRetry() async throws {
+        let stagingRoot = support.appendingPathComponent("TorrentsStaging", isDirectory: true)
+        let missingEngine = SubprocessTorrentEngine(
+            helperExecutableURL: root.appendingPathComponent("missing-holen-torrentd"),
+            stagingRoot: stagingRoot
+        )
+        let unavailableManager = TorrentManager(
+            engine: missingEngine,
+            stagingRoot: stagingRoot,
+            defaultDestinationDirectory: downloads
+        )
+        await unavailableManager.refreshHelperAvailability()
+        XCTAssertFalse(unavailableManager.isHelperAvailable)
+        XCTAssertTrue(unavailableManager.diagnosticsText().contains("missing-holen-torrentd"))
+
+        let mockEngine = MockTorrentEngine(stagingRoot: stagingRoot)
+        let manager = TorrentManager(
+            engine: mockEngine,
+            stagingRoot: stagingRoot,
+            defaultDestinationDirectory: downloads
+        )
+        manager.start()
+        defer { manager.stop() }
+
+        // Place a regular file where the destination directory should be so handoff fails cleanly.
+        let blockedDestination = root.appendingPathComponent("BlockedDestFile")
+        try Data("not-a-directory".utf8).write(to: blockedDestination)
+        let magnet = "magnet:?xt=urn:btih:\(String(repeating: "e", count: 40))&dn=Retry.iso"
+        let task = try await mockEngine.addMagnet(magnet, destinationDirectory: blockedDestination)
+        try await mockEngine.simulateCompletion(id: task.id, payloadFileName: "Retry.iso", payloadData: Data("payload".utf8))
+
+        for _ in 0..<20 where manager.tasks.first(where: { $0.id == task.id })?.state != .failed {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let failedTask = manager.tasks.first(where: { $0.id == task.id })
+        XCTAssertEqual(failedTask?.state, .failed)
+        XCTAssertEqual(failedTask?.resolvedFailureReason, .handoffFailed)
+        XCTAssertFalse(manager.handedOffTaskIDs.contains(task.id))
+
+        // Unblock destination and retry handoff.
+        try FileManager.default.removeItem(at: blockedDestination)
+        await manager.retry(id: task.id)
+        XCTAssertTrue(manager.handedOffTaskIDs.contains(task.id))
+        XCTAssertEqual(manager.handedOffPaths[task.id]?.first?.lastPathComponent, "Retry.iso")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: blockedDestination.appendingPathComponent("Retry.iso").path))
+    }
 }

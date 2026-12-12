@@ -118,6 +118,16 @@ public actor SubprocessTorrentEngine: TorrentEngine {
         FileManager.default.isExecutableFile(atPath: helperExecutableURL.path)
     }
 
+    public var diagnosticsSummary: String {
+        """
+        Holen Torrents Helper Diagnostics
+        Helper binary: \(Self.helperBinaryName)
+        Expected path: \(helperExecutableURL.path)
+        Installed & executable: \(isHelperAvailable ? "yes" : "no")
+        Staging root: \(stagingRoot.path)
+        """
+    }
+
     public func addMagnet(_ magnetURI: String, destinationDirectory: URL) async throws -> TorrentTask {
         let validated: ValidatedMagnetLink
         do {

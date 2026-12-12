@@ -11,6 +11,8 @@ public final class TorrentManager {
     public private(set) var tasks: [TorrentTask] = []
     public private(set) var handedOffTaskIDs: Set<UUID> = []
     public private(set) var handedOffPaths: [UUID: [URL]] = [:]
+    public private(set) var isHelperAvailable: Bool = true
+    public private(set) var helperDiagnostics: String = ""
     public var lastError: String?
 
     public let stagingRoot: URL
@@ -23,6 +25,8 @@ public final class TorrentManager {
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var registeredStagingPaths: Set<String> = []
     @ObservationIgnored private var handoffInProgress: Set<UUID> = []
+    @ObservationIgnored private var handoffFailureMessages: [UUID: String] = [:]
+    @ObservationIgnored private var preHandoffSnapshots: [UUID: TorrentTask] = [:]
 
     public init(
         engine: any TorrentEngine,
@@ -45,6 +49,8 @@ public final class TorrentManager {
         guard streamTask == nil else { return }
         registerStagingIfNeeded(stagingRoot)
 
+        Task { await refreshHelperAvailability() }
+
         let stream = engine.tasksStream
         streamTask = Task { [weak self] in
             for await updatedTasks in stream {
@@ -52,6 +58,19 @@ public final class TorrentManager {
                 await self?.applyUpdatedTasks(updatedTasks)
             }
         }
+    }
+
+    public func refreshHelperAvailability() async {
+        isHelperAvailable = await engine.isHelperAvailable
+        helperDiagnostics = await engine.diagnosticsSummary
+    }
+
+    public func diagnosticsText() -> String {
+        var lines: [String] = []
+        if !helperDiagnostics.isEmpty { lines.append(helperDiagnostics) }
+        if let lastError, !lastError.isEmpty { lines.append("Last error: \(lastError)") }
+        lines.append("Tracked torrents: \(tasks.count)")
+        return lines.joined(separator: "\n")
     }
 
     public func stop() {
@@ -70,6 +89,9 @@ public final class TorrentManager {
             upsertLocal(task)
             return task
         } catch {
+            if case TorrentEngineError.engineUnavailable = error {
+                isHelperAvailable = false
+            }
             lastError = error.localizedDescription
             throw error
         }
@@ -86,6 +108,9 @@ public final class TorrentManager {
             upsertLocal(task)
             return task
         } catch {
+            if case TorrentEngineError.engineUnavailable = error {
+                isHelperAvailable = false
+            }
             lastError = error.localizedDescription
             throw error
         }
@@ -96,6 +121,7 @@ public final class TorrentManager {
         do {
             try await engine.pause(id: id)
         } catch {
+            if case TorrentEngineError.engineUnavailable = error { isHelperAvailable = false }
             lastError = error.localizedDescription
         }
     }
@@ -105,8 +131,24 @@ public final class TorrentManager {
         do {
             try await engine.resume(id: id)
         } catch {
+            if case TorrentEngineError.engineUnavailable = error { isHelperAvailable = false }
             lastError = error.localizedDescription
         }
+    }
+
+    public func retry(id: UUID) async {
+        lastError = nil
+        if let original = preHandoffSnapshots[id], handoffFailureMessages[id] != nil {
+            handoffFailureMessages.removeValue(forKey: id)
+            upsertLocal(original)
+            do {
+                _ = try await handoffIfReady(original)
+            } catch {
+                recordHandoffFailure(for: original, error: error)
+            }
+            return
+        }
+        await resume(id: id)
     }
 
     public func pauseAll() async {
@@ -120,6 +162,8 @@ public final class TorrentManager {
         do {
             try await engine.remove(id: id, deleteData: deleteData)
             tasks.removeAll { $0.id == id }
+            handoffFailureMessages.removeValue(forKey: id)
+            preHandoffSnapshots.removeValue(forKey: id)
         } catch {
             lastError = error.localizedDescription
         }
@@ -181,18 +225,41 @@ public final class TorrentManager {
     // MARK: - Private Helpers
 
     private func applyUpdatedTasks(_ updatedTasks: [TorrentTask]) async {
+        var projected: [TorrentTask] = []
+        projected.reserveCapacity(updatedTasks.count)
         for task in updatedTasks {
             registerStagingIfNeeded(task.stagingDirectory)
+            if let message = handoffFailureMessages[task.id] {
+                var failedTask = task
+                failedTask.state = .failed
+                failedTask.failureReason = .handoffFailed
+                failedTask.errorMessage = message
+                projected.append(failedTask)
+            } else {
+                projected.append(task)
+            }
         }
-        self.tasks = updatedTasks
+        self.tasks = projected
 
-        for task in updatedTasks where task.isReadyForHandoff && !handedOffTaskIDs.contains(task.id) {
+        for task in updatedTasks where task.isReadyForHandoff && !handedOffTaskIDs.contains(task.id) && handoffFailureMessages[task.id] == nil {
             do {
                 _ = try await handoffIfReady(task)
             } catch {
-                lastError = "Handoff failed for \(task.name): \(error.localizedDescription)"
+                recordHandoffFailure(for: task, error: error)
             }
         }
+    }
+
+    private func recordHandoffFailure(for task: TorrentTask, error: Error) {
+        let message = error.localizedDescription
+        preHandoffSnapshots[task.id] = task
+        handoffFailureMessages[task.id] = message
+        lastError = "Handoff failed for \(task.name): \(message)"
+        var failedTask = task
+        failedTask.state = .failed
+        failedTask.failureReason = .handoffFailed
+        failedTask.errorMessage = message
+        upsertLocal(failedTask)
     }
 
     private func upsertLocal(_ task: TorrentTask) {

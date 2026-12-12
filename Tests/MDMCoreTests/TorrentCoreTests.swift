@@ -386,6 +386,45 @@ final class TorrentCoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: task.stagingDirectory.path))
     }
 
+    func testNamedFailureReasonsAndMissingHelperDiagnostics() async throws {
+        XCTAssertEqual(TorrentFailureReason.infer(from: "Piece hash mismatch"), .checkingFailed)
+        XCTAssertEqual(TorrentFailureReason.infer(from: "Stalled with no peers on tracker"), .stalledNoPeers)
+        XCTAssertEqual(TorrentFailureReason.infer(from: "No space left on disk (ENOSPC)"), .diskFull)
+        XCTAssertEqual(TorrentFailureReason.infer(from: "Handoff rename failed"), .handoffFailed)
+
+        XCTAssertEqual(TorrentFailureReason.checkingFailed.displayText, "Checking failed")
+        XCTAssertEqual(TorrentFailureReason.stalledNoPeers.displayText, "Stalled · no peers")
+        XCTAssertEqual(TorrentFailureReason.diskFull.displayText, "Disk full")
+        XCTAssertEqual(TorrentFailureReason.handoffFailed.displayText, "Handoff failed")
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TorrentDiag-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let task = TorrentTask(
+            name: "broken.iso",
+            source: .magnet("magnet:?xt=urn:btih:\(String(repeating: "d", count: 40))"),
+            state: .failed,
+            pieceProgress: TorrentPieceProgress(totalPieces: 4, verifiedPieces: 4),
+            stagingDirectory: tempDir,
+            destinationDirectory: tempDir,
+            errorMessage: "No space left on disk"
+        )
+        XCTAssertEqual(task.resolvedFailureReason, .diskFull)
+        XCTAssertFalse(task.isReadyForHandoff)
+
+        let engine = SubprocessTorrentEngine(
+            helperExecutableURL: tempDir.appendingPathComponent("holen-torrentd"),
+            stagingRoot: tempDir.appendingPathComponent("TorrentsStaging", isDirectory: true)
+        )
+        let available = await engine.isHelperAvailable
+        let diagnostics = await engine.diagnosticsSummary
+        XCTAssertFalse(available)
+        XCTAssertTrue(diagnostics.contains("holen-torrentd"))
+        XCTAssertTrue(diagnostics.contains("Installed & executable: no"))
+    }
+
     // MARK: - Helpers
 
     private func makeSingleFileTorrent(

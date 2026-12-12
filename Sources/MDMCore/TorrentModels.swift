@@ -183,6 +183,38 @@ public struct TorrentPieceProgress: Codable, Equatable, Sendable {
     }
 }
 
+/// Named failure categories surfaced in the Torrents list and inspector (`UI_UX_SPEC.md` §4).
+public enum TorrentFailureReason: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case checkingFailed
+    case stalledNoPeers
+    case diskFull
+    case handoffFailed
+
+    public var displayText: String {
+        switch self {
+        case .checkingFailed: "Checking failed"
+        case .stalledNoPeers: "Stalled · no peers"
+        case .diskFull: "Disk full"
+        case .handoffFailed: "Handoff failed"
+        }
+    }
+
+    /// Maps raw engine/OS error strings to a known user-facing failure category.
+    public static func infer(from message: String?) -> TorrentFailureReason {
+        let lower = (message ?? "").lowercased()
+        if lower.contains("disk full") || lower.contains("no space") || lower.contains("enospc") || lower.contains("disk") || lower.contains("space") {
+            return .diskFull
+        }
+        if lower.contains("handoff") || lower.contains("rename") || lower.contains("destination") || lower.contains("move") {
+            return .handoffFailed
+        }
+        if lower.contains("stalled") || lower.contains("no peers") || lower.contains("peer") || lower.contains("seed") || lower.contains("tracker") || lower.contains("timeout") {
+            return .stalledNoPeers
+        }
+        return .checkingFailed
+    }
+}
+
 /// Origin of a torrent task.
 public enum TorrentSource: Codable, Equatable, Hashable, Sendable {
     case magnet(String)
@@ -208,6 +240,7 @@ public struct TorrentTask: Codable, Identifiable, Equatable, Sendable {
     public var destinationDirectory: URL
     public var addedAt: Date
     public var completedAt: Date?
+    public var failureReason: TorrentFailureReason?
     public var errorMessage: String?
 
     public init(
@@ -228,6 +261,7 @@ public struct TorrentTask: Codable, Identifiable, Equatable, Sendable {
         destinationDirectory: URL,
         addedAt: Date = Date(),
         completedAt: Date? = nil,
+        failureReason: TorrentFailureReason? = nil,
         errorMessage: String? = nil
     ) {
         self.id = id
@@ -247,7 +281,13 @@ public struct TorrentTask: Codable, Identifiable, Equatable, Sendable {
         self.destinationDirectory = destinationDirectory
         self.addedAt = addedAt
         self.completedAt = completedAt
+        self.failureReason = failureReason
         self.errorMessage = errorMessage
+    }
+
+    public var resolvedFailureReason: TorrentFailureReason? {
+        guard state == .failed else { return nil }
+        return failureReason ?? TorrentFailureReason.infer(from: errorMessage)
     }
 
     /// True only when the task has completed 100% piece verification and is safe to hand off to `StowOrganizer`.

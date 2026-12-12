@@ -56,4 +56,11 @@ public protocol TorrentEngine: Sendable {
     func resume(id: UUID) async throws
     func remove(id: UUID, deleteData: Bool) async throws
     var tasksStream: AsyncStream<[TorrentTask]> { get }
+    var isHelperAvailable: Bool { get async }
+    var diagnosticsSummary: String { get async }
+}
+
+public extension TorrentEngine {
+    var isHelperAvailable: Bool { true }
+    var diagnosticsSummary: String { "Torrent engine active" }
 }

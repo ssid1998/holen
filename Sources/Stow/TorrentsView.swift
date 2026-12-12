@@ -13,11 +13,20 @@ struct TorrentsListView: View {
     let onAdd: () -> Void
 
     @State private var isDropTargeted = false
+    @State private var copiedDiagnostics = false
+    @State private var pendingRemoval: TorrentTask?
+
+    private static let helperMissingMessage = "Torrents need the Holen transfer helper, which is not installed in this build."
 
     var body: some View {
         VStack(spacing: 0) {
             columnHeader
             Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
+
+            if !tasks.isEmpty && !torrentManager.isHelperAvailable {
+                helperUnavailableBanner
+                Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
+            }
 
             if tasks.isEmpty {
                 emptyState
@@ -36,6 +45,7 @@ struct TorrentsListView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bgPage(scheme))
+        .task { await torrentManager.refreshHelperAvailability() }
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 6)
@@ -46,6 +56,57 @@ struct TorrentsListView: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedFiles(providers)
         }
+        .confirmationDialog(
+            "Remove torrent?",
+            isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
+            presenting: pendingRemoval
+        ) { task in
+            Button("Remove from List") {
+                pendingRemoval = nil
+                Task {
+                    await torrentManager.remove(id: task.id, deleteData: false)
+                    selection.remove(task.id)
+                }
+            }
+            Button("Remove and Delete Staged Data", role: .destructive) {
+                pendingRemoval = nil
+                Task {
+                    await torrentManager.remove(id: task.id, deleteData: true)
+                    selection.remove(task.id)
+                }
+            }
+            Button("Cancel", role: .cancel) { pendingRemoval = nil }
+        } message: { task in
+            Text("Choose whether to keep or delete staged files for \(task.name).")
+        }
+    }
+
+    private var helperUnavailableBanner: some View {
+        HStack(spacing: 8) {
+            Text(Self.helperMissingMessage)
+                .font(Theme.captionFont)
+                .foregroundStyle(Theme.errorText(scheme))
+            Spacer(minLength: 8)
+            copyDiagnosticsButton
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Theme.bgPage(scheme))
+    }
+
+    private var copyDiagnosticsButton: some View {
+        Button(copiedDiagnostics ? "Copied" : "Copy diagnostics") {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(torrentManager.diagnosticsText(), forType: .string)
+            copiedDiagnostics = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                copiedDiagnostics = false
+            }
+        }
+        .buttonStyle(.plain)
+        .font(Theme.captionFont)
+        .foregroundStyle(Theme.textSecondary(scheme))
     }
 
     private var columnHeader: some View {
@@ -71,7 +132,7 @@ struct TorrentsListView: View {
                 .padding(.horizontal, 8)
             headerDivider
             Text("Actions")
-                .frame(width: 78, alignment: .trailing)
+                .frame(width: 108, alignment: .trailing)
                 .padding(.trailing, 12)
         }
         .font(.system(size: 11, weight: .semibold))
@@ -94,22 +155,32 @@ struct TorrentsListView: View {
             Text("No torrents yet")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary(scheme))
-            Text("Paste a magnet: link or drop a .torrent file. Active torrents stay isolated in staging until 100% verified.")
-                .font(Theme.captionFont)
-                .foregroundStyle(Theme.textSecondary(scheme))
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
-            if let error = torrentManager.lastError {
-                Text(error)
+            if torrentManager.isHelperAvailable {
+                Text("Paste a magnet: link or drop a .torrent file. Active torrents stay isolated in staging until 100% verified.")
                     .font(Theme.captionFont)
-                    .foregroundStyle(Theme.errorText(scheme))
+                    .foregroundStyle(Theme.textSecondary(scheme))
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 400)
+                    .frame(maxWidth: 360)
+                if let error = torrentManager.lastError {
+                    Text(error)
+                        .font(Theme.captionFont)
+                        .foregroundStyle(Theme.errorText(scheme))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 400)
+                }
+                Button("Add Magnet or .torrent…", action: onAdd)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .padding(.top, 4)
+            } else {
+                Text(Self.helperMissingMessage)
+                    .font(Theme.captionFont)
+                    .foregroundStyle(Theme.textSecondary(scheme))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+                copyDiagnosticsButton
+                    .padding(.top, 2)
             }
-            Button("Add Magnet or .torrent…", action: onAdd)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(24)
@@ -155,7 +226,7 @@ struct TorrentsListView: View {
                 .padding(.horizontal, 8)
 
             rowActions(task)
-                .frame(width: 78, alignment: .trailing)
+                .frame(width: 108, alignment: .trailing)
                 .padding(.trailing, 12)
         }
         .frame(minHeight: 28)
@@ -166,23 +237,29 @@ struct TorrentsListView: View {
             selection = [task.id]
         }
         .contextMenu {
-            if task.state.canResume {
-                Button("Resume") { Task { await torrentManager.resume(id: task.id) } }
-            }
-            if task.state.canPause {
-                Button("Pause") { Task { await torrentManager.pause(id: task.id) } }
-            }
-            Divider()
-            Button("Remove from List", role: .destructive) {
-                Task {
-                    await torrentManager.remove(id: task.id, deleteData: false)
-                    selection.remove(task.id)
+            if task.state == .failed {
+                Button("Retry") { Task { await torrentManager.retry(id: task.id) } }
+                Divider()
+                Button("Remove…", role: .destructive) { pendingRemoval = task }
+            } else {
+                if task.state.canResume {
+                    Button("Resume") { Task { await torrentManager.resume(id: task.id) } }
                 }
-            }
-            Button("Remove and Delete Staged Data", role: .destructive) {
-                Task {
-                    await torrentManager.remove(id: task.id, deleteData: true)
-                    selection.remove(task.id)
+                if task.state.canPause {
+                    Button("Pause") { Task { await torrentManager.pause(id: task.id) } }
+                }
+                Divider()
+                Button("Remove from List", role: .destructive) {
+                    Task {
+                        await torrentManager.remove(id: task.id, deleteData: false)
+                        selection.remove(task.id)
+                    }
+                }
+                Button("Remove and Delete Staged Data", role: .destructive) {
+                    Task {
+                        await torrentManager.remove(id: task.id, deleteData: true)
+                        selection.remove(task.id)
+                    }
                 }
             }
         }
@@ -223,47 +300,69 @@ struct TorrentsListView: View {
                 .foregroundStyle(Theme.textSecondary(scheme))
                 .lineLimit(1)
         case .failed:
-            Text(task.errorMessage ?? "Failed")
+            let reason = (task.resolvedFailureReason ?? .checkingFailed).displayText
+            Text(reason)
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.errorText(scheme))
                 .lineLimit(1)
+                .help(task.errorMessage ?? reason)
         }
     }
 
     private func rowActions(_ task: TorrentTask) -> some View {
         HStack(spacing: 8) {
-            if task.state.canResume {
-                Button {
-                    Task { await torrentManager.resume(id: task.id) }
-                } label: {
-                    Image(systemName: "play.fill").font(.system(size: 11))
+            if task.state == .failed {
+                Button("Retry") {
+                    Task { await torrentManager.retry(id: task.id) }
                 }
                 .buttonStyle(.plain)
-                .help("Resume")
-                .accessibilityLabel("Resume \(task.name)")
-            } else if task.state.canPause {
-                Button {
-                    Task { await torrentManager.pause(id: task.id) }
-                } label: {
-                    Image(systemName: "pause.fill").font(.system(size: 11))
-                }
-                .buttonStyle(.plain)
-                .help("Pause")
-                .accessibilityLabel("Pause \(task.name)")
-            }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.textPrimary(scheme))
+                .help("Retry")
+                .accessibilityLabel("Retry \(task.name)")
 
-            Button {
-                Task {
-                    await torrentManager.remove(id: task.id, deleteData: false)
-                    selection.remove(task.id)
+                Button("Remove…") {
+                    pendingRemoval = task
                 }
-            } label: {
-                Image(systemName: "xmark").font(.system(size: 11))
+                .buttonStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.textSecondary(scheme))
+                .help("Remove")
+                .accessibilityLabel("Remove \(task.name)")
+            } else {
+                if task.state.canResume {
+                    Button {
+                        Task { await torrentManager.resume(id: task.id) }
+                    } label: {
+                        Image(systemName: "play.fill").font(.system(size: 11))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Resume")
+                    .accessibilityLabel("Resume \(task.name)")
+                } else if task.state.canPause {
+                    Button {
+                        Task { await torrentManager.pause(id: task.id) }
+                    } label: {
+                        Image(systemName: "pause.fill").font(.system(size: 11))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Pause")
+                    .accessibilityLabel("Pause \(task.name)")
+                }
+
+                Button {
+                    Task {
+                        await torrentManager.remove(id: task.id, deleteData: false)
+                        selection.remove(task.id)
+                    }
+                } label: {
+                    Image(systemName: "xmark").font(.system(size: 11))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.textSecondary(scheme))
+                .help("Remove")
+                .accessibilityLabel("Remove \(task.name)")
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(Theme.textSecondary(scheme))
-            .help("Remove")
-            .accessibilityLabel("Remove \(task.name)")
         }
     }
 
@@ -416,7 +515,12 @@ struct TorrentDetailsDrawer: View {
             let handedOff = torrentManager.handedOffTaskIDs.contains(task.id) ? " · Handed off to \(task.destinationDirectory.lastPathComponent)" : ""
             return "Complete\(handedOff)"
         case .failed:
-            return task.errorMessage ?? "Torrent transfer failed"
+            let reason = (task.resolvedFailureReason ?? .checkingFailed).displayText
+            if let message = task.errorMessage, !message.isEmpty,
+               message.caseInsensitiveCompare(reason) != .orderedSame {
+                return "\(reason) · \(message)"
+            }
+            return reason
         }
     }
 
