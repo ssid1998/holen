@@ -3,7 +3,8 @@
   const arrow = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 16v5h14v-5"/></svg>';
   const send = message => chrome.runtime.sendMessage(message);
   const http = url => /^https?:\/\//i.test(url || '');
-  const isWebKitBrowser = !/\bChrome\b/i.test(navigator.userAgent || '') && (/\bSafari\b/i.test(navigator.userAgent || '') || /\bAppleWebKit\b/i.test(navigator.userAgent || ''));
+  const isWebKitBrowser = Boolean(globalThis.__searchShim || globalThis.__searchStorageGuard || globalThis.__searchKept) ||
+    (!/\bChrome\b/i.test(navigator.userAgent || '') && (/\bSafari\b/i.test(navigator.userAgent || '') || /\bAppleWebKit\b/i.test(navigator.userAgent || '')));
   const downloadPathExt = /\.(dmg|pkg|zip|tar|gz|tgz|bz2|xz|zst|7z|rar|iso|img|exe|msi|deb|rpm|appimage|apk|ipa|whl|jar|vsix|safetensors|gguf|onnx|bin|pt|pth|ckpt|parquet|h5|hdf5|pkl|torrent|mp3|wav|flac|m4a|mp4|mov|mkv|webm|avi|epub|csv|xlsx|docx|pptx)$/i;
   let scheduled = false;
   let mediaEnabled = false;

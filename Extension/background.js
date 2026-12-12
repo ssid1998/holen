@@ -8,6 +8,10 @@ async function getStoredAuth() {
 }
 
 async function detectBrowserIdentity() {
+  // Search injects search-shim.js before background.js and spoofs a Chrome UA/userAgentData.
+  if (globalThis.__searchShim || globalThis.__searchStorageGuard || globalThis.__searchKept) {
+    return 'Search';
+  }
   try {
     if (navigator.brave && typeof navigator.brave.isBrave === 'function' && await navigator.brave.isBrave()) {
       return 'Brave';

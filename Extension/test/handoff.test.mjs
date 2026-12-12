@@ -15,6 +15,8 @@ const contentSource = readFileSync(CONTENT_PATH, 'utf8');
 function createExtensionHarness({
   initialStorage = { capture: true, authToken: 'test-token', mediaEnabled: false, sourceAppOverride: 'Auto' },
   userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+  userAgentData = undefined,
+  searchShim = false,
   extensionURL = 'chrome-extension://mock-extension-id/',
   isBrave = false,
   cookies = [{ name: 'sid', value: 'abc123', domain: 'example.com', path: '/', secure: true }],
@@ -159,8 +161,10 @@ function createExtensionHarness({
   const context = vm.createContext({
     chrome,
     fetch: defaultFetch,
+    __searchShim: searchShim,
     navigator: {
       userAgent,
+      userAgentData,
       brave: isBrave ? { isBrave: async () => true } : undefined,
     },
     URL,
@@ -696,6 +700,30 @@ test('Manifest defines bare arrow icons and action default_icon for all browsers
   const arrowSvg = readFileSync(new URL('../icons/holen-arrow-amber.svg', import.meta.url), 'utf8');
   assert.equal(arrowSvg.includes('<rect'), false, 'Bare arrow SVG must not draw a surrounding rectangle');
   assert.equal(existsSync(new URL('../icons/holen-logo-amber.svg', import.meta.url)), false);
+});
+
+test('Search browser is detected as Search even when search-shim spoofs Chrome UA and userAgentData', async () => {
+  const h = createExtensionHarness({
+    searchShim: true,
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36',
+    userAgentData: { brands: [{ brand: 'Chromium', version: '156' }, { brand: 'Google Chrome', version: '156' }] },
+    extensionURL: 'chrome-extension://olpnlnlpgigifiifhfhncpdnndnpggkj/',
+  });
+
+  const pingRes = await h.sendRuntimeMessage({ type: 'ping' });
+  assert.equal(pingRes.ok, true);
+  const pingReq = h.stowRequests.find(r => r.path === '/v1/ping');
+  assert.equal(pingReq.headers['X-Stow-Browser'], 'Search');
+
+  const dlState = await h.triggerDownload({
+    id: 701,
+    url: 'https://example.com/archive.zip',
+    filename: 'archive.zip',
+  });
+  assert.equal(dlState.state, 'erased');
+  const dlReq = h.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(dlReq.headers['X-Stow-Browser'], 'Search');
+  assert.equal(dlReq.body.sourceApp, 'Search');
 });
 
 if (process.env.STOW_TEST_PORT) {
