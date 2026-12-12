@@ -174,6 +174,7 @@ struct IDMProgressBar: View {
     let value: Double
     var dimmed = false
     var compact = false
+    var cornerRadius: CGFloat? = nil
     @Environment(\.colorScheme) private var scheme
     @AppStorage(StowAccentOption.defaultsKey) private var accentOption = StowAccentOption.amber.rawValue
 
@@ -185,7 +186,7 @@ struct IDMProgressBar: View {
                     .fill(dimmed ? Theme.textMuted(scheme) : Theme.accent(StowAccentOption(rawValue: accentOption) ?? .amber, scheme: scheme))
                     .frame(width: geometry.size.width * min(1, max(0, value)))
             }
-            .clipShape(RoundedRectangle(cornerRadius: compact ? 2 : 3))
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius ?? (compact ? 2 : 3)))
         }
         .accessibilityValue(value.formatted(.percent.precision(.fractionLength(0))))
     }
@@ -247,6 +248,48 @@ struct SegmentBar: View {
                     context.fill(Path(CGRect(x: CGFloat(segment.start) * scale, y: 0, width: 1, height: size.height)),
                                  with: .color(.primary.opacity(0.35)))
                 }
+            }
+        }
+        .frame(height: 8)
+    }
+}
+
+/// Eight fixed visual bins over the actual byte ranges. Multiple media parts are
+/// concatenated by size, so the strip never invents eight network connections.
+struct InspectorSegmentBar: View {
+    let parts: [Part]
+    let progress: Double?
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage(StowAccentOption.defaultsKey) private var accentOption = StowAccentOption.amber.rawValue
+
+    var body: some View {
+        Canvas { context, size in
+            let shape = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 4)
+            context.clip(to: shape)
+            context.fill(shape, with: .color(Theme.progressTrack(scheme)))
+            let lengths = parts.compactMap(\.totalBytes)
+            guard lengths.count == parts.count, lengths.allSatisfy({ $0 > 0 }) else { return }
+            let total = lengths.reduce(0.0) { $0 + Double($1) }
+            guard total > 0, size.width > 14 else { return }
+            let width = (size.width - 14) / 8
+            let color = Theme.accent(StowAccentOption(rawValue: accentOption) ?? .amber, scheme: scheme)
+            var offset = 0.0
+            for part in parts {
+                guard let length = part.totalBytes else { continue }
+                for segment in part.segments {
+                    let start = min(Double(length), max(0, Double(segment.start)))
+                    let end = min(Double(length), max(start, start + Double(segment.received)))
+                    let lower = (offset + start) / total
+                    let upper = (offset + end) / total
+                    for bin in 0..<8 {
+                        let left = Double(bin) / 8, right = Double(bin + 1) / 8
+                        let a = max(lower, left), b = min(upper, right)
+                        guard b > a else { continue }
+                        let x = CGFloat(bin) * (width + 2) + CGFloat((a - left) * 8) * width
+                        context.fill(Path(CGRect(x: x, y: 0, width: CGFloat((b - a) * 8) * width, height: size.height)), with: .color(color))
+                    }
+                }
+                offset += Double(length)
             }
         }
         .frame(height: 8)
