@@ -235,6 +235,157 @@ final class TorrentCoreTests: XCTestCase {
         XCTAssertTrue(verifiedSeeding.isReadyForHandoff)
     }
 
+    // MARK: - SubprocessTorrentEngine & MockTorrentEngine
+
+    func testSubprocessEngineReportsCleanErrorWhenHelperIsMissing() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TorrentSubprocessMissing-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let missingHelper = tempDir.appendingPathComponent("holen-torrentd")
+        let engine = SubprocessTorrentEngine(
+            helperExecutableURL: missingHelper,
+            stagingRoot: tempDir.appendingPathComponent("TorrentsStaging", isDirectory: true)
+        )
+
+        let available = await engine.isHelperAvailable
+        XCTAssertFalse(available)
+
+        // Invalid magnet fails validation before touching the missing helper.
+        do {
+            _ = try await engine.addMagnet("not-a-magnet", destinationDirectory: tempDir)
+            XCTFail("Expected validationFailed")
+        } catch let error as TorrentEngineError {
+            XCTAssertEqual(error, .validationFailed(.invalidMagnetScheme))
+        }
+
+        // Valid magnet reports clean engineUnavailable error.
+        let magnet = "magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))&dn=Demo.iso"
+        do {
+            _ = try await engine.addMagnet(magnet, destinationDirectory: tempDir)
+            XCTFail("Expected engineUnavailable")
+        } catch let error as TorrentEngineError {
+            guard case .engineUnavailable(let message) = error else {
+                return XCTFail("Expected engineUnavailable, got \(error)")
+            }
+            XCTAssertTrue(message.contains("holen-torrentd"))
+        }
+    }
+
+    func testSubprocessEngineJSONLinesIPCRoundTrip() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TorrentSubprocessIPC-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let scriptURL = tempDir.appendingPathComponent("mock_torrentd.py")
+        let script = """
+        import json, sys, datetime
+        tasks = {}
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            req = json.loads(line)
+            rid = req["requestID"]
+            cmd = req["command"]
+            now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if cmd == "add_magnet":
+                tid = req["taskID"]
+                task = {
+                    "id": tid,
+                    "infoHash": "a" * 40,
+                    "name": "IPC-Ubuntu.iso",
+                    "source": {"magnet": {"_0": req["magnetURI"]}},
+                    "state": "downloading",
+                    "pieceProgress": {"totalPieces": 8, "verifiedPieces": 2},
+                    "totalBytes": 8000,
+                    "downloadedBytes": 2000,
+                    "uploadedBytes": 0,
+                    "downloadBytesPerSecond": 500,
+                    "uploadBytesPerSecond": 0,
+                    "connectedPeers": 3,
+                    "connectedSeeds": 1,
+                    "stagingDirectory": "file://" + req["stagingDirectory"],
+                    "destinationDirectory": "file://" + req["destinationDirectory"],
+                    "addedAt": now
+                }
+                tasks[tid] = task
+                print(json.dumps({"type": "response", "requestID": rid, "ok": True, "task": task}), flush=True)
+            elif cmd == "pause":
+                tid = req["taskID"]
+                tasks[tid]["state"] = "paused"
+                tasks[tid]["downloadBytesPerSecond"] = 0
+                print(json.dumps({"type": "response", "requestID": rid, "ok": True, "task": tasks[tid]}), flush=True)
+            elif cmd == "resume":
+                tid = req["taskID"]
+                tasks[tid]["state"] = "downloading"
+                print(json.dumps({"type": "response", "requestID": rid, "ok": True, "task": tasks[tid]}), flush=True)
+            elif cmd == "remove":
+                tid = req["taskID"]
+                tasks.pop(tid, None)
+                print(json.dumps({"type": "response", "requestID": rid, "ok": True}), flush=True)
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let stagingRoot = tempDir.appendingPathComponent("TorrentsStaging", isDirectory: true)
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+
+        let engine = SubprocessTorrentEngine(
+            helperExecutableURL: URL(fileURLWithPath: "/usr/bin/python3"),
+            helperArguments: ["-u", scriptURL.path],
+            stagingRoot: stagingRoot
+        )
+        defer { Task { await engine.stop() } }
+
+        let magnet = "magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))&dn=IPC-Ubuntu.iso"
+        let added = try await engine.addMagnet(magnet, destinationDirectory: downloadsDir)
+        XCTAssertEqual(added.name, "IPC-Ubuntu.iso")
+        XCTAssertEqual(added.state, .downloading)
+        XCTAssertEqual(added.pieceProgress.verifiedPieces, 2)
+
+        try await engine.pause(id: added.id)
+        try await engine.resume(id: added.id)
+        try await engine.remove(id: added.id, deleteData: false)
+        await engine.stop()
+    }
+
+    func testMockTorrentEngineLifecycle() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MockTorrentEngineTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let engine = MockTorrentEngine(stagingRoot: tempDir.appendingPathComponent("TorrentsStaging", isDirectory: true))
+        let magnet = "magnet:?xt=urn:btih:\(String(repeating: "b", count: 40))&dn=MockPack.zip&xl=4096"
+        let task = try await engine.addMagnet(magnet, destinationDirectory: tempDir)
+        XCTAssertEqual(task.name, "MockPack.zip")
+        XCTAssertEqual(task.state, .fetchingMetadata)
+
+        // Duplicate info hash is rejected.
+        do {
+            _ = try await engine.addMagnet(magnet, destinationDirectory: tempDir)
+            XCTFail("Expected duplicateInfoHash")
+        } catch let error as TorrentEngineError {
+            XCTAssertEqual(error, .duplicateInfoHash(String(repeating: "b", count: 40)))
+        }
+
+        try await engine.pause(id: task.id)
+        let paused = await engine.currentTasks().first
+        XCTAssertEqual(paused?.state, .paused)
+
+        try await engine.resume(id: task.id)
+        let resumed = await engine.currentTasks().first
+        XCTAssertEqual(resumed?.state, .downloading)
+
+        try await engine.remove(id: task.id, deleteData: true)
+        let remaining = await engine.currentTasks()
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: task.stagingDirectory.path))
+    }
+
     // MARK: - Helpers
 
     private func makeSingleFileTorrent(

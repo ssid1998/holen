@@ -13,6 +13,28 @@ Stow builds on open-source software and respects all upstream licenses and attri
 - **License:** The Unlicense
 - **Usage:** Optional runtime download only when the user enables Media downloads in Settings (off by default). Verified via SHA-256 against `SHA2-256SUMS` before unpacking.
 
+## Planned Isolated Helper Runtimes (Bundled in `Contents/Helpers/` when enabled)
+
+### libtorrent-rasterbar
+- **Repository:** https://github.com/arvidn/libtorrent
+- **License:** BSD-3-Clause
+- **Usage:** Planned isolated BitTorrent helper binary (`Contents/Helpers/holen-torrentd`) driven over JSON-lines IPC by `SubprocessTorrentEngine`.
+
+### Boost C++ Libraries
+- **Repository:** https://github.com/boostorg/boost
+- **License:** Boost Software License 1.0 (BSL-1.0)
+- **Usage:** C++ networking/utility dependency of the isolated `libtorrent-rasterbar` helper binary.
+
+### OpenSSL 3.x
+- **Repository:** https://github.com/openssl/openssl
+- **License:** Apache License 2.0
+- **Usage:** TLS/crypto dependency of the isolated `libtorrent-rasterbar` helper binary.
+
+### llama.cpp
+- **Repository:** https://github.com/ggml-org/llama.cpp
+- **License:** MIT License
+- **Usage:** Planned isolated local AI inference helper (`Contents/Helpers/llama-cli`) for direct on-device GGUF classification on macOS 14+ without requiring Ollama.
+
 ## Google Sans
 - **Repository:** https://github.com/googlefonts/googlesans
 - **License:** SIL Open Font License, Version 1.1

@@ -92,6 +92,7 @@ struct StowApp: App {
                     }
                 }
                 .environment(delegate.manager)
+                .environment(delegate.torrentManager)
                 .environment(delegate.popups)
                 .environment(delegate.organizer)
                 .defaultAppStorage(delegate.defaults)
@@ -143,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let safetyGate: SafetyGate
     let metadataStore: SourceMetadataStore
     let organizer: OrganizerModel
+    let torrentManager: TorrentManager
     private var server: LocalServer?
     private var appliedIconAccent: StowAccentOption?
 
@@ -191,6 +193,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let metadata = SourceMetadataStore(storageURL: support.appendingPathComponent("source-metadata.json"))
         self.metadataStore = metadata
         self.organizer = MainActor.assumeIsolated { OrganizerModel(support: support, safety: safety, metadata: metadata, manager: manager, testRoot: testRoot) }
+        let torrentStagingRoot = support.appendingPathComponent(TorrentStagingPaths.appSupportStagingDirectoryName, isDirectory: true)
+        let torrentEngine = SubprocessTorrentEngine(stagingRoot: torrentStagingRoot)
+        self.torrentManager = MainActor.assumeIsolated {
+            TorrentManager(
+                engine: torrentEngine,
+                stagingRoot: torrentStagingRoot,
+                defaultDestinationDirectory: manager.downloadDirectory,
+                safetyGate: safety
+            )
+        }
         super.init()
     }
 
@@ -213,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             applyAccentIcon()
             defaults.addObserver(self, forKeyPath: StowAccentOption.defaultsKey, options: [.new], context: nil)
             organizer.watchDesktop = defaults.bool(forKey: OrganizerModel.watchDesktopKey)
+            torrentManager.start()
             Task { await organizer.recoverAndStart(manager: manager) }
             Task { await organizer.configureAI(enabled: defaults.bool(forKey: "aiSortingEnabled"), engine: defaults.string(forKey: "aiEngine") ?? "apple", ollamaModel: defaults.string(forKey: "aiOllamaModel") ?? "llama3.2", cloudEndpoint: defaults.string(forKey: "aiCloudEndpoint") ?? "", cloudModel: defaults.string(forKey: "aiCloudModel") ?? "", cloudSnippet: defaults.bool(forKey: "aiCloudSnippet")) }
         }

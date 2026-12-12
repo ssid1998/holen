@@ -4,7 +4,7 @@ import SwiftUI
 /// The thin line icons from the approved HTML preview (ACCENT_PREVIEW.html), drawn on its 16 x 16 grid
 /// so the app matches the preview exactly instead of approximating it with SF Symbols.
 enum StowGlyph {
-    case allDownloads, active, completed, media
+    case allDownloads, active, torrents, completed, media
     case documents, archives, installers, images, video, music, other
     case rules, undoLog
     case resume, pause, stop, delete, clearDone, settings, search
@@ -47,6 +47,9 @@ enum StowGlyph {
             line(2, 4, 14, 4); line(2, 8, 14, 8); line(2, 12, 14, 12)
         case .active:
             circle(8, 8, 6); line(8, 5, 8, 11); poly([(5.5, 8.5), (8, 11), (10.5, 8.5)])
+        case .torrents:
+            line(3, 5.5, 13, 5.5); poly([(10.5, 3), (13, 5.5), (10.5, 8)])
+            line(13, 10.5, 3, 10.5); poly([(5.5, 8), (3, 10.5), (5.5, 13)])
         case .completed:
             circle(8, 8, 6); poly([(5.5, 8.2), (7.3, 10), (10.7, 6.4)])
         case .media:

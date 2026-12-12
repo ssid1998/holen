@@ -4,13 +4,14 @@ import SwiftUI
 
 /// IDM's category tree: All Downloads with one child per file type, then Unfinished and Finished.
 enum SidebarItem: Hashable {
-    case all, unfinished, finished, media, rules, undo
+    case all, unfinished, torrents, finished, media, rules, undo
     case category(MDMCore.Category)
 
     func includes(_ download: Download) -> Bool {
         switch self {
         case .all: return true
         case .unfinished: return download.status != .completed
+        case .torrents: return false
         case .finished: return download.status == .completed
         case .media:
             if case .media = download.source { return true }
@@ -24,6 +25,7 @@ enum SidebarItem: Hashable {
         switch self {
         case .all: "All Downloads"
         case .unfinished: "Active"
+        case .torrents: "Torrents"
         case .finished: "Completed"
         case .media: "Media"
         case .category(let category): category.title
@@ -36,6 +38,7 @@ enum SidebarItem: Hashable {
         switch self {
         case .all: .allDownloads
         case .unfinished: .active
+        case .torrents: .torrents
         case .finished: .completed
         case .media: .media
         case .category(let category): StowGlyph(category: category)
@@ -47,10 +50,12 @@ enum SidebarItem: Hashable {
 
 struct MainView: View {
     @Environment(DownloadManager.self) private var manager
+    @Environment(TorrentManager.self) private var torrentManager
     @Environment(Popups.self) private var popups
     @Environment(OrganizerModel.self) private var organizer
     @State private var sidebar: SidebarItem = .all
     @State private var selection: Set<UUID> = []
+    @State private var torrentSelection: Set<UUID> = []
     @State private var showingAdd = false
     @State private var showingTidy = false
     @State private var showingWelcome = false
@@ -71,6 +76,16 @@ struct MainView: View {
         return selection.isEmpty ? manager.downloads.first { $0.status.isActive } : nil
     }
     private var selected: [Download] { manager.downloads.filter { selection.contains($0.id) } }
+    private var visibleTorrents: [TorrentTask] {
+        torrentManager.tasks.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+    }
+    private var selectedTorrents: [TorrentTask] {
+        torrentManager.tasks.filter { torrentSelection.contains($0.id) }
+    }
+    private var drawerTorrent: TorrentTask? {
+        if selectedTorrents.count == 1 { return selectedTorrents[0] }
+        return torrentSelection.isEmpty ? torrentManager.tasks.first(where: \.state.isActive) : nil
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -83,6 +98,21 @@ struct MainView: View {
                 Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
                 if sidebar == .rules { OrganizerRulesView() }
                 else if sidebar == .undo { OrganizerHistoryView() }
+                else if sidebar == .torrents {
+                    TorrentsListView(tasks: visibleTorrents, selection: $torrentSelection) {
+                        showingAdd = true
+                    }
+                    Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
+                    if let task = drawerTorrent {
+                        TorrentDetailsDrawer(task: task)
+                    } else {
+                        Text("Select a torrent to see piece progress.")
+                            .font(Theme.captionFont).foregroundStyle(Theme.textSecondary(scheme))
+                            .frame(maxWidth: .infinity, minHeight: Theme.Metrics.inspectorHeight, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .background(Theme.bgSidebar(scheme))
+                    }
+                }
                 else {
                     DownloadTable(downloads: visible, selection: $selection)
                     Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
@@ -127,7 +157,7 @@ struct MainView: View {
             }.padding(24).frame(width: 480)
         }
         .onAppear { if !hasSeenWelcome { showingWelcome = true } }
-        .sheet(isPresented: $showingAdd) { AddURLSheet() }
+        .sheet(isPresented: $showingAdd) { AddURLSheet(onTorrentAdded: { sidebar = .torrents }) }
         .sheet(isPresented: $showingTidy) { TidyPreviewSheet() }
         .onReceive(NotificationCenter.default.publisher(for: .showTidy)) { _ in showingTidy = true }
         .alert("Holen", isPresented: Binding(get: { organizer.message != nil }, set: { if !$0 { organizer.message = nil } })) {
@@ -144,7 +174,8 @@ struct MainView: View {
             if organizer.isWatching { organizer.pauseWatching() } else { organizer.startAutomaticSorting(manager: manager) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .undoLastMove)) { _ in Task { await organizer.undoLast(manager: manager) } }
-        .onChange(of: manager.downloadDirectory) { _, _ in
+        .onChange(of: manager.downloadDirectory) { _, newDirectory in
+            torrentManager.defaultDestinationDirectory = newDirectory
             if organizer.isWatching { organizer.startAutomaticSorting(manager: manager) }
         }
         .onChange(of: manager.downloads.filter(\.status.isActive).count) { _, active in
@@ -163,6 +194,7 @@ struct MainView: View {
                     sectionHeader("Transfers", first: true)
                     treeRow(.all, count: manager.downloads.count)
                     treeRow(.unfinished, count: manager.downloads.filter { $0.status != .completed }.count)
+                    treeRow(.torrents, count: torrentManager.tasks.count)
                     treeRow(.finished, count: manager.downloads.filter { $0.status == .completed }.count)
                     if mediaEnabled {
                         treeRow(.media, count: manager.downloads.filter { SidebarItem.media.includes($0) }.count)
@@ -256,11 +288,31 @@ struct MainView: View {
     private func toolbarRow(accent: StowAccentOption, labels: Bool) -> some View {
         HStack(spacing: 8) {
             ToolButton("Add", .add, showsTitle: labels, accent: accent) { showingAdd = true }
-            ToolButton("Resume", .resume, showsTitle: labels, enabled: selected.contains(where: \.status.canStart)) { selected.forEach { manager.resume($0.id) } }
-            ToolButton("Pause", .pause, showsTitle: labels, enabled: selected.contains { $0.status.isActive || $0.status == .queued }) { selected.forEach { manager.pause($0.id) } }
-            ToolButton("Stop All", .stop, showsTitle: labels, enabled: manager.downloads.contains { $0.status.isActive || $0.status == .queued }) { manager.pauseAll() }
-            ToolButton("Delete", .clearDone, showsTitle: labels, enabled: !selection.isEmpty) { manager.remove(selection, deleteFiles: false); selection = [] }
-            ToolButton("Clear", .delete, showsTitle: labels, enabled: manager.downloads.contains { $0.status == .completed }) { manager.remove(Set(manager.downloads.filter { $0.status == .completed }.map(\.id)), deleteFiles: false) }
+            if sidebar == .torrents {
+                ToolButton("Resume", .resume, showsTitle: labels, enabled: selectedTorrents.contains(where: \.state.canResume)) {
+                    for task in selectedTorrents { Task { await torrentManager.resume(id: task.id) } }
+                }
+                ToolButton("Pause", .pause, showsTitle: labels, enabled: selectedTorrents.contains(where: \.state.canPause)) {
+                    for task in selectedTorrents { Task { await torrentManager.pause(id: task.id) } }
+                }
+                ToolButton("Stop All", .stop, showsTitle: labels, enabled: torrentManager.tasks.contains(where: \.state.canPause)) {
+                    Task { await torrentManager.pauseAll() }
+                }
+                ToolButton("Delete", .clearDone, showsTitle: labels, enabled: !torrentSelection.isEmpty) {
+                    let ids = torrentSelection
+                    torrentSelection = []
+                    for id in ids { Task { await torrentManager.remove(id: id, deleteData: false) } }
+                }
+                ToolButton("Clear", .delete, showsTitle: labels, enabled: torrentManager.tasks.contains { $0.state == .completed }) {
+                    Task { await torrentManager.clearCompleted() }
+                }
+            } else {
+                ToolButton("Resume", .resume, showsTitle: labels, enabled: selected.contains(where: \.status.canStart)) { selected.forEach { manager.resume($0.id) } }
+                ToolButton("Pause", .pause, showsTitle: labels, enabled: selected.contains { $0.status.isActive || $0.status == .queued }) { selected.forEach { manager.pause($0.id) } }
+                ToolButton("Stop All", .stop, showsTitle: labels, enabled: manager.downloads.contains { $0.status.isActive || $0.status == .queued }) { manager.pauseAll() }
+                ToolButton("Delete", .clearDone, showsTitle: labels, enabled: !selection.isEmpty) { manager.remove(selection, deleteFiles: false); selection = [] }
+                ToolButton("Clear", .delete, showsTitle: labels, enabled: manager.downloads.contains { $0.status == .completed }) { manager.remove(Set(manager.downloads.filter { $0.status == .completed }.map(\.id)), deleteFiles: false) }
+            }
             Spacer(minLength: 8)
             ToolbarSearchField(text: $search, accent: Theme.accent(accent, scheme: scheme))
             SettingsLink {

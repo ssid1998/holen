@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds dist/Stow.app (universal, ad-hoc signed) and dist/Stow.zip.
+# Builds dist/Stow.app (universal, inside-out signed) and dist/Stow.zip.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -23,9 +23,34 @@ if [ -e "$OUTPUT_DIR" ]; then
 fi
 mkdir -p "$OUTPUT_DIR"
 APP="$OUTPUT_DIR/Stow.app"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources" "$APP/Contents/Resources/Fonts"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Frameworks" "$APP/Contents/Resources" "$APP/Contents/Resources/Fonts"
 cp "$BIN" "$APP/Contents/MacOS/Stow"
 cp "$CLI_BIN" "$APP/Contents/Helpers/stow"
+
+# Bundle optional prebuilt external helpers (e.g., libtorrent holen-torrentd / llama-cli) when present.
+if [ -n "${STOW_TORRENT_HELPER:-}" ] && [ -f "$STOW_TORRENT_HELPER" ]; then
+  cp "$STOW_TORRENT_HELPER" "$APP/Contents/Helpers/holen-torrentd"
+  chmod 755 "$APP/Contents/Helpers/holen-torrentd"
+elif [ -f Helpers/holen-torrentd ]; then
+  cp Helpers/holen-torrentd "$APP/Contents/Helpers/holen-torrentd"
+  chmod 755 "$APP/Contents/Helpers/holen-torrentd"
+fi
+
+if [ -n "${STOW_LLAMA_HELPER:-}" ] && [ -f "$STOW_LLAMA_HELPER" ]; then
+  cp "$STOW_LLAMA_HELPER" "$APP/Contents/Helpers/llama-cli"
+  chmod 755 "$APP/Contents/Helpers/llama-cli"
+elif [ -f Helpers/llama-cli ]; then
+  cp Helpers/llama-cli "$APP/Contents/Helpers/llama-cli"
+  chmod 755 "$APP/Contents/Helpers/llama-cli"
+fi
+
+if [ -d Helpers/Frameworks ]; then
+  for dylib in Helpers/Frameworks/*.dylib; do
+    [ -f "$dylib" ] || continue
+    cp "$dylib" "$APP/Contents/Frameworks/"
+  done
+fi
+
 cp LICENSE "$APP/Contents/Resources/LICENSE"
 cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 if [ -d Sources/Stow/Resources/Fonts ]; then
@@ -86,6 +111,75 @@ if [ "${STOW_BETA:-0}" = 1 ]; then
   mv "$APP" "$OUTPUT_DIR/Holen Beta.app"
   APP="$OUTPUT_DIR/Holen Beta.app"
 fi
-codesign --force --deep --sign - "$APP"
+
+# Verify universal Mach-O slices for bundled executables and helpers.
+verify_universal_binary() {
+  bin_path="$1"
+  archs="$(lipo -archs "$bin_path" 2>/dev/null || true)"
+  case " $archs " in
+    *" arm64 "*" x86_64 "*|*" x86_64 "*" arm64 "*) ;;
+    *)
+      echo "Expected universal (arm64 + x86_64) binary at $bin_path, got: ${archs:-non-Mach-O}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# Verify no Mach-O binary or dylib links against local Homebrew, /usr/local, or /Users paths.
+verify_no_local_dylib_leaks() {
+  bin_path="$1"
+  leaks="$(otool -L "$bin_path" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew/|/usr/local/|/Users/)' || true)"
+  if [ -n "$leaks" ]; then
+    echo "Disallowed non-system dylib dependency in $bin_path:" >&2
+    echo "$leaks" >&2
+    exit 1
+  fi
+}
+
+verify_universal_binary "$APP/Contents/MacOS/Stow"
+verify_no_local_dylib_leaks "$APP/Contents/MacOS/Stow"
+
+for helper in "$APP/Contents/Helpers/"*; do
+  [ -f "$helper" ] || continue
+  verify_universal_binary "$helper"
+  verify_no_local_dylib_leaks "$helper"
+done
+
+for dylib in "$APP/Contents/Frameworks/"*.dylib; do
+  [ -f "$dylib" ] || continue
+  verify_universal_binary "$dylib"
+  verify_no_local_dylib_leaks "$dylib"
+done
+
+# Remove Contents/Frameworks if no dynamic libraries were bundled.
+rmdir "$APP/Contents/Frameworks" 2>/dev/null || true
+
+# Inside-out code signing (avoids deprecated --deep and prepares for Developer ID notarization).
+SIGN_IDENTITY="${STOW_CODESIGN_IDENTITY:--}"
+sign_target() {
+  target_path="$1"
+  if [ "$SIGN_IDENTITY" = "-" ]; then
+    codesign --force --sign - "$target_path"
+  else
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$target_path"
+  fi
+}
+
+if [ -d "$APP/Contents/Frameworks" ]; then
+  for dylib in "$APP/Contents/Frameworks/"*.dylib; do
+    [ -f "$dylib" ] || continue
+    sign_target "$dylib"
+  done
+fi
+
+for helper in "$APP/Contents/Helpers/"*; do
+  [ -f "$helper" ] || continue
+  sign_target "$helper"
+done
+
+sign_target "$APP/Contents/MacOS/Stow"
+sign_target "$APP"
+codesign --verify --strict --verbose=2 "$APP"
+
 ditto -c -k --keepParent "$APP" "$OUTPUT_DIR/Stow.zip"
 echo "Built $APP"

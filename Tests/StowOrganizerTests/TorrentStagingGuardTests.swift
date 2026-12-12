@@ -172,4 +172,84 @@ final class TorrentStagingGuardTests: XCTestCase {
         let journalAfterHandoff = try await journal.entries()
         XCTAssertEqual(journalAfterHandoff.count, 1)
     }
+
+    @MainActor
+    func testTorrentManagerRegistersStagingAndHandsOffOnlyWhen100PercentVerified() async throws {
+        let stagingRoot = support.appendingPathComponent("TorrentsStaging", isDirectory: true)
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0,
+            noEvidenceCooldown: 0,
+            stabilityInterval: 0,
+            stabilitySamples: 1
+        ))
+        let mockEngine = MockTorrentEngine(stagingRoot: stagingRoot)
+        let manager = TorrentManager(
+            engine: mockEngine,
+            stagingRoot: stagingRoot,
+            defaultDestinationDirectory: downloads,
+            safetyGate: gate
+        )
+        manager.start()
+        defer { manager.stop() }
+
+        let magnet = "magnet:?xt=urn:btih:\(String(repeating: "c", count: 40))&dn=Release.iso"
+        let task = try await manager.addMagnet(magnet)
+
+        // Yield briefly so the staging registration task completes on SafetyGate.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let isProtected = await gate.isInTorrentStagingDirectory(task.stagingDirectory.appendingPathComponent("Release.iso"))
+        XCTAssertTrue(isProtected)
+
+        // Write a partial payload while downloading: handoff must NOT happen.
+        let stagedPayload = task.stagingDirectory.appendingPathComponent("Release.iso")
+        try Data("partial-bytes".utf8).write(to: stagedPayload)
+        try await mockEngine.updateTask(
+            id: task.id,
+            state: .downloading,
+            pieceProgress: TorrentPieceProgress(totalPieces: 10, verifiedPieces: 5),
+            downloadedBytes: 500,
+            totalBytes: 1000
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(manager.handedOffTaskIDs.contains(task.id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: downloads.appendingPathComponent("Release.iso").path))
+
+        // Even if state says .completed with 9/10 pieces, handoff must NOT happen.
+        try await mockEngine.updateTask(
+            id: task.id,
+            state: .completed,
+            pieceProgress: TorrentPieceProgress(totalPieces: 10, verifiedPieces: 9)
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(manager.handedOffTaskIDs.contains(task.id))
+
+        // Place an existing colliding file in Downloads to verify non-overwriting handoff.
+        let existing = downloads.appendingPathComponent("Release.iso")
+        try Data("existing-user-file".utf8).write(to: existing)
+
+        // Now complete 100% verified pieces -> automatic handoff moves safely to "Release (2).iso".
+        try await mockEngine.simulateCompletion(
+            id: task.id,
+            payloadFileName: "Release.iso",
+            payloadData: Data("verified-100-percent".utf8)
+        )
+
+        for _ in 0..<20 where !manager.handedOffTaskIDs.contains(task.id) {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        XCTAssertTrue(manager.handedOffTaskIDs.contains(task.id))
+        let handedOff = manager.handedOffPaths[task.id] ?? []
+        XCTAssertEqual(handedOff.count, 1)
+        XCTAssertEqual(handedOff[0].lastPathComponent, "Release (2).iso")
+        XCTAssertEqual(try Data(contentsOf: existing), Data("existing-user-file".utf8))
+        XCTAssertEqual(try Data(contentsOf: handedOff[0]), Data("verified-100-percent".utf8))
+
+        // SafetyGate should now treat the handed-off file as ready with download evidence.
+        let decision = await gate.evaluateOnce(url: handedOff[0], in: downloads)
+        guard case .ready(_, let evidence) = decision else {
+            return XCTFail("Expected handed-off torrent file to be ready, got \(decision)")
+        }
+        XCTAssertTrue(evidence.explicitlyReported)
+    }
 }
