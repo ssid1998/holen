@@ -1180,4 +1180,168 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
             XCTAssertEqual(status, 403)
         }
     }
+
+    func testPerBrowserDiscoveryDeduplicatesAndIgnoresNonBrowsers() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("browser-discovery-\(UUID().uuidString)")
+        let dirA = root.appendingPathComponent("AppsA")
+        let dirB = root.appendingPathComponent("AppsB")
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func makeApp(_ name: String, bundleID: String, in dir: URL) throws {
+            let contents = dir.appendingPathComponent("\(name).app/Contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            let plist: [String: Any] = ["CFBundleIdentifier": bundleID, "CFBundleName": name]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+        }
+
+        try makeApp("Google Chrome", bundleID: "com.google.Chrome", in: dirA)
+        try makeApp("Search", bundleID: "com.officecommun.search", in: dirA)
+        try makeApp("Safari", bundleID: "com.apple.Safari", in: dirA)
+        try makeApp("Obsidian", bundleID: "md.obsidian", in: dirA)
+        try makeApp("Google Chrome Duplicate", bundleID: "com.google.Chrome", in: dirB)
+
+        let discovered = BrowserCatalog.discoverInstalledBrowsers(searchDirectories: [dirA, dirB])
+        XCTAssertEqual(discovered.map(\.id), [
+            "com.google.Chrome",
+            "com.officecommun.search",
+            "com.apple.Safari",
+        ])
+        XCTAssertEqual(discovered.first?.appURL.lastPathComponent, "Google Chrome.app")
+    }
+
+    @MainActor
+    func testPerBrowserConnectionsBackfillAndIndividualRevocation() async throws {
+        let f = try await makeFixture()
+        defer {
+            f.server.stop()
+            UserDefaults.standard.removePersistentDomain(forName: f.suiteName)
+            try? FileManager.default.removeItem(at: f.tempRoot)
+        }
+
+        let chromeOrigin = "chrome-extension://\(LocalServer.defaultPinnedExtensionID)"
+        let searchOrigin = "chrome-extension://olpnlnlpgigifiifhfhncpdnndnpggkj"
+        let now = Date()
+
+        // Installed synthetic browser catalog
+        let installed = [
+            InstalledBrowser(
+                browser: BrowserCatalog.supportedBrowsers.first { $0.id == "com.google.Chrome" }!,
+                appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app")
+            ),
+            InstalledBrowser(
+                browser: BrowserCatalog.supportedBrowsers.first { $0.id == "com.officecommun.search" }!,
+                appURL: URL(fileURLWithPath: "/Applications/Search.app")
+            ),
+            InstalledBrowser(
+                browser: BrowserCatalog.supportedBrowsers.first { $0.id == "com.brave.Browser" }!,
+                appURL: URL(fileURLWithPath: "/Applications/Brave Browser.app")
+            ),
+            InstalledBrowser(
+                browser: BrowserCatalog.supportedBrowsers.first { $0.id == "com.apple.Safari" }!,
+                appURL: URL(fileURLWithPath: "/Applications/Safari.app")
+            ),
+        ]
+
+        // 1. Pair two distinct Chrome profiles and Search via /v1/pair
+        let (_, chromePair1) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": chromeOrigin],
+            body: ["pairingCode": f.authStore.currentPairingCode(), "browserName": "Chrome", "instanceID": "chrome-prof-1"]
+        )
+        let chromeToken1 = try XCTUnwrap(chromePair1["token"] as? String)
+
+        let (_, chromePair2) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": chromeOrigin],
+            body: ["pairingCode": f.authStore.currentPairingCode(), "browserName": "Chrome", "instanceID": "chrome-prof-2"]
+        )
+        let chromeToken2 = try XCTUnwrap(chromePair2["token"] as? String)
+
+        let (_, searchPair) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin],
+            body: ["pairingCode": f.authStore.currentPairingCode(), "browserName": "Search", "instanceID": "search-prof-1"]
+        )
+        let searchToken = try XCTUnwrap(searchPair["token"] as? String)
+
+        var st = Darwin.stat()
+        XCTAssertEqual(stat(f.authStore.extensionConnectionsURL.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        let rowsNow = BrowserCatalog.resolveRows(installedBrowsers: installed, connections: f.authStore.allConnections(), now: now)
+        XCTAssertEqual(rowsNow.first { $0.id == "com.google.Chrome" }?.state, .connected(activeCount: 2, totalCount: 2))
+        XCTAssertEqual(rowsNow.first { $0.id == "com.officecommun.search" }?.state, .connected(activeCount: 1, totalCount: 1))
+        XCTAssertEqual(rowsNow.first { $0.id == "com.brave.Browser" }?.state, .notConnected)
+        XCTAssertEqual(rowsNow.first { $0.id == "com.apple.Safari" }?.state, .setupUnavailable)
+
+        // Past active window -> Paired · Not active (never lost)
+        let rowsLater = BrowserCatalog.resolveRows(
+            installedBrowsers: installed,
+            connections: f.authStore.allConnections(),
+            now: now.addingTimeInterval(BrowserCatalog.activeConnectionWindow + 15)
+        )
+        XCTAssertEqual(rowsLater.first { $0.id == "com.google.Chrome" }?.state, .pairedInactive(totalCount: 2))
+
+        // 2. Revoke only Chrome profile 1 -> Chrome profile 2 and Search stay connected (200), profile 1 returns 401
+        let chromeConn1 = try XCTUnwrap(f.authStore.allConnections().first { $0.instanceID == "chrome-prof-1" })
+        XCTAssertTrue(f.authStore.disconnectConnection(id: chromeConn1.id))
+
+        let (c1Status, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": chromeOrigin, "Authorization": "Bearer \(chromeToken1)"]
+        )
+        XCTAssertEqual(c1Status, 401)
+
+        let (c2Status, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": chromeOrigin, "Authorization": "Bearer \(chromeToken2)"]
+        )
+        XCTAssertEqual(c2Status, 200)
+
+        // 3. Revoke Search -> removes Search origin too (returns 403 Forbidden instead of passing origin check)
+        let searchConn = try XCTUnwrap(f.authStore.allConnections().first { $0.instanceID == "search-prof-1" })
+        XCTAssertTrue(f.authStore.disconnectConnection(id: searchConn.id))
+        let (searchAfterDisconnect, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin, "Authorization": "Bearer \(searchToken)"]
+        )
+        XCTAssertEqual(searchAfterDisconnect, 403)
+
+        // 4. Legacy token without extension-connections.json shows as "Other browser connection", then backfills on /v1/ping
+        let legacySupport = f.tempRoot.appendingPathComponent("legacy-support")
+        try FileManager.default.createDirectory(at: legacySupport, withIntermediateDirectories: true)
+        let legacyToken = "legacy-hex-token-001"
+        try JSONEncoder().encode([legacyToken]).write(to: legacySupport.appendingPathComponent("extension-tokens.json"))
+        let legacyAuth = BridgeAuthStore(supportDirectory: legacySupport)
+        let legacyRowsBefore = BrowserCatalog.resolveRows(installedBrowsers: installed, connections: legacyAuth.allConnections())
+        let otherRow = try XCTUnwrap(legacyRowsBefore.first { $0.isOtherConnectionRow })
+        XCTAssertEqual(otherRow.title, "Other browser connection")
+        XCTAssertEqual(otherRow.state, .pairedInactive(totalCount: 1))
+
+        legacyAuth.recordExtensionActivity(
+            token: legacyToken,
+            origin: searchOrigin,
+            browserName: "Search",
+            instanceID: "search-upgraded",
+            now: now
+        )
+        let legacyRowsAfter = BrowserCatalog.resolveRows(installedBrowsers: installed, connections: legacyAuth.allConnections(), now: now)
+        XCTAssertFalse(legacyRowsAfter.contains { $0.isOtherConnectionRow })
+        XCTAssertEqual(legacyRowsAfter.first { $0.id == "com.officecommun.search" }?.state, .connected(activeCount: 1, totalCount: 1))
+    }
 }

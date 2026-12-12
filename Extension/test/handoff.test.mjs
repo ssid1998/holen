@@ -22,11 +22,15 @@ function createExtensionHarness({
   cancelError = null,
   openPopupError = null,
   fetchHandler = null,
+  omitWebKitUnsupported = false,
 } = {}) {
   const localStore = new Map(Object.entries(initialStorage));
   const sessionStore = new Map();
+  const alarmListeners = [];
+  const createdAlarms = [];
   const listeners = {
     onInstalled: [],
+    onStartup: [],
     onMessage: [],
     onDeterminingFilename: [],
     contextMenuClicked: [],
@@ -46,7 +50,12 @@ function createExtensionHarness({
       id: 'mock-extension-id',
       getURL: (path = '') => `${extensionURL}${path}`,
       onInstalled: { addListener: fn => listeners.onInstalled.push(fn) },
+      onStartup: { addListener: fn => listeners.onStartup.push(fn) },
       onMessage: { addListener: fn => listeners.onMessage.push(fn) },
+    },
+    alarms: omitWebKitUnsupported ? undefined : {
+      create(name, info) { createdAlarms.push({ name, info }); },
+      onAlarm: { addListener: fn => alarmListeners.push(fn) },
     },
     storage: {
       local: {
@@ -69,7 +78,7 @@ function createExtensionHarness({
           for (const k of (Array.isArray(keys) ? keys : [keys])) localStore.delete(k);
         },
       },
-      session: {
+      session: omitWebKitUnsupported ? undefined : {
         async get(keys) {
           if (typeof keys === 'string') {
             return sessionStore.has(keys) ? { [keys]: sessionStore.get(keys) } : {};
@@ -93,7 +102,7 @@ function createExtensionHarness({
       create() {},
       onClicked: { addListener: fn => listeners.contextMenuClicked.push(fn) },
     },
-    downloads: {
+    downloads: omitWebKitUnsupported ? {} : {
       onDeterminingFilename: { addListener: fn => listeners.onDeterminingFilename.push(fn) },
       async cancel(id) {
         if (cancelError) throw cancelError;
@@ -124,7 +133,7 @@ function createExtensionHarness({
         if (openPopupError) throw openPopupError;
       },
     },
-    webRequest: {
+    webRequest: omitWebKitUnsupported ? undefined : {
       onHeadersReceived: { addListener: fn => listeners.webRequestHeaders.push(fn) },
     },
   };
@@ -167,6 +176,9 @@ function createExtensionHarness({
     String,
     Boolean,
     Number,
+    Date,
+    Math,
+    crypto: globalThis.crypto,
     setTimeout,
     clearTimeout,
   });
@@ -224,6 +236,8 @@ function createExtensionHarness({
     openPopupCalls,
     logs,
     listeners,
+    alarmListeners,
+    createdAlarms,
     triggerDownload,
     sendRuntimeMessage,
   };
@@ -581,6 +595,85 @@ test('content.js captures download link clicks in Search (WebKit) and falls back
   });
   await new Promise(r => setTimeout(r, 10));
   assert.equal(chromeHarness.docListeners.has('click'), false);
+
+  // 4. WebKit without Safari token (AppleWebKit only) still intercepts ?dl=1 and .whl links
+  const customWebKit = runContentHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+    sendMessage: async msg => (msg.type === 'captureClick' ? { ok: true, data: { taken: true } } : { ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  customWebKit.anchor.href = 'https://files.example.com/pkg/model-1.0-py3-none-any.whl?dl=1';
+  customWebKit.anchor.hasAttribute = () => false;
+  customWebKit.anchor.getAttribute = () => null;
+  const evWhl = { button: 0, defaultPrevented: false, target: customWebKit.anchor, preventDefault() { this.defaultPrevented = true; } };
+  for (const fn of (customWebKit.docListeners.get('click') || [])) fn(evWhl);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(evWhl.defaultPrevented, true);
+  assert.equal(customWebKit.sentMessages.some(m => m.type === 'captureClick' && m.fileName === 'model-1.0-py3-none-any.whl'), true);
+});
+
+test('Safari/WebKit background loads cleanly when Chrome-only APIs are omitted and tags safari-web-extension:// as Safari', async () => {
+  const hSafari = createExtensionHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    extensionURL: 'safari-web-extension://com.siddhanth.stow.extension/',
+    omitWebKitUnsupported: true,
+  });
+
+  const sniffed = await hSafari.sendRuntimeMessage({ type: 'sniffed' });
+  assert.equal(sniffed.ok, true);
+  assert.deepEqual(Array.from(sniffed.data), []);
+
+  const res = await hSafari.sendRuntimeMessage({
+    type: 'captureClick',
+    url: 'https://example.com/release.dmg',
+    referrer: 'https://example.com/',
+    fileName: 'release.dmg',
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.data.taken, true);
+  const req = hSafari.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(req.body.sourceApp, 'Safari');
+});
+
+test('Extension sends automatic browserName/instanceID on pair & ping (ignoring sourceAppOverride), supports heartbeat, and clears revoked token on 401', async () => {
+  let rejectNextPing = false;
+  const h = createExtensionHarness({
+    initialStorage: { capture: true, authToken: '', sourceAppOverride: 'Arc' },
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    fetchHandler: async entry => {
+      if (entry.path === '/v1/pair') {
+        return { ok: true, status: 200, async json() { return { token: 'tok-123', mediaEnabled: false }; } };
+      }
+      if (entry.path === '/v1/ping') {
+        if (rejectNextPing) return { ok: false, status: 401, async json() { return { error: 'Unauthorized' }; } };
+        return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: false }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    },
+  });
+
+  const pairRes = await h.sendRuntimeMessage({ type: 'pair', pairingCode: 'ABCD1234' });
+  assert.equal(pairRes.ok, true);
+  const pairReq = h.stowRequests.find(r => r.path === '/v1/pair');
+  assert.equal(pairReq.body.browserName, 'Chrome', 'detectBrowserIdentity must ignore sourceAppOverride');
+  assert.ok(pairReq.body.instanceID && pairReq.body.instanceID.length >= 8);
+  assert.equal(pairReq.headers['X-Stow-Browser'], 'Chrome');
+  assert.equal(pairReq.headers['X-Stow-Instance'], pairReq.body.instanceID);
+  assert.equal(h.localStore.get('instanceID'), pairReq.body.instanceID);
+
+  // Heartbeat alarm triggers ping with same stable instanceID
+  assert.equal(h.createdAlarms.some(a => a.name === 'stow-heartbeat'), true);
+  await h.alarmListeners[0]({ name: 'stow-heartbeat' });
+  const pingReq = h.stowRequests.find(r => r.path === '/v1/ping');
+  assert.equal(pingReq.headers['X-Stow-Browser'], 'Chrome');
+  assert.equal(pingReq.headers['X-Stow-Instance'], pairReq.body.instanceID);
+
+  // Revocation (401) clears stale authToken
+  rejectNextPing = true;
+  const revokedRes = await h.sendRuntimeMessage({ type: 'ping' });
+  assert.equal(revokedRes.ok, false);
+  assert.equal(revokedRes.code, 'unpaired');
+  assert.equal(h.localStore.has('authToken'), false);
 });
 
 if (process.env.STOW_TEST_PORT) {

@@ -184,19 +184,24 @@ public final class LocalServer: @unchecked Sendable {
         ) else {
             return .error("Forbidden", status: 403)
         }
-        if let authStore {
-            let isPairRequest = request.method == "POST" && request.path == "/v1/pair"
-            if !isPairRequest {
-                guard let token = Self.bearerToken(from: request),
-                      authStore.isValidBearerToken(token, clientType: request.headers[Self.clientHeaderName]) else {
-                    return .error("Unauthorized", status: 401)
-                }
+        var verifiedToken: String?
+        let isPairRequest = request.method == "POST" && request.path == "/v1/pair"
+        if let authStore, !isPairRequest {
+            guard let token = Self.bearerToken(from: request),
+                  authStore.isValidBearerToken(token, clientType: request.headers[Self.clientHeaderName]) else {
+                return .error("Unauthorized", status: 401)
             }
+            verifiedToken = token
         }
         let response = await handler(request)
-        if response.status == 200, request.method == "GET", request.path == "/v1/ping",
-           request.headers[Self.clientHeaderName] == "extension" {
-            authStore?.recordExtensionPing()
+        if (200..<300).contains(response.status), !isPairRequest,
+           request.headers[Self.clientHeaderName]?.lowercased() == "extension" {
+            authStore?.recordExtensionActivity(
+                token: verifiedToken,
+                origin: request.headers["origin"],
+                browserName: request.headers["x-stow-browser"],
+                instanceID: request.headers["x-stow-instance"]
+            )
         }
         return response
     }

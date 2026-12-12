@@ -7,26 +7,54 @@ async function getStoredAuth() {
   return { authToken, sourceAppOverride, mediaEnabled: Boolean(mediaEnabled) };
 }
 
-async function detectSourceApp() {
-  const { sourceAppOverride } = await getStoredAuth();
-  if (sourceAppOverride && sourceAppOverride !== 'Auto') {
-    return sourceAppOverride;
-  }
+async function detectBrowserIdentity() {
   try {
     if (navigator.brave && typeof navigator.brave.isBrave === 'function' && await navigator.brave.isBrave()) {
       return 'Brave';
     }
   } catch {}
+  const brands = Array.isArray(navigator.userAgentData?.brands)
+    ? navigator.userAgentData.brands.map(b => b.brand || '').join(' ')
+    : '';
   const ua = navigator.userAgent || '';
-  if (/\bArc\b/i.test(ua)) return 'Arc';
-  if (/\bDia\b/i.test(ua)) return 'Dia';
-  if (/\bBrave\b/i.test(ua)) return 'Brave';
-  if (/\bSearch\b/i.test(ua)) return 'Search';
-  if (!/\bChrome\b/i.test(ua) && /\bSafari\b/i.test(ua)) {
+  const combined = `${brands} ${ua}`;
+  if (/\bArc\b/i.test(combined)) return 'Arc';
+  if (/\bDia\b/i.test(combined)) return 'Dia';
+  if (/\bBrave\b/i.test(combined)) return 'Brave';
+  if (/\bSearch\b/i.test(combined)) return 'Search';
+  if (!/\bChrome\b/i.test(ua) && (/\bSafari\b/i.test(ua) || /\bAppleWebKit\b/i.test(ua))) {
     const extURL = typeof chrome?.runtime?.getURL === 'function' ? chrome.runtime.getURL('') : '';
     return extURL.startsWith('chrome-extension://') ? 'Search' : 'Safari';
   }
   return 'Chrome';
+}
+
+async function detectSourceApp() {
+  const { sourceAppOverride } = await getStoredAuth();
+  if (sourceAppOverride && sourceAppOverride !== 'Auto') {
+    return sourceAppOverride;
+  }
+  return detectBrowserIdentity();
+}
+
+let instanceIDPromise = null;
+async function getInstanceID() {
+  if (!instanceIDPromise) {
+    instanceIDPromise = (async () => {
+      try {
+        const { instanceID } = await chrome.storage.local.get('instanceID');
+        if (typeof instanceID === 'string' && instanceID.trim()) return instanceID.trim();
+      } catch {}
+      const generated = typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      try {
+        await chrome.storage.local.set({ instanceID: generated });
+      } catch {}
+      return generated;
+    })();
+  }
+  return instanceIDPromise;
 }
 
 async function api(path, body, { requireAuth = true } = {}) {
@@ -34,6 +62,7 @@ async function api(path, body, { requireAuth = true } = {}) {
   if (requireAuth && !authToken) {
     throw { code: 'unpaired', message: 'Pair extension with Holen' };
   }
+  const [browserName, instanceID] = await Promise.all([detectBrowserIdentity(), getInstanceID()]);
 
   let response;
   try {
@@ -41,6 +70,8 @@ async function api(path, body, { requireAuth = true } = {}) {
       method: body ? 'POST' : 'GET',
       headers: {
         'X-Stow-Client': 'extension',
+        'X-Stow-Browser': browserName,
+        'X-Stow-Instance': instanceID,
         ...(authToken && { Authorization: `Bearer ${authToken}` }),
         ...(body && { 'Content-Type': 'application/json' }),
       },
@@ -58,6 +89,9 @@ async function api(path, body, { requireAuth = true } = {}) {
   } catch {}
 
   if (response.status === 401) {
+    if (authToken) {
+      await chrome.storage.local.remove('authToken').catch(() => {});
+    }
     throw { code: 'unpaired', message: data.error || 'Pair extension with Holen' };
   }
   if (!response.ok) {
@@ -79,12 +113,14 @@ async function ping() {
 async function pair(pairingCode) {
   const code = String(pairingCode || '').trim();
   if (!code) throw { code: 'invalid', message: 'Enter the pairing code shown in Holen' };
-  const data = await api('/v1/pair', { pairingCode: code }, { requireAuth: false });
+  const [browserName, instanceID] = await Promise.all([detectBrowserIdentity(), getInstanceID()]);
+  const data = await api('/v1/pair', { pairingCode: code, browserName, instanceID }, { requireAuth: false });
   if (!data.token) throw { code: 'api', message: 'Pairing did not return a token' };
   await chrome.storage.local.set({
     authToken: data.token,
     mediaEnabled: Boolean(data.mediaEnabled),
   });
+  scheduleHeartbeat();
   return data;
 }
 
@@ -104,18 +140,54 @@ async function download({ url, referrer, fileName, mime, tag }) {
   });
 }
 
+const HEARTBEAT_ALARM = 'stow-heartbeat';
+let lastHeartbeatAt = 0;
+
+async function sendHeartbeat() {
+  const now = Date.now();
+  if (now - lastHeartbeatAt < 20_000) return;
+  try {
+    const { authToken = '' } = await chrome.storage.local.get('authToken');
+    if (!authToken) return;
+    lastHeartbeatAt = now;
+    await ping();
+  } catch {}
+}
+
+function scheduleHeartbeat() {
+  try {
+    chrome.alarms?.create?.(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+  } catch {}
+}
+
+chrome.alarms?.onAlarm?.addListener(alarm => {
+  if (alarm?.name === HEARTBEAT_ALARM) return sendHeartbeat();
+});
+
+chrome.runtime.onStartup?.addListener(() => {
+  scheduleHeartbeat();
+  sendHeartbeat();
+});
+
 chrome.runtime.onInstalled.addListener(async () => {
   const { capture = true, mediaEnabled = false, sourceAppOverride = 'Auto' } =
     await chrome.storage.local.get(['capture', 'mediaEnabled', 'sourceAppOverride']);
   await chrome.storage.local.set({ capture, mediaEnabled: Boolean(mediaEnabled), sourceAppOverride });
-  await chrome.contextMenus.removeAll();
-  chrome.contextMenus.create({
-    id: 'stow-download',
-    title: 'Download with Holen',
-    contexts: ['link'],
-    targetUrlPatterns: ['http://*/*', 'https://*/*'],
-  });
+  await getInstanceID();
+  scheduleHeartbeat();
+  sendHeartbeat();
+  if (chrome.contextMenus?.removeAll && chrome.contextMenus?.create) {
+    await chrome.contextMenus.removeAll().catch(() => {});
+    chrome.contextMenus.create({
+      id: 'stow-download',
+      title: 'Download with Holen',
+      contexts: ['link'],
+      targetUrlPatterns: ['http://*/*', 'https://*/*'],
+    });
+  }
 });
+
+scheduleHeartbeat();
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return;
@@ -125,7 +197,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     probe: async () => {
       const { mediaEnabled } = await getStoredAuth();
       if (!mediaEnabled) throw { code: 'media_disabled', message: 'Media downloads are disabled in Holen' };
-      const cookies = (await chrome.cookies.getAll({ url: message.pageURL }))
+      const cookies = (await chrome.cookies.getAll({ url: message.pageURL }).catch(() => []))
         .map(({ name, value, domain, path, secure, expirationDate }) => ({ name, value, domain, path, secure, expirationDate }));
       return api('/v1/media/probe', { pageURL: message.pageURL, cookies, referer: message.referer });
     },
@@ -161,7 +233,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 // The browser waits here for a file name before it shows its own "Save As" box, so taking the download
 // at this point means that box never appears. If Holen declines, suggest() lets the browser carry on.
 const pendingHandoffs = new Map();
-chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
   let decision = pendingHandoffs.get(item.id);
   if (!decision) {
     decision = handOff(item).then(async taken => {
@@ -195,13 +267,13 @@ async function handOff(item) {
   }
 }
 
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+chrome.contextMenus?.onClicked?.addListener(async (info, tab) => {
   if (info.menuItemId !== 'stow-download') return;
   try {
     await download({ url: info.linkUrl, referrer: info.pageUrl || tab?.url });
   } catch (error) {
     console.warn('Holen could not receive this link:', error.message);
-    await chrome.action.openPopup();
+    await chrome.action?.openPopup?.().catch(() => {});
   }
 });
 
@@ -224,27 +296,29 @@ function header(headers, name) {
   return headers?.find(h => h.name.toLowerCase() === name)?.value;
 }
 
-chrome.webRequest.onHeadersReceived.addListener(details => {
-  if (details.tabId < 0 || details.statusCode >= 400) return;
-  const kind = classify(details.url, header(details.responseHeaders, 'content-type'), details.type);
-  if (!kind) return;
-  const range = header(details.responseHeaders, 'content-range')?.split('/')[1];
-  const size = Number(range || header(details.responseHeaders, 'content-length')) || null;
-  const key = sniffKey(details.tabId);
-  sniffWrites = sniffWrites.then(async () => {
-    const list = ((await chrome.storage.session.get(key))[key] || []).filter(item => item.url !== details.url);
-    list.push({ url: details.url, kind, size: kind === 'file' ? size : null });
-    await chrome.storage.session.set({ [key]: list.slice(-12) });
-  }).catch(() => {});
-}, { urls: ['http://*/*', 'https://*/*'], types: ['media', 'xmlhttprequest', 'other'] }, ['responseHeaders']);
+if (chrome.webRequest?.onHeadersReceived && chrome.storage?.session) {
+  chrome.webRequest.onHeadersReceived.addListener(details => {
+    if (details.tabId < 0 || details.statusCode >= 400) return;
+    const kind = classify(details.url, header(details.responseHeaders, 'content-type'), details.type);
+    if (!kind) return;
+    const range = header(details.responseHeaders, 'content-range')?.split('/')[1];
+    const size = Number(range || header(details.responseHeaders, 'content-length')) || null;
+    const key = sniffKey(details.tabId);
+    sniffWrites = sniffWrites.then(async () => {
+      const list = ((await chrome.storage.session.get(key))[key] || []).filter(item => item.url !== details.url);
+      list.push({ url: details.url, kind, size: kind === 'file' ? size : null });
+      await chrome.storage.session.set({ [key]: list.slice(-12) });
+    }).catch(() => {});
+  }, { urls: ['http://*/*', 'https://*/*'], types: ['media', 'xmlhttprequest', 'other'] }, ['responseHeaders']);
+}
 
-chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (change.url) chrome.storage.session.remove(sniffKey(tabId));
+chrome.tabs?.onUpdated?.addListener((tabId, change) => {
+  if (change.url) chrome.storage?.session?.remove(sniffKey(tabId)).catch(() => {});
 });
-chrome.tabs.onRemoved.addListener(tabId => chrome.storage.session.remove(sniffKey(tabId)));
+chrome.tabs?.onRemoved?.addListener(tabId => chrome.storage?.session?.remove(sniffKey(tabId)).catch(() => {}));
 
 async function sniffedFor(tabId) {
-  if (tabId == null) return [];
+  if (tabId == null || !chrome.storage?.session) return [];
   const key = sniffKey(tabId);
   return (await chrome.storage.session.get(key))[key] || [];
 }

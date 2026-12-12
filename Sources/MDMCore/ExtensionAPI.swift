@@ -93,7 +93,11 @@ public enum ExtensionAPI {
         var version = "1.0"
         var mediaEnabled: Bool
     }
-    struct PairRequest: Decodable { var pairingCode: String }
+    struct PairRequest: Decodable {
+        var pairingCode: String
+        var browserName: String?
+        var instanceID: String?
+    }
     struct PairResponse: Encodable { var token: String; var mediaEnabled: Bool }
     struct ProbeRequest: Decodable { var pageURL: URL; var cookies: [BrowserCookie]?; var referer: String? }
     struct ProbeResponse: Encodable { var title: String; var options: [MediaOption] }
@@ -199,9 +203,13 @@ public enum ExtensionAPI {
                         return .error("Pairing is not configured", status: 503)
                     }
                     let body = try JSONDecoder().decode(PairRequest.self, from: request.body)
+                    let browserName = body.browserName ?? request.headers["x-stow-browser"]
+                    let instanceID = body.instanceID ?? request.headers["x-stow-instance"]
                     guard let token = authStore.exchangePairingCode(
                         body.pairingCode,
-                        origin: request.headers["origin"]
+                        origin: request.headers["origin"],
+                        browserName: browserName,
+                        instanceID: instanceID
                     ) else {
                         return .error("Invalid or expired pairing code", status: 403)
                     }

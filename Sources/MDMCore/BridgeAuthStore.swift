@@ -1,12 +1,42 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Security
+
+public struct ExtensionConnection: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let token: String
+    public var origin: String?
+    public var browserName: String?
+    public var instanceID: String?
+    public let pairedAt: Date
+    public var lastSeenAt: Date
+
+    public init(
+        id: String,
+        token: String,
+        origin: String?,
+        browserName: String?,
+        instanceID: String?,
+        pairedAt: Date,
+        lastSeenAt: Date
+    ) {
+        self.id = id
+        self.token = token
+        self.origin = origin
+        self.browserName = browserName
+        self.instanceID = instanceID
+        self.pairedAt = pairedAt
+        self.lastSeenAt = lastSeenAt
+    }
+}
 
 /// Manages local HTTP bridge credentials in Application Support/Stow:
 /// - `api-token` (`0600`) bearer token for `StowCLI` / local agents
 /// - single-use pairing code for browser extension pairing (`POST /v1/pair`)
 /// - `extension-tokens.json` (`0600`) for paired extension bearer tokens
 /// - `extension-origins.json` (`0600`) for paired extension origins
+/// - `extension-connections.json` (`0600`) for per-browser/profile connection records
 public final class BridgeAuthStore: @unchecked Sendable {
     public static let maxFailedPairingAttempts = 5
 
@@ -14,11 +44,13 @@ public final class BridgeAuthStore: @unchecked Sendable {
     public let apiTokenURL: URL
     public let extensionTokensURL: URL
     public let extensionOriginsURL: URL
+    public let extensionConnectionsURL: URL
 
     private let lock = NSLock()
     private var apiToken: String
     private var extensionTokens: Set<String>
     private var extensionOrigins: Set<String>
+    private var extensionConnections: [ExtensionConnection]
     private var activePairingCode: String
     private var failedPairingAttempts = 0
     private var lastExtensionPing: TimeInterval?
@@ -28,13 +60,24 @@ public final class BridgeAuthStore: @unchecked Sendable {
         self.apiTokenURL = supportDirectory.appendingPathComponent("api-token")
         self.extensionTokensURL = supportDirectory.appendingPathComponent("extension-tokens.json")
         self.extensionOriginsURL = supportDirectory.appendingPathComponent("extension-origins.json")
+        self.extensionConnectionsURL = supportDirectory.appendingPathComponent("extension-connections.json")
         try? FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
 
         self.apiToken = Self.loadOrCreateAPIToken(at: apiTokenURL)
-        self.extensionTokens = Self.loadStringSet(at: extensionTokensURL)
-        self.extensionOrigins = Set(
+        var loadedTokens = Self.loadStringSet(at: extensionTokensURL)
+        var loadedOrigins = Set(
             Self.loadStringSet(at: extensionOriginsURL).compactMap(LocalServer.normalizedExtensionOrigin)
         )
+        let loadedConnections = Self.loadConnections(at: extensionConnectionsURL)
+        for conn in loadedConnections {
+            loadedTokens.insert(conn.token)
+            if let origin = conn.origin, let normalized = LocalServer.normalizedExtensionOrigin(origin) {
+                loadedOrigins.insert(normalized)
+            }
+        }
+        self.extensionTokens = loadedTokens
+        self.extensionOrigins = loadedOrigins
+        self.extensionConnections = loadedConnections
         self.activePairingCode = Self.randomPairingCode()
     }
 
@@ -60,11 +103,20 @@ public final class BridgeAuthStore: @unchecked Sendable {
     }
 
     /// Consumes the current one-time pairing code and issues a new extension bearer token.
-    /// Records the caller's normalized `Origin` (when provided and syntactically valid) and
-    /// rotates the pairing code after `maxFailedPairingAttempts` consecutive failures.
+    /// Records the caller's normalized `Origin`, browser identity, and profile instance ID,
+    /// and rotates the pairing code after `maxFailedPairingAttempts` consecutive failures.
     /// Returns `nil` if the pairing code does not match (or was already used).
-    public func exchangePairingCode(_ candidate: String, origin: String? = nil) -> String? {
+    public func exchangePairingCode(
+        _ candidate: String,
+        origin: String? = nil,
+        browserName: String? = nil,
+        instanceID: String? = nil,
+        now: Date = Date()
+    ) -> String? {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedOrigin = origin.flatMap(LocalServer.normalizedExtensionOrigin)
+        let cleanBrowser = Self.sanitizeMetadata(browserName, maxLength: 64)
+        let cleanInstance = Self.sanitizeMetadata(instanceID, maxLength: 128)
 
         lock.lock()
         defer { lock.unlock() }
@@ -82,13 +134,94 @@ public final class BridgeAuthStore: @unchecked Sendable {
         activePairingCode = Self.randomPairingCode()
         failedPairingAttempts = 0
         let issuedToken = Self.randomHexToken(byteCount: 32)
-        extensionTokens.insert(issuedToken)
-        Self.saveStringSet(extensionTokens, to: extensionTokensURL)
-        if let origin, let normalizedOrigin = LocalServer.normalizedExtensionOrigin(origin) {
-            extensionOrigins.insert(normalizedOrigin)
-            Self.saveStringSet(extensionOrigins, to: extensionOriginsURL)
+
+        if let cleanInstance {
+            let replacedTokens = Set(extensionConnections.filter { $0.instanceID == cleanInstance }.map(\.token))
+            if !replacedTokens.isEmpty {
+                extensionConnections.removeAll { $0.instanceID == cleanInstance }
+                extensionTokens.subtract(replacedTokens)
+            }
         }
+
+        extensionTokens.insert(issuedToken)
+        if let normalizedOrigin {
+            extensionOrigins.insert(normalizedOrigin)
+        }
+        let record = ExtensionConnection(
+            id: UUID().uuidString,
+            token: issuedToken,
+            origin: normalizedOrigin,
+            browserName: cleanBrowser,
+            instanceID: cleanInstance,
+            pairedAt: now,
+            lastSeenAt: now
+        )
+        extensionConnections.append(record)
+        Self.reconcileOriginsLocked(
+            extensionOrigins: &extensionOrigins,
+            connections: extensionConnections
+        )
+        Self.saveStringSet(extensionTokens, to: extensionTokensURL)
+        Self.saveStringSet(extensionOrigins, to: extensionOriginsURL)
+        Self.saveConnections(extensionConnections, to: extensionConnectionsURL)
         return issuedToken
+    }
+
+    public func allConnections() -> [ExtensionConnection] {
+        lock.lock()
+        defer { lock.unlock() }
+        let knownTokens = Set(extensionConnections.map(\.token))
+        var all = extensionConnections
+        for token in extensionTokens.sorted() where !knownTokens.contains(token) {
+            all.append(
+                ExtensionConnection(
+                    id: Self.legacyConnectionID(for: token),
+                    token: token,
+                    origin: nil,
+                    browserName: nil,
+                    instanceID: nil,
+                    pairedAt: .distantPast,
+                    lastSeenAt: .distantPast
+                )
+            )
+        }
+        return all.sorted { ($0.pairedAt, $0.id) < ($1.pairedAt, $1.id) }
+    }
+
+    @discardableResult
+    public func disconnectConnection(id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var removedTokens: [String] = []
+        var removedOrigins: [String] = []
+
+        if let index = extensionConnections.firstIndex(where: { $0.id == id }) {
+            let removed = extensionConnections.remove(at: index)
+            removedTokens.append(removed.token)
+            if let origin = removed.origin {
+                removedOrigins.append(origin)
+            }
+        } else if let legacyToken = extensionTokens.first(where: { Self.legacyConnectionID(for: $0) == id }) {
+            removedTokens.append(legacyToken)
+        } else {
+            return false
+        }
+
+        for token in removedTokens {
+            extensionTokens.remove(token)
+        }
+        for origin in removedOrigins {
+            let stillUsed = extensionConnections.contains { $0.origin == origin }
+            if !stillUsed {
+                extensionOrigins.remove(origin)
+            }
+        }
+
+        Self.saveStringSet(extensionTokens, to: extensionTokensURL)
+        Self.saveStringSet(extensionOrigins, to: extensionOriginsURL)
+        Self.saveConnections(extensionConnections, to: extensionConnectionsURL)
+        return true
     }
 
     public func trustedExtensionOrigins() -> Set<String> {
@@ -118,6 +251,76 @@ public final class BridgeAuthStore: @unchecked Sendable {
             return Self.constantTimeEqual(token, currentCLI)
         default:
             return false
+        }
+    }
+
+    public func recordExtensionActivity(
+        token: String?,
+        origin: String? = nil,
+        browserName: String? = nil,
+        instanceID: String? = nil,
+        now: Date = Date()
+    ) {
+        let normalizedOrigin = origin.flatMap(LocalServer.normalizedExtensionOrigin)
+        let cleanBrowser = Self.sanitizeMetadata(browserName, maxLength: 64)
+        let cleanInstance = Self.sanitizeMetadata(instanceID, maxLength: 128)
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        lastExtensionPing = ProcessInfo.processInfo.systemUptime
+
+        guard let token, !token.isEmpty,
+              let matchedToken = extensionTokens.first(where: { Self.constantTimeEqual(token, $0) }) else {
+            return
+        }
+
+        var metadataChanged = false
+        var originAdded = false
+
+        if let index = extensionConnections.firstIndex(where: { $0.token == matchedToken }) {
+            let previousSeen = extensionConnections[index].lastSeenAt
+            if let normalizedOrigin, extensionConnections[index].origin != normalizedOrigin {
+                extensionConnections[index].origin = normalizedOrigin
+                metadataChanged = true
+            }
+            if let cleanBrowser, extensionConnections[index].browserName != cleanBrowser {
+                extensionConnections[index].browserName = cleanBrowser
+                metadataChanged = true
+            }
+            if let cleanInstance, extensionConnections[index].instanceID != cleanInstance {
+                extensionConnections[index].instanceID = cleanInstance
+                metadataChanged = true
+            }
+            extensionConnections[index].lastSeenAt = now
+            if let normalizedOrigin, !extensionOrigins.contains(normalizedOrigin) {
+                extensionOrigins.insert(normalizedOrigin)
+                originAdded = true
+            }
+            if metadataChanged || abs(now.timeIntervalSince(previousSeen)) >= 5 {
+                Self.saveConnections(extensionConnections, to: extensionConnectionsURL)
+            }
+        } else {
+            // Backfill legacy token from extension-tokens.json.
+            let backfilled = ExtensionConnection(
+                id: Self.legacyConnectionID(for: matchedToken),
+                token: matchedToken,
+                origin: normalizedOrigin,
+                browserName: cleanBrowser,
+                instanceID: cleanInstance,
+                pairedAt: now,
+                lastSeenAt: now
+            )
+            extensionConnections.append(backfilled)
+            if let normalizedOrigin, !extensionOrigins.contains(normalizedOrigin) {
+                extensionOrigins.insert(normalizedOrigin)
+                originAdded = true
+            }
+            Self.saveConnections(extensionConnections, to: extensionConnectionsURL)
+        }
+
+        if originAdded {
+            Self.saveStringSet(extensionOrigins, to: extensionOriginsURL)
         }
     }
 
@@ -151,6 +354,48 @@ public final class BridgeAuthStore: @unchecked Sendable {
         let generated = randomHexToken(byteCount: 32)
         writeSecretFile(Data((generated + "\n").utf8), to: url)
         return generated
+    }
+
+    private static func loadConnections(at url: URL) -> [ExtensionConnection] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([ExtensionConnection].self, from: data)) ?? []
+    }
+
+    private static func saveConnections(_ connections: [ExtensionConnection], to url: URL) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(connections) else { return }
+        writeSecretFile(data, to: url)
+    }
+
+    private static func sanitizeMetadata(_ raw: String?, maxLength: Int) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .components(separatedBy: .controlCharacters).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(maxLength))
+    }
+
+    private static func legacyConnectionID(for token: String) -> String {
+        let digest = SHA256.hash(data: Data(token.utf8))
+        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "legacy-\(hex)"
+    }
+
+    private static func reconcileOriginsLocked(
+        extensionOrigins: inout Set<String>,
+        connections: [ExtensionConnection]
+    ) {
+        // Keep origins referenced by any connection (and preserve legacy origins if no connections track origins yet).
+        for conn in connections {
+            if let origin = conn.origin {
+                extensionOrigins.insert(origin)
+            }
+        }
     }
 
     private static func loadStringSet(at url: URL) -> Set<String> {
