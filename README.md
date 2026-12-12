@@ -1,11 +1,22 @@
 <p align="center">
-  <img src="assets/icon.png" width="104" alt="Holen app icon">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.png">
+    <img src="assets/hero-light.png" width="820" alt="Holen — Your Downloads folder, sorted before you look. macOS 14 and later · optional on-device AI · one-click Undo · source available">
+  </picture>
 </p>
 
-<h1 align="center">Holen</h1>
+<p align="center">
+  <strong>A macOS download manager and Downloads organizer that pulls files fast and sorts them safely.</strong><br>
+  Multi-connection HTTP/S · Browser extension · Offline rules · Optional AI · 1-click Undo
+</p>
 
-<p align="center"><strong>A macOS download manager and Downloads organizer that pulls files fast and sorts them safely.</strong><br>
-Multi-connection HTTP/S · Browser extension · Offline rules · Optional AI · 1-click Undo</p>
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-14%2B-1f1f1f?style=flat-square&logo=apple&logoColor=white" alt="macOS 14 and later">
+  <img src="https://img.shields.io/badge/Swift-5.10%2B-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 5.10 and later">
+  <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License">
+  <img src="https://img.shields.io/badge/status-beta%20build-amber?style=flat-square" alt="Status: beta build">
+</p>
 
 ---
 
@@ -16,6 +27,17 @@ Multi-connection HTTP/S · Browser extension · Offline rules · Optional AI · 
 </p>
 
 > **Development only:** S4 UI and file-safety work is still in progress. Holen is not signed, notarized, or release-ready yet. Do **not** run development or beta builds against your real `~/Downloads` or live Dock preferences until the safety and acceptance gates in [docs/ROADMAP.md](docs/ROADMAP.md) pass.
+
+## At a glance
+
+| | | |
+| :--- | :--- | :--- |
+| ⚡️ **Fast downloads** | Multi-connection HTTP/S with pause, resume, speed limits, and an 8-segment inspector | |
+| 🗂️ **Sorted, safely** | Offline Layer 1 rules first; files move only after downloads finish and checks pass | |
+| 🤖 **On-device AI (optional)** | Apple Foundation Models, local models, Ollama, or explicit cloud/BYOK — never silent fallback | |
+| ↩️ **Undo everything** | Every move is logged; one click restores files to Downloads | |
+| 🌐 **Browser capture** | Chrome, Brave, Dia, and Arc extension with one-time pairing | |
+| 🔒 **Private by default** | Sorting runs on your Mac; no telemetry, no account | |
 
 ## What it does
 
