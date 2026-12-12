@@ -237,6 +237,86 @@ final class SafetyStressTests: XCTestCase {
         XCTAssertEqual(entries.first?.status, .failed)
     }
 
+    func testFolderAppearingBeforePublishRequiresApproval() async throws {
+        let box = try makeSandbox(); defer { box.cleanup() }
+        let file = box.downloads.appendingPathComponent("race.pdf")
+        let folder = box.downloads.appendingPathComponent("Documents")
+        try Data("keep".utf8).write(to: file)
+        let mover = ExclusiveMover(journal: UndoJournal(fileURL: box.support.appendingPathComponent("undo.jsonl")))
+        await mover.setBeforeFolderPublishForTesting { path in
+            try? FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+        }
+        guard case .requiresFolderApproval = try await mover.move(sourceURL: file, toDirectory: folder, reason: "test") else { return XCTFail("Approval bypassed") }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("race.pdf").path))
+    }
+
+    func testExplicitResolveForMissingPendingMove() async throws {
+        let box = try makeSandbox(); defer { box.cleanup() }
+        let file = box.downloads.appendingPathComponent("missing.pdf")
+        let folder = box.downloads.appendingPathComponent("Documents")
+        try Data("keep".utf8).write(to: file)
+        let journal = UndoJournal(fileURL: box.support.appendingPathComponent("undo.jsonl"))
+        let id = try await journal.recordIntent(batchID: UUID(), sourceURL: file, destinationDirectory: folder, desiredFileName: file.lastPathComponent, fingerprint: FileFingerprint.inspect(file).fingerprint, reason: "test")
+        try FileManager.default.removeItem(at: file)
+        do { _ = try await journal.reconcileUnfinished(); XCTFail("Must require review") } catch UndoJournalError.recoveryRequired { }
+        let issues = try await journal.recoveryIssues()
+        let issue = try XCTUnwrap(issues.first)
+        XCTAssertEqual(issue.sourcePath, file.path)
+        XCTAssertEqual(issue.destinationPath, folder.appendingPathComponent(file.lastPathComponent).path)
+        try await journal.resolveRecovery(issue)
+        let entry = try await journal.entry(id: id)
+        XCTAssertEqual(entry?.status, .failed)
+        XCTAssertTrue(entry?.errorMessage?.contains("User resolved") == true)
+        _ = try await journal.reconcileUnfinished()
+    }
+
+    func testRestoreThroughSymlinkedRoot() async throws {
+        let box = try makeSandbox(); defer { box.cleanup() }
+        let link = box.root.appendingPathComponent("linked")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: box.downloads)
+        let file = link.appendingPathComponent("sample.pdf")
+        try Data("keep".utf8).write(to: file)
+        let mover = ExclusiveMover(journal: UndoJournal(fileURL: box.support.appendingPathComponent("undo.jsonl")))
+        guard case .moved(let move) = try await mover.move(sourceURL: file, toDirectory: link.appendingPathComponent("Documents"), reason: "test") else { return XCTFail("Move failed") }
+        _ = try await mover.restore(entryID: move.entryID)
+        XCTAssertEqual(try Data(contentsOf: file), Data("keep".utf8))
+    }
+
+    func testTruncatedFirstJournalRecordCanBeRecovered() async throws {
+        let box = try makeSandbox(); defer { box.cleanup() }
+        let url = box.support.appendingPathComponent("undo.jsonl")
+        try Data("{\"kind\":".utf8).write(to: url)
+        let journal = UndoJournal(fileURL: url)
+        let entries = try await journal.reconcileUnfinished()
+        XCTAssertTrue(entries.isEmpty)
+        XCTAssertTrue(try Data(contentsOf: url).isEmpty)
+    }
+
+    func testMissingInterruptedRestoreRequiresExplicitResolve() async throws {
+        let box = try makeSandbox(); defer { box.cleanup() }
+        let file = box.downloads.appendingPathComponent("restore.pdf")
+        let folder = box.downloads.appendingPathComponent("Documents")
+        try Data("keep".utf8).write(to: file)
+        let journal = UndoJournal(fileURL: box.support.appendingPathComponent("undo.jsonl"))
+        let mover = ExclusiveMover(journal: journal)
+        guard case .moved(let move) = try await mover.move(sourceURL: file, toDirectory: folder, reason: "test") else { return XCTFail("Move failed") }
+        try await journal.beginRestore(id: move.entryID, from: move.destinationURL, to: file, fingerprint: move.fingerprint)
+        try FileManager.default.removeItem(at: move.destinationURL)
+        do { _ = try await journal.reconcileUnfinished(); XCTFail("Must require review") } catch UndoJournalError.recoveryRequired { }
+        let issues = try await journal.recoveryIssues()
+        let issue = try XCTUnwrap(issues.first)
+        XCTAssertTrue(issue.isRestore)
+        XCTAssertEqual(issue.sourcePath, move.destinationURL.path)
+        XCTAssertEqual(issue.destinationPath, file.path)
+        try await journal.resolveRecovery(issue)
+        let pending = await journal.hasPendingRestore()
+        XCTAssertFalse(pending)
+        let entry = try await journal.entry(id: move.entryID)
+        XCTAssertEqual(entry?.status, .failed)
+        _ = try await journal.reconcileUnfinished()
+    }
+
     private func makeSandbox() throws -> (root: URL, downloads: URL, desktop: URL, support: URL, cleanup: () -> Void) {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("StowSafetyStress-\(UUID().uuidString)", isDirectory: true)

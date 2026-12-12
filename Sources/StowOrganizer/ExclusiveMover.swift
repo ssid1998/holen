@@ -80,6 +80,11 @@ public actor ExclusiveMover {
     // Test seam for simulating a writer immediately after the atomic rename.
     private var afterMoveRename: (@Sendable (URL, URL) -> Void)?
     private var beforeMoveRename: (@Sendable (URL) -> Void)?
+    private var beforeFolderPublish: (@Sendable (URL) -> Void)?
+
+    func setBeforeFolderPublishForTesting(_ hook: @escaping @Sendable (URL) -> Void) {
+        beforeFolderPublish = hook
+    }
 
     func setAfterMoveRenameForTesting(_ hook: @escaping @Sendable (URL, URL) -> Void) {
         afterMoveRename = hook
@@ -163,7 +168,7 @@ public actor ExclusiveMover {
 
         // An unreadable undo journal must stop the operation before creating folders.
         _ = try await journal.entries()
-        let root = sourceURL.deletingLastPathComponent()
+        let root = sourceURL.deletingLastPathComponent().resolvingSymlinksInPath()
         let name = destinationDirectory.lastPathComponent
         guard destinationDirectory.isFileURL, sourceURL.isFileURL,
               !name.hasPrefix("."), !name.utf8.contains(0),
@@ -191,6 +196,7 @@ public actor ExclusiveMover {
             guard mkdirat(rootFD, staging, 0o700) == 0 else { throw MoverError.destinationChanged(name) }
             fd = openat(rootFD, staging, flags)
             guard fd >= 0 else { throw MoverError.destinationChanged(name) }
+            beforeFolderPublish?(destinationDirectory)
             if renameatx_np(rootFD, staging, rootFD, name, UInt32(RENAME_EXCL)) == 0 {
                 created = true
             } else {
@@ -212,7 +218,9 @@ public actor ExclusiveMover {
             throw MoverError.destinationChanged(name)
         }
         if created {
-            _ = fsetxattr(destinationFD, ExtendedAttributes.managedFolderKey, "1", 1, 0, 0)
+            guard fsetxattr(destinationFD, ExtendedAttributes.managedFolderKey, "1", 1, 0, 0) == 0 else {
+                throw MoverError.destinationChanged("Could not mark folder")
+            }
             guard persistApproval(destinationDirectory, destinationIdentity) else {
                 throw MoverError.destinationChanged("Could not save folder identity")
             }
@@ -232,7 +240,9 @@ public actor ExclusiveMover {
             fingerprint: sourceFP,
             reason: reason,
             sourceApp: sourceApp,
-            tag: tag
+            tag: tag,
+            parentVolumeID: rootIdentity.volumeID,
+            parentInode: rootIdentity.inode
         )
 
         beforeMoveRename?(destinationDirectory)
@@ -314,11 +324,12 @@ public actor ExclusiveMover {
         }
 
         let originalURL = entry.sourceURL
-        let parentDir = originalURL.deletingLastPathComponent()
+        let originalParent = originalURL.deletingLastPathComponent()
+        let parentDir = originalParent.resolvingSymlinksInPath()
         let baseName = originalURL.lastPathComponent
 
         // The original folder must still be the same real directory (never a symlink swapped in), or restore stops.
-        guard let parentIdentity = Self.folderIdentity(parentDir), entry.originalFolder == nil || entry.originalFolder == parentIdentity else {
+        guard let parentIdentity = Self.folderIdentity(parentDir), entry.originalFolder == parentIdentity else {
             throw RestoreError.renameFailed(code: ENOENT, message: "Original folder is missing, replaced, or is not a plain folder")
         }
         let parentFD = open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
@@ -344,7 +355,8 @@ public actor ExclusiveMover {
         for attempt in 1...maxCollisionAttempts {
             let candidateName = Self.restoreCandidateFileName(baseName: baseName, attempt: attempt)
             let candidateURL = parentDir.appendingPathComponent(candidateName)
-            guard Self.folderIdentity(parentDir) == parentIdentity else {
+            guard originalParent.resolvingSymlinksInPath().path == parentDir.path,
+                  Self.folderIdentity(parentDir) == parentIdentity else {
                 throw RestoreError.renameFailed(code: EBUSY, message: "Original folder changed before restore; file left at \(currentDestURL.path)")
             }
             guard (try? FileFingerprint.inspect(currentDestURL).fingerprint) == currentFP else {
@@ -352,6 +364,7 @@ public actor ExclusiveMover {
             }
             try await journal.beginRestore(id: entryID, from: currentDestURL, to: candidateURL, fingerprint: currentFP)
             guard Self.folderIdentity(currentFolder) == currentIdentity,
+                  originalParent.resolvingSymlinksInPath().path == parentDir.path,
                   Self.folderIdentity(parentDir) == parentIdentity,
                   (try? FileFingerprint.inspect(currentDestURL).fingerprint) == currentFP else {
                 try await journal.clearPendingRestore()
@@ -359,7 +372,7 @@ public actor ExclusiveMover {
             }
             let rc = renameatx_np(currentFD, currentDestURL.lastPathComponent, parentFD, candidateName, UInt32(RENAME_EXCL))
             if rc == 0 {
-                let parentUnchanged = Self.folderIdentity(parentDir) == parentIdentity
+                let parentUnchanged = originalParent.resolvingSymlinksInPath().path == parentDir.path && Self.folderIdentity(parentDir) == parentIdentity
                 guard parentUnchanged, (try? FileFingerprint.inspect(candidateURL).fingerprint) == currentFP else {
                     let returned = renameatx_np(parentFD, candidateName, currentFD, currentDestURL.lastPathComponent, UInt32(RENAME_EXCL)) == 0
                     if returned { try? await journal.clearPendingRestore() }

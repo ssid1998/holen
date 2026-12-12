@@ -60,6 +60,13 @@ private struct PendingRestore: Codable {
     let fingerprint: FileFingerprint
 }
 
+public struct RecoveryIssue: Identifiable, Sendable {
+    public let id: UUID
+    public let sourcePath: String
+    public let destinationPath: String
+    public let isRestore: Bool
+}
+
 public enum UndoJournalError: LocalizedError {
     case corrupt
     case recoveryRequired
@@ -109,7 +116,9 @@ public actor UndoJournal {
         reason: String,
         sourceApp: String? = nil,
         tag: String? = nil,
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        parentVolumeID: UInt64? = nil,
+        parentInode: UInt64? = nil
     ) throws -> UUID {
         let history = try entries() // Refuse to move files if undo history is unreadable.
         guard !history.contains(where: { $0.status == .pending }), !hasPendingRestore() else { throw UndoJournalError.recoveryRequired }
@@ -124,7 +133,7 @@ public actor UndoJournal {
             actualDestinationPath: nil,
             restoredPath: nil,
             fingerprint: fingerprint,
-            originalFolder: ExclusiveMover.folderIdentity(sourceURL.deletingLastPathComponent()),
+            originalFolder: parentVolumeID.flatMap { volume in parentInode.map { ExclusiveMover.FolderIdentity(volumeID: volume, inode: $0) } } ?? ExclusiveMover.folderIdentity(sourceURL.deletingLastPathComponent().resolvingSymlinksInPath()),
             reason: reason,
             sourceApp: sourceApp,
             tag: tag,
@@ -227,6 +236,7 @@ public actor UndoJournal {
     }
 
     public func entries() throws -> [UndoJournalEntry] {
+        try repairInterruptedAppend()
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
         let data = try Data(contentsOf: fileURL)
         if data.isEmpty { return [] }
@@ -336,6 +346,44 @@ public actor UndoJournal {
         return reconciled
     }
 
+    /// Lists operations that require an explicit user decision. No files are moved.
+    public func recoveryIssues() throws -> [RecoveryIssue] {
+        var issues: [RecoveryIssue] = []
+        for entry in try entries() where entry.status == .pending {
+            let source = try? FileFingerprint.inspect(entry.sourceURL).fingerprint
+            let sourceMatches = source?.volumeID == entry.fingerprint.volumeID && source?.inode == entry.fingerprint.inode
+            let folder = URL(fileURLWithPath: entry.plannedDestinationDirectory)
+            let children = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            let destinationMatches = children.contains { child in
+                guard let fp = try? FileFingerprint.inspect(child).fingerprint else { return false }
+                return fp.volumeID == entry.fingerprint.volumeID && fp.inode == entry.fingerprint.inode
+            }
+            if !sourceMatches && !destinationMatches {
+                issues.append(RecoveryIssue(id: entry.id, sourcePath: entry.sourcePath,
+                    destinationPath: folder.appendingPathComponent(entry.desiredFileName).path, isRestore: false))
+            }
+        }
+        if hasPendingRestore() {
+            guard let marker = try? decoder.decode(PendingRestore.self, from: Data(contentsOf: pendingRestoreURL)),
+                  try entry(id: marker.id) != nil else { throw UndoJournalError.corrupt }
+            let from = try? FileFingerprint.inspect(URL(fileURLWithPath: marker.fromPath)).fingerprint
+            let to = try? FileFingerprint.inspect(URL(fileURLWithPath: marker.toPath)).fingerprint
+            if from != marker.fingerprint && to != marker.fingerprint {
+                issues.append(RecoveryIssue(id: marker.id, sourcePath: marker.fromPath, destinationPath: marker.toPath, isRestore: true))
+            }
+        }
+        return issues
+    }
+
+    /// Records the user's explicit decision without changing either file.
+    public func resolveRecovery(_ issue: RecoveryIssue) throws {
+        guard let current = try recoveryIssues().first(where: { $0.id == issue.id && $0.isRestore == issue.isRestore && $0.sourcePath == issue.sourcePath && $0.destinationPath == issue.destinationPath }) else {
+            throw UndoJournalError.recoveryRequired
+        }
+        try recordFailed(id: current.id, error: "User resolved interrupted \(current.isRestore ? "restore" : "move"); no files moved by resolution. Paths: \(current.sourcePath) → \(current.destinationPath)")
+        if current.isRestore { try clearPendingRestore() }
+    }
+
     /// Prunes entries older than `maxRetentionDays` or beyond `maxRetainedEntries`.
     public func prune(now: Date = Date()) throws {
         let all = try entries()
@@ -423,7 +471,6 @@ public actor UndoJournal {
         if (try? decoder.decode(JournalRecord.self, from: bytes[start...])) != nil {
             bytes.append(10)
         } else {
-            guard start > 0, bytes[start] == 123 else { throw UndoJournalError.corrupt }
             for line in bytes[..<start].split(separator: 10) {
                 guard (try? decoder.decode(JournalRecord.self, from: Data(line))) != nil else {
                     throw UndoJournalError.corrupt

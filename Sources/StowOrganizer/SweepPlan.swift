@@ -100,10 +100,12 @@ public struct SweepPlan: Equatable, Sendable {
 public struct SweepFailure: Equatable, Sendable {
     public let item: SweepPlanItem
     public let errorDescription: String
+    public let recoveryRequired: Bool
 
-    public init(item: SweepPlanItem, errorDescription: String) {
+    public init(item: SweepPlanItem, errorDescription: String, recoveryRequired: Bool = false) {
         self.item = item
         self.errorDescription = errorDescription
+        self.recoveryRequired = recoveryRequired
     }
 }
 
@@ -347,7 +349,9 @@ public actor SweepPlanner {
                     skippedAwaitingApproval.append(item)
                 }
             } catch {
-                failures.append(SweepFailure(item: item, errorDescription: error.localizedDescription))
+                let needsRecovery: Bool
+                if case UndoJournalError.recoveryRequired = error { needsRecovery = true } else { needsRecovery = false }
+                failures.append(SweepFailure(item: item, errorDescription: error.localizedDescription, recoveryRequired: needsRecovery))
             }
         }
 

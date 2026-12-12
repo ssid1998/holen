@@ -135,6 +135,7 @@ struct MainView: View {
             if !organizer.historyRecovered {
                 Button("Show History Files") { NSWorkspace.shared.activateFileViewerSelecting([organizer.journal.fileURL]) }
                 Button("Retry Recovery") { Task { await organizer.recoverAndStart(manager: manager) } }
+                if !organizer.recoveryIssues.isEmpty { Button("Review in Undo Log") { sidebar = .undo } }
             }
             if !organizer.lastMoves.isEmpty { Button("Restore last file") { Task { await organizer.undoLast(manager: manager) } } }
         } message: { Text(organizer.message ?? "") }

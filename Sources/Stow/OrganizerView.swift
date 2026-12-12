@@ -22,6 +22,7 @@ final class OrganizerModel {
     var message: String?
     var lastMoves: [MoveResult] = []
     var history: [UndoJournalEntry] = []
+    var recoveryIssues: [RecoveryIssue] = []
     var rules: [ClassificationRule] = []
     var watchDesktop = false
     var isWatching = false
@@ -169,11 +170,28 @@ final class OrganizerModel {
         do {
             _ = try await journal.reconcileUnfinished()
             historyRecovered = true
+            recoveryIssues = []
             startAutomaticSorting(manager: manager)
         } catch {
             historyRecovered = false
+            recoveryIssues = (try? await journal.recoveryIssues()) ?? []
+            await refreshHistory()
             pauseWatching()
             message = "Sorting is paused because undo history could not be recovered: \(error.localizedDescription)"
+        }
+    }
+
+    func resolve(_ issue: RecoveryIssue, manager: DownloadManager) async {
+        guard !busy, !scanInProgress else { return }
+        busy = true
+        do {
+            try await journal.resolveRecovery(issue)
+            busy = false
+            await recoverAndStart(manager: manager)
+            await refreshHistory()
+        } catch {
+            busy = false
+            message = "Could not record your decision: \(error.localizedDescription)"
         }
     }
 
@@ -223,6 +241,10 @@ final class OrganizerModel {
         for root in watchedRoots(for: manager) {
             let results = await planner.autoSortNewFiles(in: root)
             if let failure = results.flatMap(\.failures).first {
+                if failure.recoveryRequired {
+                    await recoverAndStart(manager: manager)
+                    return
+                }
                 pauseWatching()
                 message = "Automatic sorting paused. \(failure.item.sourceURL.lastPathComponent): \(failure.errorDescription)"
                 return
@@ -437,6 +459,7 @@ struct OrganizerRulesView: View {
 struct OrganizerHistoryView: View {
     @Environment(OrganizerModel.self) private var organizer
     @Environment(DownloadManager.self) private var manager
+    @State private var resolving: RecoveryIssue?
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -445,6 +468,14 @@ struct OrganizerHistoryView: View {
                 if organizer.history.contains(where: { $0.status == .completed }) {
                     Button("Restore Last") { Task { await organizer.undoLast(manager: manager) } }
                 }
+            }
+            ForEach(organizer.recoveryIssues) { issue in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Interrupted \(issue.isRestore ? "restore" : "move") needs your review").fontWeight(.medium)
+                    Text("From: \(issue.sourcePath)").textSelection(.enabled)
+                    Text("To: \(issue.destinationPath)").textSelection(.enabled)
+                    Button("Resolve…") { resolving = issue }.disabled(organizer.busy)
+                }.font(.caption)
             }
             if organizer.history.isEmpty {
                 Text("No moved files recorded yet.").foregroundStyle(.secondary)
@@ -473,5 +504,11 @@ struct OrganizerHistoryView: View {
                 }
             }
         }.padding(16).task { await organizer.refreshHistory() }
+        .alert("Resolve interrupted operation?", isPresented: Binding(get: { resolving != nil }, set: { if !$0 { resolving = nil } }), presenting: resolving) { issue in
+            Button("Cancel", role: .cancel) { resolving = nil }
+            Button("Mark as unresolved file") { Task { await organizer.resolve(issue, manager: manager); resolving = nil } }
+        } message: { issue in
+            Text("Check both locations first. Holen cannot find the original file. This records your decision and does not move or recover it.\n\nFrom: \(issue.sourcePath)\nTo: \(issue.destinationPath)")
+        }
     }
 }
