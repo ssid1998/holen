@@ -1,9 +1,22 @@
 import Foundation
+import MDMCore
 
 /// Validates untrusted model suggestions before they are presented for user review.
 /// This type neither scans files nor creates folders or approves moves.
 public enum CategorySuggestions {
     public static let maximumCount = 5
+
+    static func normalizedKey(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+    }
+
+    private static let typeTitles: Set<String> = Set(
+        MDMCore.Category.allCases
+            .filter { $0 != .other }
+            .map { normalizedKey($0.title) }
+    )
 
     public static func validated(_ suggestions: [String]) -> [String] {
         var result: [String] = []
@@ -13,12 +26,34 @@ public enum CategorySuggestions {
                   !name.hasPrefix("."),
                   name.utf8.count <= 200,
                   name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { continue }
-            let key = name.precomposedStringWithCanonicalMapping.lowercased()
-            guard seen.insert(key).inserted else { continue }
+            let key = normalizedKey(name)
+            guard !typeTitles.contains(key), seen.insert(key).inserted else { continue }
             result.append(name)
             if result.count == maximumCount { break }
         }
         return result
+    }
+}
+
+/// Filters confirmed Organizer folders against the visible `By Type` sidebar categories.
+public enum SidebarFolders {
+    public static func visibleCategories(mediaEnabled: Bool) -> [MDMCore.Category] {
+        MDMCore.Category.allCases.filter { $0 != .other && (mediaEnabled || ($0 != .video && $0 != .music)) }
+    }
+
+    public static func filtered(_ folders: [String], mediaEnabled: Bool) -> [String] {
+        let visibleTypeTitles = Set(
+            visibleCategories(mediaEnabled: mediaEnabled).map { CategorySuggestions.normalizedKey($0.title) }
+        )
+        return Array(
+            folders
+                .filter { !visibleTypeTitles.contains(CategorySuggestions.normalizedKey($0)) }
+                .prefix(CategorySuggestions.maximumCount)
+        )
+    }
+
+    public static func showsHeader(for folders: [String], mediaEnabled: Bool) -> Bool {
+        !filtered(folders, mediaEnabled: mediaEnabled).isEmpty
     }
 }
 

@@ -68,7 +68,7 @@ final class DirectModelsTests: XCTestCase {
 
         let engine = LlamaCppClassificationEngine(model: model, modelDirectory: root, executable: helper)
         let discovered = try await engine.suggestCategories(from: ["invoice.pdf", "app.dmg"])
-        XCTAssertEqual(discovered, ["Invoices", "Installers", "Docs", "Media", "Code"])
+        XCTAssertEqual(discovered, ["Invoices", "Docs", "Media", "Code", "Extra"])
 
         try FileManager.default.removeItem(at: helper)
         let classifier = Layer2Classifier(engine: engine)

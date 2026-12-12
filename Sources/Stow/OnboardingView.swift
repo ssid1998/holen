@@ -165,23 +165,28 @@ struct OnboardingView: View {
     private var categoriesStep: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let review {
-                Text(review.usedModel
-                     ? "Your local model suggested these folders from file and folder names."
-                     : "These suggestions come from offline rules and the types of files already here.")
-                Text("Choose up to five folders. Selected existing folders can receive new downloads.")
-                    .font(.callout).foregroundStyle(.secondary)
-                ForEach($categories) { $category in
-                    HStack {
-                        Toggle("Use \(category.name)", isOn: $category.selected).labelsHidden()
-                            .accessibilityLabel("Use \(category.name)")
-                        TextField("Folder name", text: $category.name).disabled(!category.selected)
-                        if review.isExistingFolder(category.name) {
-                            Text("Existing").font(Theme.captionFont).foregroundStyle(.secondary)
+                if categories.isEmpty {
+                    Text("Holen will sort by file type until you add a folder.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(review.usedModel
+                         ? "Your local model suggested these folders from file and folder names."
+                         : "These suggestions come from offline rules and the types of files already here.")
+                    Text("Choose up to five folders. Selected existing folders can receive new downloads.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    ForEach($categories) { $category in
+                        HStack {
+                            Toggle("Use \(category.name)", isOn: $category.selected).labelsHidden()
+                                .accessibilityLabel("Use \(category.name)")
+                            TextField("Folder name", text: $category.name).disabled(!category.selected)
+                            if review.isExistingFolder(category.name) {
+                                Text("Existing").font(Theme.captionFont).foregroundStyle(.secondary)
+                            }
                         }
                     }
+                    Button("Tidy Existing Files…") { confirmCategories(tidyExisting: true) }.disabled(working)
+                    Button("Scan Again", action: scanCategories).disabled(working)
                 }
-                Button("Tidy Existing Files…") { confirmCategories(tidyExisting: true) }.disabled(working)
-                Button("Scan Again", action: scanCategories).disabled(working)
             } else if working {
                 Text("Reading file and folder names…").foregroundStyle(.secondary)
             } else {

@@ -147,6 +147,7 @@ struct MainView: View {
             refreshFolders()
             if organizer.isWatching { organizer.startAutomaticSorting(manager: manager) }
         }
+        .onChange(of: mediaEnabled) { _, _ in refreshFolders() }
         .onChange(of: manager.downloads.filter(\.status.isActive).count) { _, active in
             NSApp.dockTile.badgeLabel = active > 0 ? String(active) : nil
         }
@@ -168,7 +169,7 @@ struct MainView: View {
                         treeRow(.media, count: manager.downloads.filter { SidebarItem.media.includes($0) }.count)
                     }
                     sectionHeader("By Type")
-                    ForEach(MDMCore.Category.allCases.filter { $0 != .other && (mediaEnabled || ($0 != .video && $0 != .music)) }, id: \.self) { category in
+                    ForEach(visibleTypeCategories, id: \.self) { category in
                         treeRow(.category(category), count: manager.downloads.filter { $0.category == category }.count)
                     }
                     sectionHeader("Organizer")
@@ -196,10 +197,14 @@ struct MainView: View {
         .background(Theme.bgSidebar(scheme))
     }
 
+    private var visibleTypeCategories: [MDMCore.Category] {
+        SidebarFolders.visibleCategories(mediaEnabled: mediaEnabled)
+    }
+
     private func refreshFolders() {
         Task {
             let folders = await organizer.planner.confirmedFolderNames(in: manager.downloadDirectory)
-            confirmedFolders = Array(folders.prefix(CategorySuggestions.maximumCount))
+            confirmedFolders = SidebarFolders.filtered(folders, mediaEnabled: mediaEnabled)
         }
     }
 
