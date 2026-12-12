@@ -446,6 +446,22 @@ test('Browser cancellation failure returns control to the browser', async () => 
   assert.equal(result.suggestCalls, 1);
 });
 
+test('Search browser detection and sourceAppOverride work on handoff', async () => {
+  const hUA = createExtensionHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Search/1.0 Chrome/130.0.0.0 Safari/537.36',
+  });
+  await hUA.triggerDownload({ id: 1004, url: 'https://example.com/search.pdf', filename: 'search.pdf' });
+  const uaReq = hUA.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(uaReq.body.sourceApp, 'Search');
+
+  const hOverride = createExtensionHarness({
+    initialStorage: { capture: true, authToken: 'test-token', sourceAppOverride: 'Search' },
+  });
+  await hOverride.triggerDownload({ id: 1005, url: 'https://example.com/search2.pdf', filename: 'search2.pdf' });
+  const overrideReq = hOverride.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(overrideReq.body.sourceApp, 'Search');
+});
+
 if (process.env.STOW_TEST_PORT) {
   test('Pair and capture via the live Swift server', async () => {
     const port = Number(process.env.STOW_TEST_PORT);

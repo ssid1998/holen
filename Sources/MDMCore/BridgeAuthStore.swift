@@ -4,27 +4,37 @@ import Security
 
 /// Manages local HTTP bridge credentials in Application Support/Stow:
 /// - `api-token` (`0600`) bearer token for `StowCLI` / local agents
-/// - single-use pairing code for Chromium MV3 extension pairing (`POST /v1/pair`)
+/// - single-use pairing code for browser extension pairing (`POST /v1/pair`)
 /// - `extension-tokens.json` (`0600`) for paired extension bearer tokens
+/// - `extension-origins.json` (`0600`) for paired extension origins
 public final class BridgeAuthStore: @unchecked Sendable {
+    public static let maxFailedPairingAttempts = 5
+
     public let supportDirectory: URL
     public let apiTokenURL: URL
     public let extensionTokensURL: URL
+    public let extensionOriginsURL: URL
 
     private let lock = NSLock()
     private var apiToken: String
     private var extensionTokens: Set<String>
+    private var extensionOrigins: Set<String>
     private var activePairingCode: String
+    private var failedPairingAttempts = 0
     private var lastExtensionPing: TimeInterval?
 
     public init(supportDirectory: URL) {
         self.supportDirectory = supportDirectory
         self.apiTokenURL = supportDirectory.appendingPathComponent("api-token")
         self.extensionTokensURL = supportDirectory.appendingPathComponent("extension-tokens.json")
+        self.extensionOriginsURL = supportDirectory.appendingPathComponent("extension-origins.json")
         try? FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
 
         self.apiToken = Self.loadOrCreateAPIToken(at: apiTokenURL)
-        self.extensionTokens = Self.loadExtensionTokens(at: extensionTokensURL)
+        self.extensionTokens = Self.loadStringSet(at: extensionTokensURL)
+        self.extensionOrigins = Set(
+            Self.loadStringSet(at: extensionOriginsURL).compactMap(LocalServer.normalizedExtensionOrigin)
+        )
         self.activePairingCode = Self.randomPairingCode()
     }
 
@@ -45,28 +55,53 @@ public final class BridgeAuthStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         activePairingCode = Self.randomPairingCode()
+        failedPairingAttempts = 0
         return activePairingCode
     }
 
     /// Consumes the current one-time pairing code and issues a new extension bearer token.
+    /// Records the caller's normalized `Origin` (when provided and syntactically valid) and
+    /// rotates the pairing code after `maxFailedPairingAttempts` consecutive failures.
     /// Returns `nil` if the pairing code does not match (or was already used).
-    public func exchangePairingCode(_ candidate: String) -> String? {
+    public func exchangePairingCode(_ candidate: String, origin: String? = nil) -> String? {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
 
         lock.lock()
         defer { lock.unlock() }
 
-        guard Self.constantTimeEqual(trimmed, activePairingCode) else {
+        guard !trimmed.isEmpty, Self.constantTimeEqual(trimmed, activePairingCode) else {
+            failedPairingAttempts += 1
+            if failedPairingAttempts >= Self.maxFailedPairingAttempts {
+                activePairingCode = Self.randomPairingCode()
+                failedPairingAttempts = 0
+            }
             return nil
         }
 
         // Single-use: invalidate immediately and rotate so replays fail.
         activePairingCode = Self.randomPairingCode()
+        failedPairingAttempts = 0
         let issuedToken = Self.randomHexToken(byteCount: 32)
         extensionTokens.insert(issuedToken)
-        Self.saveExtensionTokens(extensionTokens, to: extensionTokensURL)
+        Self.saveStringSet(extensionTokens, to: extensionTokensURL)
+        if let origin, let normalizedOrigin = LocalServer.normalizedExtensionOrigin(origin) {
+            extensionOrigins.insert(normalizedOrigin)
+            Self.saveStringSet(extensionOrigins, to: extensionOriginsURL)
+        }
         return issuedToken
+    }
+
+    public func trustedExtensionOrigins() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return extensionOrigins
+    }
+
+    public func isTrustedExtensionOrigin(_ origin: String) -> Bool {
+        guard let normalized = LocalServer.normalizedExtensionOrigin(origin) else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return extensionOrigins.contains(normalized)
     }
 
     public func isValidBearerToken(_ token: String, clientType: String?) -> Bool {
@@ -118,7 +153,7 @@ public final class BridgeAuthStore: @unchecked Sendable {
         return generated
     }
 
-    private static func loadExtensionTokens(at url: URL) -> Set<String> {
+    private static func loadStringSet(at url: URL) -> Set<String> {
         guard let data = try? Data(contentsOf: url),
               let list = try? JSONDecoder().decode([String].self, from: data) else {
             return []
@@ -126,8 +161,8 @@ public final class BridgeAuthStore: @unchecked Sendable {
         return Set(list)
     }
 
-    private static func saveExtensionTokens(_ tokens: Set<String>, to url: URL) {
-        guard let data = try? JSONEncoder().encode(Array(tokens).sorted()) else { return }
+    private static func saveStringSet(_ values: Set<String>, to url: URL) {
+        guard let data = try? JSONEncoder().encode(Array(values).sorted()) else { return }
         writeSecretFile(data, to: url)
     }
 

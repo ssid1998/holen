@@ -335,6 +335,7 @@ final class ChangedFileTests: XCTestCase {
 final class LocalServerTests: XCTestCase {
     private func request(
         method: String = "GET",
+        path: String = "/v1/ping",
         host: String?,
         origin: String? = nil,
         client: String? = "extension"
@@ -343,20 +344,36 @@ final class LocalServerTests: XCTestCase {
         headers["host"] = host
         headers["origin"] = origin
         headers[LocalServer.clientHeaderName] = client
-        return LocalServer.Request(method: method, path: "/v1/ping", headers: headers, body: Data())
+        return LocalServer.Request(method: method, path: path, headers: headers, body: Data())
     }
 
     func testOnlyPinnedExtensionOrCLIOnLoopbackIsTrusted() {
         let port = LocalServer.port
         let pinnedOrigin = "chrome-extension://\(LocalServer.defaultPinnedExtensionID)"
+        let searchOrigin = "chrome-extension://olpnlnlpgigifiifhfhncpdnndnpggkj"
+        let safariOrigin = "safari-web-extension://A1B2C3D4-E5F6-7890-ABCD-EF1234567890"
         XCTAssertTrue(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: pinnedOrigin)))
         XCTAssertTrue(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)")))
         XCTAssertTrue(LocalServer.isTrusted(request(host: "localhost:\(port)", client: "cli")))
         XCTAssertFalse(LocalServer.isTrusted(request(method: "OPTIONS", host: "127.0.0.1:\(port)", origin: pinnedOrigin)), "CORS preflight refused")
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "OPTIONS", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: searchOrigin)), "CORS preflight refused on /v1/pair")
         XCTAssertFalse(LocalServer.isTrusted(request(host: "evil.example:\(port)", origin: pinnedOrigin)), "DNS rebinding")
         XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: "https://evil.example")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: "https://evil.example")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: "http://127.0.0.1:\(port)")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: "file://")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: "null")))
         XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: "chrome-extension://otherextensionid")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: "chrome-extension://otherextensionid")))
+        XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: searchOrigin)), "Unpaired extension rejected on /v1/ping")
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/download", host: "127.0.0.1:\(port)", origin: searchOrigin)), "Unpaired extension rejected on /v1/download")
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/media/probe", host: "127.0.0.1:\(port)", origin: searchOrigin)))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/files/annotate", host: "127.0.0.1:\(port)", origin: searchOrigin)))
+        XCTAssertTrue(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: searchOrigin)))
+        XCTAssertTrue(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "localhost:\(port)", origin: safariOrigin)))
+        XCTAssertTrue(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: searchOrigin), pairedOrigins: [searchOrigin]))
         XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: pinnedOrigin, client: "cli")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: searchOrigin, client: "cli")))
         XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", client: nil)))
     }
 
@@ -808,6 +825,179 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
             body: ["pageURL": "https://example.com/video", "optionID": "18"]
         )
         XCTAssertEqual(mediaDLStatus, 403)
+    }
+
+    @MainActor
+    func testNonPinnedSearchAndSafariExtensionsPairPersistAndBruteForceRotates() async throws {
+        let f = try await makeFixture()
+        defer {
+            f.server.stop()
+            UserDefaults.standard.removePersistentDomain(forName: f.suiteName)
+            try? FileManager.default.removeItem(at: f.tempRoot)
+        }
+
+        let searchOrigin = "chrome-extension://olpnlnlpgigifiifhfhncpdnndnpggkj"
+        let safariOriginUpper = "safari-web-extension://A1B2C3D4-E5F6-7890-ABCD-EF1234567890"
+        let safariOriginLower = "safari-web-extension://a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        let strayValidOrigin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        // 1. Unpaired non-pinned extension origin is rejected on normal routes.
+        let (unpairedPing, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin, "Authorization": "Bearer fake"]
+        )
+        XCTAssertEqual(unpairedPing, 403)
+
+        // 2. Web origins, invalid extension IDs, OPTIONS, and CLI with Origin remain blocked on /v1/pair.
+        let initialCode = f.authStore.currentPairingCode()
+        for badOrigin in ["https://evil.example", "http://127.0.0.1:\(f.port)", "file://", "null", "chrome-extension://otherextensionid"] {
+            let (status, _) = try await sendHTTP(
+                method: "POST",
+                port: f.port,
+                path: "/v1/pair",
+                headers: ["X-Stow-Client": "extension", "Origin": badOrigin],
+                body: ["pairingCode": initialCode]
+            )
+            XCTAssertEqual(status, 403, "Expected 403 for origin \(badOrigin)")
+        }
+
+        let (optionsStatus, _) = try await sendHTTP(
+            method: "OPTIONS",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin]
+        )
+        XCTAssertEqual(optionsStatus, 403)
+
+        let (cliOriginStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "cli", "Origin": searchOrigin],
+            body: ["pairingCode": initialCode]
+        )
+        XCTAssertEqual(cliOriginStatus, 403)
+
+        // 3. Brute-force guard: 4 wrong attempts keep code; 5th rotates activePairingCode.
+        for attempt in 1...4 {
+            let (badStatus, _) = try await sendHTTP(
+                method: "POST",
+                port: f.port,
+                path: "/v1/pair",
+                headers: ["X-Stow-Client": "extension", "Origin": searchOrigin],
+                body: ["pairingCode": "WRONG\(attempt)00"]
+            )
+            XCTAssertEqual(badStatus, 403)
+            XCTAssertEqual(f.authStore.currentPairingCode(), initialCode)
+        }
+        let (fifthBadStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin],
+            body: ["pairingCode": "WRONG500"]
+        )
+        XCTAssertEqual(fifthBadStatus, 403)
+        let rotatedCode = f.authStore.currentPairingCode()
+        XCTAssertNotEqual(rotatedCode, initialCode)
+
+        // Old code no longer works after rotation.
+        let (staleStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin],
+            body: ["pairingCode": initialCode]
+        )
+        XCTAssertEqual(staleStatus, 403)
+
+        // 4. Search extension pairs with valid code, persists 0600 extension-origins.json, and passes /v1/ping.
+        let (searchPairStatus, searchPairJSON) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin],
+            body: ["pairingCode": rotatedCode]
+        )
+        XCTAssertEqual(searchPairStatus, 200)
+        let searchToken = try XCTUnwrap(searchPairJSON["token"] as? String)
+        XCTAssertTrue(f.authStore.isTrustedExtensionOrigin(searchOrigin))
+
+        var st = Darwin.stat()
+        XCTAssertEqual(stat(f.authStore.extensionOriginsURL.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        let (searchPingStatus, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin, "Authorization": "Bearer \(searchToken)"]
+        )
+        XCTAssertEqual(searchPingStatus, 200)
+
+        // Stray unpaired extension origin is still rejected even with a valid token.
+        let (strayPingStatus, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": strayValidOrigin, "Authorization": "Bearer \(searchToken)"]
+        )
+        XCTAssertEqual(strayPingStatus, 403)
+
+        // 5. Safari Web Extension pairs and normalizes uppercase UUID host.
+        let safariCode = f.authStore.currentPairingCode()
+        let (safariPairStatus, safariPairJSON) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": safariOriginUpper],
+            body: ["pairingCode": safariCode]
+        )
+        XCTAssertEqual(safariPairStatus, 200)
+        let safariToken = try XCTUnwrap(safariPairJSON["token"] as? String)
+        XCTAssertTrue(f.authStore.isTrustedExtensionOrigin(safariOriginLower))
+
+        let (safariPingStatus, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": safariOriginLower, "Authorization": "Bearer \(safariToken)"]
+        )
+        XCTAssertEqual(safariPingStatus, 200)
+
+        // 6. Persistence across BridgeAuthStore reload + new LocalServer instance.
+        f.server.stop()
+        let reloadedAuth = BridgeAuthStore(supportDirectory: f.support)
+        XCTAssertTrue(reloadedAuth.isTrustedExtensionOrigin(searchOrigin))
+        XCTAssertTrue(reloadedAuth.isTrustedExtensionOrigin(safariOriginUpper))
+        let reloadedHandler = ExtensionAPI.handler(
+            for: f.manager,
+            authStore: reloadedAuth,
+            watchedRoots: { [f.downloads] },
+            mediaEnabled: { false },
+            onRequest: { _ in }
+        )
+        let reloadedServer = LocalServer(port: 0, authStore: reloadedAuth, handler: reloadedHandler)
+        let reloadedPort = try await reloadedServer.startAndWait()
+        defer { reloadedServer.stop() }
+
+        let (persistedSearchPing, _) = try await sendHTTP(
+            method: "GET",
+            port: reloadedPort,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin, "Authorization": "Bearer \(searchToken)"]
+        )
+        XCTAssertEqual(persistedSearchPing, 200)
+
+        let (persistedSafariPing, _) = try await sendHTTP(
+            method: "GET",
+            port: reloadedPort,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": safariOriginUpper, "Authorization": "Bearer \(safariToken)"]
+        )
+        XCTAssertEqual(persistedSafariPing, 200)
     }
 
     @MainActor

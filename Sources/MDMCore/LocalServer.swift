@@ -175,7 +175,13 @@ public final class LocalServer: @unchecked Sendable {
 
     func route(_ request: Request) async -> Response {
         let activePort = boundPort != 0 ? boundPort : configuredPort
-        guard Self.isTrusted(request, port: activePort, pinnedExtensionID: pinnedExtensionID) else {
+        let pairedOrigins = authStore?.trustedExtensionOrigins() ?? []
+        guard Self.isTrusted(
+            request,
+            port: activePort,
+            pinnedExtensionID: pinnedExtensionID,
+            pairedOrigins: pairedOrigins
+        ) else {
             return .error("Forbidden", status: 403)
         }
         if let authStore {
@@ -211,11 +217,14 @@ public final class LocalServer: @unchecked Sendable {
     }
 
     /// Rejects CORS preflights (`OPTIONS`), non-loopback `Host` headers (DNS rebinding), missing `X-Stow-Client`,
-    /// and any `Origin` other than the pinned MV3 extension ID.
+    /// any `Origin` on `cli` requests, web origins (`http://`, `https://`, `file://`, `null`), and unpaired
+    /// extension origins on normal routes. Allows `POST /v1/pair` from any syntactically valid
+    /// `chrome-extension://` or `safari-web-extension://` origin when `X-Stow-Client == "extension"`.
     public static func isTrusted(
         _ request: Request,
         port: UInt16 = LocalServer.port,
-        pinnedExtensionID: String = LocalServer.defaultPinnedExtensionID
+        pinnedExtensionID: String = LocalServer.defaultPinnedExtensionID,
+        pairedOrigins: Set<String> = []
     ) -> Bool {
         guard request.method != "OPTIONS",
               let client = request.headers[clientHeaderName]?.lowercased(),
@@ -225,11 +234,71 @@ public final class LocalServer: @unchecked Sendable {
             return false
         }
         if let origin = request.headers["origin"] {
-            guard client == "extension" else { return false }
-            let expectedOrigin = "chrome-extension://\(pinnedExtensionID)".lowercased()
-            return origin.lowercased() == expectedOrigin
+            guard client == "extension",
+                  let normalizedOrigin = normalizedExtensionOrigin(origin) else {
+                return false
+            }
+            let pinnedOrigin = "chrome-extension://\(pinnedExtensionID)".lowercased()
+            if normalizedOrigin == pinnedOrigin || pairedOrigins.contains(normalizedOrigin) {
+                return true
+            }
+            return request.method == "POST" && request.path == "/v1/pair"
         }
         return true
+    }
+
+    /// Validates and normalizes browser extension origins:
+    /// - `chrome-extension://<32 lowercase a-p chars>`
+    /// - `safari-web-extension://<valid host>` (lowercased)
+    public static func normalizedExtensionOrigin(_ rawOrigin: String) -> String? {
+        let trimmed = rawOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("?"),
+              !trimmed.contains("#"),
+              !trimmed.contains("@"),
+              trimmed.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E }),
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              components.user == nil,
+              components.password == nil,
+              components.port == nil,
+              components.query == nil,
+              components.fragment == nil,
+              components.path.isEmpty,
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+
+        switch scheme {
+        case "chrome-extension":
+            guard host.count == 32,
+                  host.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 112 }) else {
+                return nil
+            }
+            return "chrome-extension://\(host)"
+
+        case "safari-web-extension":
+            let normalizedHost = host.lowercased()
+            guard normalizedHost.count <= 253,
+                  !normalizedHost.hasPrefix("."),
+                  !normalizedHost.hasSuffix("."),
+                  !normalizedHost.hasPrefix("-"),
+                  !normalizedHost.hasSuffix("-"),
+                  !normalizedHost.contains(".."),
+                  normalizedHost.unicodeScalars.allSatisfy({ scalar in
+                      (scalar.value >= 97 && scalar.value <= 122) ||
+                      (scalar.value >= 48 && scalar.value <= 57) ||
+                      scalar.value == 45 ||
+                      scalar.value == 46
+                  }) else {
+                return nil
+            }
+            return "safari-web-extension://\(normalizedHost)"
+
+        default:
+            return nil
+        }
     }
 
     public static func bearerToken(from request: Request) -> String? {

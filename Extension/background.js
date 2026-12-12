@@ -21,6 +21,7 @@ async function detectSourceApp() {
   if (/\bArc\b/i.test(ua)) return 'Arc';
   if (/\bDia\b/i.test(ua)) return 'Dia';
   if (/\bBrave\b/i.test(ua)) return 'Brave';
+  if (/\bSearch\b/i.test(ua)) return 'Search';
   return 'Chrome';
 }
 

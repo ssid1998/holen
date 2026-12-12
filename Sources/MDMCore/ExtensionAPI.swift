@@ -199,7 +199,10 @@ public enum ExtensionAPI {
                         return .error("Pairing is not configured", status: 503)
                     }
                     let body = try JSONDecoder().decode(PairRequest.self, from: request.body)
-                    guard let token = authStore.exchangePairingCode(body.pairingCode) else {
+                    guard let token = authStore.exchangePairingCode(
+                        body.pairingCode,
+                        origin: request.headers["origin"]
+                    ) else {
                         return .error("Invalid or expired pairing code", status: 403)
                     }
                     return .json(PairResponse(token: token, mediaEnabled: mediaEnabled()))
