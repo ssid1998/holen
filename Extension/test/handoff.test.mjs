@@ -1,0 +1,465 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+
+const BACKGROUND_PATH = process.env.STOW_BACKGROUND || new URL('../background.js', import.meta.url).pathname;
+const backgroundSource = readFileSync(BACKGROUND_PATH, 'utf8');
+
+/**
+ * Creates an isolated VM harness for Extension/background.js with mocked
+ * chrome.* APIs, fetch, navigator, and synthetic download tracking.
+ */
+function createExtensionHarness({
+  initialStorage = { capture: true, authToken: 'test-token', mediaEnabled: false, sourceAppOverride: 'Auto' },
+  userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+  isBrave = false,
+  cookies = [{ name: 'sid', value: 'abc123', domain: 'example.com', path: '/', secure: true }],
+  storageGetError = null,
+  cancelError = null,
+  openPopupError = null,
+  fetchHandler = null,
+} = {}) {
+  const localStore = new Map(Object.entries(initialStorage));
+  const sessionStore = new Map();
+  const listeners = {
+    onInstalled: [],
+    onMessage: [],
+    onDeterminingFilename: [],
+    contextMenuClicked: [],
+    webRequestHeaders: [],
+    tabUpdated: [],
+    tabRemoved: [],
+  };
+
+  const stowRequests = [];
+  const browserDownloads = new Map(); // id -> { item, state: 'pending' | 'suggested' | 'cancelled' | 'erased' }
+  const openPopupCalls = [];
+  const openedTabs = [];
+  const logs = [];
+
+  const chrome = {
+    runtime: {
+      id: 'mock-extension-id',
+      onInstalled: { addListener: fn => listeners.onInstalled.push(fn) },
+      onMessage: { addListener: fn => listeners.onMessage.push(fn) },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          if (storageGetError) throw storageGetError;
+          if (typeof keys === 'string') {
+            return localStore.has(keys) ? { [keys]: localStore.get(keys) } : {};
+          }
+          const out = {};
+          const list = Array.isArray(keys) ? keys : Object.keys(keys || {});
+          for (const k of list) {
+            if (localStore.has(k)) out[k] = localStore.get(k);
+          }
+          return out;
+        },
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) localStore.set(k, v);
+        },
+        async remove(keys) {
+          for (const k of (Array.isArray(keys) ? keys : [keys])) localStore.delete(k);
+        },
+      },
+      session: {
+        async get(keys) {
+          if (typeof keys === 'string') {
+            return sessionStore.has(keys) ? { [keys]: sessionStore.get(keys) } : {};
+          }
+          const out = {};
+          for (const k of (Array.isArray(keys) ? keys : Object.keys(keys || {}))) {
+            if (sessionStore.has(k)) out[k] = sessionStore.get(k);
+          }
+          return out;
+        },
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) sessionStore.set(k, v);
+        },
+        async remove(keys) {
+          for (const k of (Array.isArray(keys) ? keys : [keys])) sessionStore.delete(k);
+        },
+      },
+    },
+    contextMenus: {
+      async removeAll() {},
+      create() {},
+      onClicked: { addListener: fn => listeners.contextMenuClicked.push(fn) },
+    },
+    downloads: {
+      onDeterminingFilename: { addListener: fn => listeners.onDeterminingFilename.push(fn) },
+      async cancel(id) {
+        if (cancelError) throw cancelError;
+        const entry = browserDownloads.get(id);
+        if (entry) entry.state = 'cancelled';
+      },
+      async erase({ id }) {
+        const entry = browserDownloads.get(id);
+        if (entry) entry.state = 'erased';
+      },
+    },
+    cookies: {
+      async getAll() {
+        return cookies;
+      },
+    },
+    tabs: {
+      async create(opts) {
+        openedTabs.push(opts);
+        return { id: openedTabs.length, ...opts };
+      },
+      onUpdated: { addListener: fn => listeners.tabUpdated.push(fn) },
+      onRemoved: { addListener: fn => listeners.tabRemoved.push(fn) },
+    },
+    action: {
+      async openPopup() {
+        openPopupCalls.push(Date.now());
+        if (openPopupError) throw openPopupError;
+      },
+    },
+    webRequest: {
+      onHeadersReceived: { addListener: fn => listeners.webRequestHeaders.push(fn) },
+    },
+  };
+
+  async function defaultFetch(url, init = {}) {
+    const parsed = new URL(url);
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    const entry = { method: init.method || 'GET', path: parsed.pathname, headers: init.headers || {}, body };
+    stowRequests.push(entry);
+
+    if (fetchHandler) {
+      return fetchHandler(entry, init);
+    }
+    if (parsed.pathname === '/v1/ping') {
+      return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: true }; } };
+    }
+    if (parsed.pathname === '/v1/download') {
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    }
+    return { ok: false, status: 404, async json() { return { error: 'Not found' }; } };
+  }
+
+  const context = vm.createContext({
+    chrome,
+    fetch: defaultFetch,
+    navigator: {
+      userAgent,
+      brave: isBrave ? { isBrave: async () => true } : undefined,
+    },
+    URL,
+    AbortSignal,
+    console: {
+      info: (...args) => logs.push(['info', ...args]),
+      warn: (...args) => logs.push(['warn', ...args]),
+      error: (...args) => logs.push(['error', ...args]),
+      log: (...args) => logs.push(['log', ...args]),
+    },
+    Promise,
+    Object,
+    String,
+    Boolean,
+    Number,
+    setTimeout,
+    clearTimeout,
+  });
+
+  vm.runInContext(backgroundSource, context, { filename: BACKGROUND_PATH });
+
+  async function triggerDownload(item, { waitMs = 30 } = {}) {
+    assert.equal(listeners.onDeterminingFilename.length, 1, 'Expected one onDeterminingFilename listener');
+    const state = { item, state: 'pending', suggestCalls: 0 };
+    browserDownloads.set(item.id, state);
+
+    let settledResolve;
+    const settled = new Promise(r => { settledResolve = r; });
+
+    const suggest = () => {
+      state.suggestCalls += 1;
+      state.state = 'suggested';
+      settledResolve('suggested');
+    };
+
+    const ret = listeners.onDeterminingFilename[0](item, suggest);
+    assert.equal(ret, true, 'onDeterminingFilename must return true for async suggest');
+
+    // Wait briefly for async handOff + cancel/erase or suggest to complete
+    await Promise.race([
+      settled,
+      new Promise(r => setTimeout(r, waitMs)),
+    ]);
+    // Extra microtask flush for cancel().then(erase)
+    await new Promise(r => setTimeout(r, 10));
+    return state;
+  }
+
+  async function sendRuntimeMessage(message, senderId = 'mock-extension-id') {
+    assert.equal(listeners.onMessage.length, 1);
+    return new Promise((resolve, reject) => {
+      let responded = false;
+      const ret = listeners.onMessage[0](message, { id: senderId, tab: { id: 1 } }, res => {
+        responded = true;
+        resolve(res);
+      });
+      if (!ret) {
+        reject(new Error('Listener did not return true (ignored message)'));
+      }
+      setTimeout(() => {
+        if (!responded) reject(new Error('Timed out waiting for runtime.onMessage response'));
+      }, 3000);
+    });
+  }
+
+  return {
+    localStore,
+    stowRequests,
+    browserDownloads,
+    openPopupCalls,
+    logs,
+    listeners,
+    triggerDownload,
+    sendRuntimeMessage,
+  };
+}
+
+test('Accepted handoff: forwards metadata, cancels and erases browser download without calling suggest', async () => {
+  const h = createExtensionHarness();
+  const state = await h.triggerDownload({
+    id: 101,
+    url: 'https://cdn.example.com/files/archive.zip',
+    finalUrl: 'https://cdn.example.com/v2/archive.zip',
+    filename: '/Users/mock/Downloads/archive.zip',
+    referrer: 'https://example.com/downloads',
+    mime: 'application/zip',
+  });
+
+  assert.equal(state.suggestCalls, 0, 'suggest() should not be called when Stow accepts');
+  assert.equal(state.state, 'erased', 'Browser download should be cancelled and erased');
+
+  const downloads = h.stowRequests.filter(r => r.path === '/v1/download');
+  assert.equal(downloads.length, 1, 'Exactly one /v1/download request expected');
+  assert.equal(downloads[0].headers['X-Stow-Client'], 'extension');
+  assert.equal(downloads[0].headers.Authorization, 'Bearer test-token');
+  assert.equal(downloads[0].body.url, 'https://cdn.example.com/v2/archive.zip');
+  assert.equal(downloads[0].body.fileName, 'archive.zip');
+  assert.equal(downloads[0].body.referrer, 'https://example.com/downloads');
+  assert.equal(downloads[0].body.mime, 'application/zip');
+  assert.equal(downloads[0].body.sourceApp, 'Chrome');
+  assert.equal(downloads[0].body.cookies, 'sid=abc123');
+});
+
+test('Denied handoff (401 unpaired, 422 verify rejected, 500 error): calls suggest() and keeps browser download', async () => {
+  for (const status of [401, 422, 500]) {
+    const h = createExtensionHarness({
+      fetchHandler: async entry => {
+        if (entry.path === '/v1/ping') {
+          return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: false }; } };
+        }
+        return { ok: false, status, async json() { return { error: `Denied ${status}` }; } };
+      },
+    });
+
+    const state = await h.triggerDownload({
+      id: 200 + status,
+      url: `https://example.com/file-${status}.dmg`,
+      filename: `file-${status}.dmg`,
+      referrer: 'https://example.com/',
+      mime: 'application/x-apple-diskimage',
+    });
+
+    assert.equal(state.suggestCalls, 1, `status ${status}: suggest() must be called so download is not lost`);
+    assert.equal(state.state, 'suggested', `status ${status}: browser download must remain active`);
+  }
+});
+
+test('Offline & unpaired handling: network error, timeout, and missing token all fall back to suggest()', async () => {
+  // 1. Network error (Stow not running)
+  const hOffline = createExtensionHarness({
+    fetchHandler: async () => { throw new TypeError('fetch failed: ECONNREFUSED'); },
+  });
+  const s1 = await hOffline.triggerDownload({
+    id: 301,
+    url: 'https://example.com/offline.pdf',
+    filename: 'offline.pdf',
+    mime: 'application/pdf',
+  });
+  assert.equal(s1.suggestCalls, 1);
+  assert.equal(s1.state, 'suggested');
+
+  // 2. Timeout / AbortError
+  const hTimeout = createExtensionHarness({
+    fetchHandler: async () => {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    },
+  });
+  const s2 = await hTimeout.triggerDownload({
+    id: 302,
+    url: 'https://example.com/slow.pdf',
+    filename: 'slow.pdf',
+    mime: 'application/pdf',
+  });
+  assert.equal(s2.suggestCalls, 1);
+  assert.equal(s2.state, 'suggested');
+
+  // 3. Missing authToken (unpaired)
+  const hUnpaired = createExtensionHarness({
+    initialStorage: { capture: true, authToken: '' },
+  });
+  const s3 = await hUnpaired.triggerDownload({
+    id: 303,
+    url: 'https://example.com/unpaired.pdf',
+    filename: 'unpaired.pdf',
+    mime: 'application/pdf',
+  });
+  assert.equal(s3.suggestCalls, 1);
+  assert.equal(s3.state, 'suggested');
+  assert.equal(hUnpaired.stowRequests.length, 0, 'Should not hit network when authToken is empty');
+});
+
+test('Capture disabled and non-HTTP URLs bypass Stow and call suggest()', async () => {
+  const hDisabled = createExtensionHarness({
+    initialStorage: { capture: false, authToken: 'test-token' },
+  });
+  const s1 = await hDisabled.triggerDownload({
+    id: 401,
+    url: 'https://example.com/doc.pdf',
+    filename: 'doc.pdf',
+  });
+  assert.equal(s1.suggestCalls, 1);
+  assert.equal(hDisabled.stowRequests.length, 0);
+
+  const hBlob = createExtensionHarness();
+  const s2 = await hBlob.triggerDownload({
+    id: 402,
+    url: 'blob:https://example.com/1234-5678',
+    filename: 'export.csv',
+  });
+  assert.equal(s2.suggestCalls, 1);
+  assert.equal(hBlob.stowRequests.length, 0);
+});
+
+test('Duplicate handling: concurrent onDeterminingFilename for same item.id should not send duplicate /v1/download', async () => {
+  const h = createExtensionHarness({
+    fetchHandler: async entry => {
+      await new Promise(r => setTimeout(r, 15));
+      if (entry.path === '/v1/ping') return { ok: true, status: 200, async json() { return { mediaEnabled: false }; } };
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    },
+  });
+
+  const item = {
+    id: 501,
+    url: 'https://example.com/dup.zip',
+    filename: 'dup.zip',
+    mime: 'application/zip',
+  };
+
+  await Promise.all([
+    h.triggerDownload(item, { waitMs: 60 }),
+    h.triggerDownload(item, { waitMs: 60 }),
+  ]);
+
+  const dlCalls = h.stowRequests.filter(r => r.path === '/v1/download');
+  assert.equal(dlCalls.length, 1, `Expected 1 /v1/download for duplicate item.id, got ${dlCalls.length}`);
+});
+
+test('Lost/hung download guard: storage.local.get rejection must still call suggest() without hanging', async () => {
+  const h = createExtensionHarness({
+    storageGetError: new Error('Simulated storage corruption'),
+  });
+
+  const state = await h.triggerDownload({
+    id: 601,
+    url: 'https://example.com/hang.zip',
+    filename: 'hang.zip',
+  }, { waitMs: 40 });
+
+  assert.equal(state.suggestCalls, 1, 'suggest() must be called even if storage.local.get rejects');
+  assert.equal(state.state, 'suggested', 'Download must not remain hung in pending state');
+});
+
+test('Missing item.filename still hands off using URL pathname instead of dropping to browser', async () => {
+  const h = createExtensionHarness();
+  const state = await h.triggerDownload({
+    id: 602,
+    url: 'https://example.com/no-name.bin',
+    mime: 'application/octet-stream',
+  });
+
+  assert.equal(h.stowRequests.filter(r => r.path === '/v1/download').length, 1, 'Expected handoff using URL filename fallback');
+  assert.equal(state.state, 'erased');
+});
+
+test('Context menu & runtime messages: pair, auth rejection, offline openPopup, and external sender rejection', async () => {
+  const h = createExtensionHarness({
+    initialStorage: { capture: true, authToken: '' },
+    fetchHandler: async entry => {
+      if (entry.path === '/v1/pair') {
+        return { ok: true, status: 200, async json() { return { token: 'paired-xyz', mediaEnabled: true }; } };
+      }
+      if (entry.path === '/v1/ping') {
+        return { ok: true, status: 200, async json() { return { mediaEnabled: true }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    },
+  });
+
+  // External sender must be ignored
+  await assert.rejects(
+    () => h.sendRuntimeMessage({ type: 'ping' }, 'evil-extension-id'),
+    /Listener did not return true/,
+  );
+
+  // Pair succeeds and persists token + mediaEnabled
+  const pairRes = await h.sendRuntimeMessage({ type: 'pair', pairingCode: '123456' });
+  assert.equal(pairRes.ok, true);
+  assert.equal(h.localStore.get('authToken'), 'paired-xyz');
+  assert.equal(h.localStore.get('mediaEnabled'), true);
+
+  // Context menu click with valid token sends /v1/download
+  await h.listeners.contextMenuClicked[0](
+    { menuItemId: 'stow-download', linkUrl: 'https://example.com/ctx.tar.gz', pageUrl: 'https://example.com/' },
+    { url: 'https://example.com/' },
+  );
+  assert.equal(h.stowRequests.filter(r => r.path === '/v1/download').length, 1);
+  assert.equal(h.openPopupCalls.length, 0);
+
+  // Context menu click when Stow is offline opens popup
+  const hOffline = createExtensionHarness({
+    fetchHandler: async () => { throw new TypeError('ECONNREFUSED'); },
+  });
+  await hOffline.listeners.contextMenuClicked[0](
+    { menuItemId: 'stow-download', linkUrl: 'https://example.com/ctx-offline.tar.gz', pageUrl: 'https://example.com/' },
+    { url: 'https://example.com/' },
+  );
+  assert.equal(hOffline.openPopupCalls.length, 1);
+});
+
+test('Browser cancellation failure returns control to the browser', async () => {
+  const h = createExtensionHarness({cancelError: new Error('Already completed')});
+  const result = await h.triggerDownload({id: 1003, url: 'https://example.invalid/sample.txt'});
+  assert.equal(result.suggestCalls, 1);
+});
+
+if (process.env.STOW_TEST_PORT) {
+  test('Pair and capture via the live Swift server', async () => {
+    const port = Number(process.env.STOW_TEST_PORT);
+    const h = createExtensionHarness({
+      initialStorage: {capture:true}, cookies: [],
+      fetchHandler: (req, init) => fetch('http://127.0.0.1:' + port + req.path, {
+        ...init, headers: {...init.headers, Origin: process.env.STOW_TEST_ORIGIN}
+      })
+    });
+    const paired = await h.sendRuntimeMessage({type:'pair', pairingCode: readFileSync(0,'utf8').trim()});
+    assert.equal(paired.ok, true, 'Pairing failed');
+    const result = await h.triggerDownload({id:901, url:process.env.STOW_TEST_URL,
+      mime:'application/octet-stream'}, {waitMs:3000});
+    assert.equal(result.state, 'erased');
+    assert.equal(h.stowRequests.filter(req => req.path === '/v1/download').length,1);
+  });
+}

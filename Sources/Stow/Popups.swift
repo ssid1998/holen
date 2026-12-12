@@ -55,7 +55,7 @@ final class Popups {
     func showProgress(_ id: UUID) {
         let key = "progress-\(id.uuidString)"
         if let window = windows[key] { return focus(window) }
-        present(key: key, title: "Stow", resizable: false) {
+        present(key: key, title: "Holen", resizable: false) {
             DownloadProgressView(id: id) { [weak self] title in
                 self?.windows[key]?.title = title
             } close: { [weak self] in

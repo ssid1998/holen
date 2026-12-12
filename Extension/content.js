@@ -114,14 +114,14 @@
       return button;
     }
     async function handoff(message, token) {
-      status('Sending to Stow…', true);
+      status('Sending to Holen…', true);
       try {
         const result = await send(message);
         if (generation !== token) return;
         if (!result.ok) { status(result.error); return; }
         close();
       } catch {
-        if (generation === token) status('Reload this page to reconnect to Stow');
+        if (generation === token) status('Reload this page to reconnect to Holen');
       }
     }
     async function showSniffed(error, token) {
@@ -176,27 +176,27 @@
           mediaEnabled = false;
           close();
         } else if (result.code === 'unpaired') {
-          status('Pair this extension in the Stow toolbar popup first.');
+          status('Pair this extension in the Holen toolbar popup first.');
         } else if (result.code === 'unreachable') {
-          status("Stow isn't running");
-          row('Open Stow', '', async () => {
+          status("Holen isn't running");
+          row('Open Holen', '', async () => {
             const opening = await send({ type: 'open' });
             if (token !== generation) return;
             if (!opening.ok) { status(opening.error); return; }
-            status('Waiting for Stow…', true);
+            status('Waiting for Holen…', true);
             for (let attempt = 0; attempt < 6 && token === generation; attempt++) {
               await new Promise(resolve => setTimeout(resolve, 1000));
               if (token !== generation) return;
               const ping = await send({ type: 'ping' });
               if (ping.ok) { await probe(token); return; }
             }
-            if (token === generation) status("Stow isn't running. Open Stow and try again.");
+            if (token === generation) status("Holen isn't running. Open Holen and try again.");
           });
         } else {
           await showSniffed(result.error, token);
         }
       } catch {
-        if (generation === token) status('Reload this page to reconnect to Stow');
+        if (generation === token) status('Reload this page to reconnect to Holen');
       }
       update();
     }

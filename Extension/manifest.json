@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Stow",
+  "name": "Holen",
   "version": "1.0.0",
-  "description": "Send downloads and media to Stow for macOS.",
+  "description": "Send downloads and media to Holen for macOS.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnSRFPjUgpczyMg9KCl/vtYAyc/RmZ/lxr6Ux4WeyaTvLI5KhZK9Vf4dAdwHWX7IZdLYin9yB6USH86fao+padTe/aS8g+Sq3MKlnqUriAxR/vAsS6Jbo17O5X/GcU4CZuFCYjOItoL1Mxp6c2HMG+F7FzM95XsJidGVNqo5+nNAA63mqXJEPy/oufpg6N7jX7wXK/tmQAbFb6yIgMNG3uihro/iocHAmUgwZgA0WuEnvSaSjRsfBtpsn4YAPvk/zpH86hmTyA7Ar7jHfOfbzJFTzOJ0TYXX2tzr7Jxd3OXxIQCeVIzlt/Y1x6qOpI8IpuOUB1pN/PxXdhabqx2iZJwIDAQAB",
   "permissions": [
     "downloads",
@@ -34,7 +34,7 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Stow"
+    "default_title": "Holen"
   },
   "icons": {
     "16": "icons/16.png",

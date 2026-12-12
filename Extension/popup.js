@@ -30,12 +30,12 @@ async function refresh() {
       pairSection.hidden = false;
       return false;
     }
-    status.textContent = "Stow isn't running";
+    status.textContent = "Holen isn't running";
     openBtn.hidden = false;
     pairSection.hidden = true;
     return false;
   } catch {
-    status.textContent = "Stow isn't running";
+    status.textContent = "Holen isn't running";
     openBtn.hidden = false;
     pairSection.hidden = true;
     return false;
@@ -58,7 +58,7 @@ pairBtn.addEventListener('click', async () => {
       pairError.hidden = false;
     }
   } catch {
-    pairError.textContent = 'Could not reach Stow';
+    pairError.textContent = 'Could not reach Holen';
     pairError.hidden = false;
   }
   pairBtn.disabled = false;

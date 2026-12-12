@@ -8,6 +8,11 @@ import Network
 public final class SecureDNSProxy: @unchecked Sendable {
     public static let shared = SecureDNSProxy()
     public static let enabledKey = "useSecureDNS"
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
 
     private let queue = DispatchQueue(label: "mdm.secure-dns")
     private var listener: NWListener?
@@ -18,7 +23,7 @@ public final class SecureDNSProxy: @unchecked Sendable {
 
     /// The proxy's port while it runs and the user has secure DNS on.
     public var activePort: UInt16? {
-        UserDefaults.standard.bool(forKey: Self.enabledKey) ? queue.sync { _port } : nil
+        defaults.bool(forKey: Self.enabledKey) ? queue.sync { _port } : nil
     }
 
     public func ensureStarted() throws {

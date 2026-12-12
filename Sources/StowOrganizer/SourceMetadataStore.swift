@@ -179,7 +179,7 @@ public actor SourceMetadataStore {
     /// Reads xattrs directly from disk (works even when Spotlight indexing is disabled)
     /// and resolves `sourceApp` per AD-19 without ever guessing `Terminal`.
     @discardableResult
-    public func captureFromDisk(url: URL, openPIDs: [pid_t]? = nil) -> SourceMetadata {
+    public func captureFromDisk(url: URL, openPIDs: [pid_t]? = nil, persist: Bool = true) -> SourceMetadata {
         let key = Self.canonicalPath(url)
         let stored = byPath[key]
         let diskWhereFroms = ExtendedAttributes.whereFromURLs(at: url)
@@ -218,7 +218,7 @@ public actor SourceMetadataStore {
             capturedAt: stored?.capturedAt ?? Date()
         )
 
-        if resolved.sourceApp != nil || !resolved.sourceURLs.isEmpty || resolved.tag != nil {
+        if persist && (resolved.sourceApp != nil || !resolved.sourceURLs.isEmpty || resolved.tag != nil) {
             byPath[key] = resolved
             save()
         }

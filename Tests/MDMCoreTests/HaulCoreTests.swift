@@ -218,25 +218,19 @@ final class SecureDNSProxyTests: XCTestCase {
     }
 
     func testSecureDNSIsOffByDefault() {
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: SecureDNSProxy.enabledKey)
-        defer {
-            if let previous { defaults.set(previous, forKey: SecureDNSProxy.enabledKey) }
-            else { defaults.removeObject(forKey: SecureDNSProxy.enabledKey) }
-        }
-        defaults.removeObject(forKey: SecureDNSProxy.enabledKey)
-        XCTAssertNil(SecureDNSProxy.shared.activePort)
+        let suite = "stow.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(defaults.bool(forKey: SecureDNSProxy.enabledKey))
+        XCTAssertNil(SecureDNSProxy(defaults: defaults).activePort)
     }
 
     func testDownloadsByteExactThroughTheRelay() async throws {
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: SecureDNSProxy.enabledKey)
+        let suite = "stow.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
         defaults.set(true, forKey: SecureDNSProxy.enabledKey)
-        defer {
-            if let previous { defaults.set(previous, forKey: SecureDNSProxy.enabledKey) }
-            else { defaults.removeObject(forKey: SecureDNSProxy.enabledKey) }
-        }
-        let proxy = SecureDNSProxy.shared
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let proxy = SecureDNSProxy(defaults: defaults)
         if proxy.activePort == nil { try proxy.ensureStarted() }
         let server = try RangeServer(size: 5_000_000, chunkDelay: 0.001)
         defer { server.stop() }
@@ -247,7 +241,7 @@ final class SecureDNSProxyTests: XCTestCase {
         let before = proxy.tunnelsOpened
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let outcome = await withCheckedContinuation { continuation in
-            PartTransfer(part: Part(url: components.url!), fileURL: file, maxConnections: 8) { continuation.resume(returning: $0) }.start()
+            PartTransfer(part: Part(url: components.url!), fileURL: file, maxConnections: 8, proxy: proxy) { continuation.resume(returning: $0) }.start()
         }
         guard case .completed = outcome else { return XCTFail("\(outcome)") }
         XCTAssertEqual(try Data(contentsOf: file), server.payload)
@@ -397,6 +391,8 @@ final class LocalServerTests: XCTestCase {
 
     func testParseWaitsForFullBody() {
         let head = "POST /v1/download HTTP/1.1\r\nX-Stow-Client: extension\r\nContent-Length: 4\r\n\r\n"
+        XCTAssertNil(LocalServer.parse(Data("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n".utf8)))
+        XCTAssertNil(LocalServer.parse(Data("POST / HTTP/1.1\r\nContent-Length: invalid\r\n\r\n".utf8)))
         XCTAssertNil(LocalServer.parse(Data((head + "ab").utf8)))
         let request = LocalServer.parse(Data((head + "abcd").utf8))
         XCTAssertEqual(request?.headers[LocalServer.clientHeaderName], "extension")
@@ -422,14 +418,10 @@ final class MuxerTests: XCTestCase {
 
 final class MediaSecurityTests: XCTestCase {
     func testMediaToggleIsOffByDefault() {
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: MediaResolver.enabledKey)
-        defer {
-            if let previous { defaults.set(previous, forKey: MediaResolver.enabledKey) }
-            else { defaults.removeObject(forKey: MediaResolver.enabledKey) }
-        }
-        defaults.removeObject(forKey: MediaResolver.enabledKey)
-        XCTAssertFalse(MediaResolver.isEnabled)
+        let suite = "stow.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(MediaResolver.isEnabled(defaults: defaults))
     }
 
     func testParsesSHA256FromChecksumsFile() {
@@ -764,6 +756,10 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
         XCTAssertEqual(pairStatus, 200)
         let extToken = try XCTUnwrap(pairJSON["token"] as? String)
         XCTAssertEqual(pairJSON["mediaEnabled"] as? Bool, false)
+        XCTAssertTrue(f.authStore.isValidBearerToken(extToken, clientType: "extension"))
+        XCTAssertFalse(f.authStore.isValidBearerToken(extToken, clientType: "cli"))
+        XCTAssertFalse(f.authStore.isValidBearerToken(f.authStore.currentAPIToken(), clientType: "extension"))
+        XCTAssertFalse(f.authStore.isValidBearerToken(extToken, clientType: nil))
 
         let (replayStatus, _) = try await sendHTTP(
             method: "POST",

@@ -6,6 +6,8 @@ public enum MoverError: LocalizedError, Equatable {
     case destinationNotDirectory(URL)
     case crossVolumeUnsupported
     case tooManyCollisions(URL)
+    case sourceChanged(String)
+    case destinationChanged(String)
     case renameFailed(code: Int32, message: String)
 
     public var errorDescription: String? {
@@ -14,6 +16,8 @@ public enum MoverError: LocalizedError, Equatable {
         case .destinationNotDirectory(let url): "Destination exists and is not a folder: \(url.lastPathComponent)"
         case .crossVolumeUnsupported: "Cannot move across volumes in v1"
         case .tooManyCollisions(let url): "Too many filename collisions for \(url.lastPathComponent)"
+        case .sourceChanged(let detail): "Source changed during move: \(detail)"
+        case .destinationChanged(let detail): "Destination folder changed during move: \(detail)"
         case .renameFailed(let code, let message): "Move failed (\(code)): \(message)"
         }
     }
@@ -32,7 +36,7 @@ public enum RestoreError: LocalizedError, Equatable {
         case .entryNotFound: "Undo entry not found"
         case .entryNotRestorable(let status): "Entry cannot be restored (status: \(status.rawValue))"
         case .destinationMissing(let path): "File is no longer at \(path)"
-        case .fileModifiedOrReplaced(let path): "File at \(path) was modified or replaced since Stow moved it"
+        case .fileModifiedOrReplaced(let path): "File at \(path) was modified or replaced since Holen moved it"
         case .tooManyCollisions: "Too many filename collisions while restoring"
         case .renameFailed(let code, let message): "Restore failed (\(code)): \(message)"
         }
@@ -66,8 +70,24 @@ public actor ExclusiveMover {
     public let safetyGate: SafetyGate?
     public let recentStore: RecentDownloadsHardlinkStore?
 
-    private var approvedExistingFolders: Set<String> = []
+    struct FolderIdentity: Codable, Equatable, Sendable {
+        let volumeID: UInt64
+        let inode: UInt64
+    }
+    private var approvedExistingFolders: [String: FolderIdentity] = [:]
+    private let approvalsURL: URL
     private let maxCollisionAttempts = 1000
+    // Test seam for simulating a writer immediately after the atomic rename.
+    private var afterMoveRename: (@Sendable (URL, URL) -> Void)?
+    private var beforeMoveRename: (@Sendable (URL) -> Void)?
+
+    func setAfterMoveRenameForTesting(_ hook: @escaping @Sendable (URL, URL) -> Void) {
+        afterMoveRename = hook
+    }
+
+    func setBeforeMoveRenameForTesting(_ hook: @escaping @Sendable (URL) -> Void) {
+        beforeMoveRename = hook
+    }
 
     public init(
         journal: UndoJournal,
@@ -78,15 +98,48 @@ public actor ExclusiveMover {
         self.journal = journal
         self.safetyGate = safetyGate
         self.recentStore = recentStore
-        self.approvedExistingFolders = Set(approvedExistingFolders.map { Self.canonicalFolderPath($0) })
+        let url = journal.fileURL.deletingLastPathComponent().appendingPathComponent("approved-folders.json")
+        self.approvalsURL = url
+        self.approvedExistingFolders = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: FolderIdentity].self, from: $0) } ?? [:]
+        for folder in approvedExistingFolders {
+            if let identity = Self.folderIdentity(folder) {
+                self.approvedExistingFolders[Self.canonicalFolderPath(folder)] = identity
+            }
+        }
     }
 
-    public func approveExistingFolder(_ folderURL: URL) {
-        approvedExistingFolders.insert(Self.canonicalFolderPath(folderURL))
+    /// Persists approval for this specific folder identity; failed writes grant no approval.
+    @discardableResult
+    public func approveExistingFolder(_ folderURL: URL) -> Bool {
+        guard let identity = Self.folderIdentity(folderURL) else { return false }
+        return persistApproval(folderURL, identity)
+    }
+
+    func approvePreviewFolder(_ folder: URL, identity: FolderIdentity) {
+        guard Self.folderIdentity(folder) == identity else { return }
+        _ = persistApproval(folder, identity)
+    }
+
+    private func persistApproval(_ folderURL: URL, _ identity: FolderIdentity) -> Bool {
+        var updated = approvedExistingFolders
+        updated[Self.canonicalFolderPath(folderURL)] = identity
+        do {
+            try FileManager.default.createDirectory(at: approvalsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(updated).write(to: approvalsURL, options: .atomic)
+            approvedExistingFolders = updated
+            return true
+        } catch { return false }
     }
 
     public func isExistingFolderApproved(_ folderURL: URL) -> Bool {
-        approvedExistingFolders.contains(Self.canonicalFolderPath(folderURL))
+        guard let current = Self.folderIdentity(folderURL) else { return false }
+        return approvedExistingFolders[Self.canonicalFolderPath(folderURL)] == current
+    }
+
+    static func folderIdentity(_ url: URL) -> FolderIdentity? {
+        guard let (fingerprint, stat) = try? FileFingerprint.inspect(url),
+              (stat.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        return FolderIdentity(volumeID: fingerprint.volumeID, inode: fingerprint.inode)
     }
 
     /// Moves `sourceURL` into `destinationDirectory` exclusively without ever overwriting existing files.
@@ -97,31 +150,76 @@ public actor ExclusiveMover {
         batchID: UUID = UUID(),
         reason: String,
         sourceApp: String? = nil,
-        tag: String? = nil
+        tag: String? = nil,
+        expectedFingerprint: FileFingerprint? = nil
     ) async throws -> MoveOutcome {
         let (sourceFP, sourceStat) = try FileFingerprint.inspect(sourceURL)
         guard (sourceStat.st_mode & S_IFMT) == S_IFREG else {
             throw MoverError.sourceNotRegularFile
         }
-
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: destinationDirectory.path, isDirectory: &isDir) {
-            guard isDir.boolValue else {
-                throw MoverError.destinationNotDirectory(destinationDirectory)
-            }
-            let isManaged = ExtendedAttributes.isManagedFolder(destinationDirectory)
-            let isApproved = approvedExistingFolders.contains(Self.canonicalFolderPath(destinationDirectory))
-            if !isManaged && !isApproved {
-                return .requiresFolderApproval(folder: destinationDirectory)
-            }
-        } else {
-            try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
-            try ExtendedAttributes.markManagedFolder(destinationDirectory)
+        if let expectedFingerprint, sourceFP != expectedFingerprint {
+            throw MoverError.sourceChanged("left at \(sourceURL.path)")
         }
 
-        let (destDirFP, _) = try FileFingerprint.inspect(destinationDirectory)
-        guard sourceFP.volumeID == destDirFP.volumeID else {
+        // An unreadable undo journal must stop the operation before creating folders.
+        _ = try await journal.entries()
+        let root = sourceURL.deletingLastPathComponent()
+        let name = destinationDirectory.lastPathComponent
+        guard destinationDirectory.isFileURL, sourceURL.isFileURL,
+              !name.hasPrefix("."), !name.utf8.contains(0),
+              Layer1Classifier.sanitizeFolderName(name) == name,
+              Self.canonicalFolderPath(destinationDirectory.deletingLastPathComponent()) == Self.canonicalFolderPath(root),
+              let rootIdentity = Self.folderIdentity(root) else {
+            throw MoverError.destinationNotDirectory(destinationDirectory)
+        }
+        let rootFD = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard rootFD >= 0 else { throw MoverError.destinationChanged(root.path) }
+        defer { close(rootFD) }
+        var rootStat = Darwin.stat()
+        guard fstat(rootFD, &rootStat) == 0,
+              FolderIdentity(volumeID: UInt64(rootStat.st_dev), inode: UInt64(rootStat.st_ino)) == rootIdentity else {
+            throw MoverError.destinationChanged(root.path)
+        }
+
+        // Publish a new folder exclusively while retaining its open handle.
+        // A competing folder must never inherit our approval or marker.
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+        var fd = openat(rootFD, name, flags)
+        var created = false
+        if fd < 0 && errno == ENOENT {
+            let staging = ".stow-" + UUID().uuidString
+            guard mkdirat(rootFD, staging, 0o700) == 0 else { throw MoverError.destinationChanged(name) }
+            fd = openat(rootFD, staging, flags)
+            guard fd >= 0 else { throw MoverError.destinationChanged(name) }
+            if renameatx_np(rootFD, staging, rootFD, name, UInt32(RENAME_EXCL)) == 0 {
+                created = true
+            } else {
+                let code = errno
+                close(fd)
+                _ = unlinkat(rootFD, staging, AT_REMOVEDIR)
+                guard code == EEXIST else { throw MoverError.destinationChanged(name) }
+                fd = openat(rootFD, name, flags)
+            }
+        }
+        let destinationFD = fd
+        guard destinationFD >= 0 else { throw MoverError.destinationNotDirectory(destinationDirectory) }
+        defer { close(destinationFD) }
+        var st = Darwin.stat()
+        guard fstat(destinationFD, &st) == 0 else { throw MoverError.destinationChanged(name) }
+        let destinationIdentity = FolderIdentity(volumeID: UInt64(st.st_dev), inode: UInt64(st.st_ino))
+        guard Self.folderIdentity(root) == rootIdentity,
+              Self.folderIdentity(destinationDirectory) == destinationIdentity else {
+            throw MoverError.destinationChanged(name)
+        }
+        if created {
+            _ = fsetxattr(destinationFD, ExtendedAttributes.managedFolderKey, "1", 1, 0, 0)
+            guard persistApproval(destinationDirectory, destinationIdentity) else {
+                throw MoverError.destinationChanged("Could not save folder identity")
+            }
+        } else if approvedExistingFolders[Self.canonicalFolderPath(destinationDirectory)] != destinationIdentity {
+            return .requiresFolderApproval(folder: destinationDirectory)
+        }
+        guard sourceFP.volumeID == destinationIdentity.volumeID else {
             throw MoverError.crossVolumeUnsupported
         }
 
@@ -137,12 +235,34 @@ public actor ExclusiveMover {
             tag: tag
         )
 
+        beforeMoveRename?(destinationDirectory)
+
         var lastErrorCode: Int32 = 0
         for attempt in 1...maxCollisionAttempts {
             let candidateName = Self.candidateFileName(baseName: desiredName, attempt: attempt)
             let candidateURL = destinationDirectory.appendingPathComponent(candidateName)
-            let rc = renameatx_np(AT_FDCWD, sourceURL.path, AT_FDCWD, candidateURL.path, UInt32(RENAME_EXCL))
+            guard Self.folderIdentity(root) == rootIdentity, Self.folderIdentity(destinationDirectory) == destinationIdentity else {
+                try? await journal.recordFailed(id: entryID, error: "Destination folder changed before move")
+                throw MoverError.destinationChanged("file left at \(sourceURL.path)")
+            }
+            guard (try? FileFingerprint.inspect(sourceURL).fingerprint) == sourceFP else {
+                try? await journal.recordFailed(id: entryID, error: "Source changed before move")
+                throw MoverError.sourceChanged("left at \(sourceURL.path)")
+            }
+            let rc = renameatx_np(rootFD, desiredName, destinationFD, candidateName, UInt32(RENAME_EXCL))
             if rc == 0 {
+                afterMoveRename?(sourceURL, candidateURL)
+                let folderUnchanged = Self.folderIdentity(destinationDirectory) == destinationIdentity
+                guard folderUnchanged, (try? FileFingerprint.inspect(candidateURL).fingerprint) == sourceFP else {
+                    let returned = renameatx_np(destinationFD, candidateName, rootFD, desiredName, UInt32(RENAME_EXCL)) == 0
+                    var directoryPath = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+                    let located = fcntl(destinationFD, F_GETPATH, &directoryPath) == 0
+                    let location = returned ? sourceURL.path : (located ? URL(fileURLWithPath: String(cString: directoryPath)).appendingPathComponent(candidateName).path : "the original destination folder (which was moved)")
+                    let cause = folderUnchanged ? "Source changed during move" : "Destination folder changed during move"
+                    try? await journal.recordFailed(id: entryID, error: "\(cause); preserved at \(location)")
+                    if !folderUnchanged { throw MoverError.destinationChanged("file preserved at \(location)") }
+                    throw MoverError.sourceChanged("preserved at \(location)")
+                }
                 try await journal.recordDone(id: entryID, actualDestinationURL: candidateURL)
                 if let recentStore {
                     _ = try? await recentStore.add(originalURL: candidateURL)
@@ -170,6 +290,10 @@ public actor ExclusiveMover {
 
     /// Restores a previously moved file back to its original location if its fingerprint still matches.
     public func restore(entryID: UUID) async throws -> RestoreResult {
+        try await restore(entryID: entryID, beforeRenameHook: nil)
+    }
+
+    func restore(entryID: UUID, beforeRenameHook: ((URL) -> Void)?) async throws -> RestoreResult {
         guard let entry = try await journal.entry(id: entryID) else {
             throw RestoreError.entryNotFound(entryID)
         }
@@ -193,13 +317,57 @@ public actor ExclusiveMover {
         let parentDir = originalURL.deletingLastPathComponent()
         let baseName = originalURL.lastPathComponent
 
+        // The original folder must still be the same real directory (never a symlink swapped in), or restore stops.
+        guard let parentIdentity = Self.folderIdentity(parentDir), entry.originalFolder == nil || entry.originalFolder == parentIdentity else {
+            throw RestoreError.renameFailed(code: ENOENT, message: "Original folder is missing, replaced, or is not a plain folder")
+        }
+        let parentFD = open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard parentFD >= 0 else {
+            throw RestoreError.renameFailed(code: errno, message: String(cString: strerror(errno)))
+        }
+        defer { close(parentFD) }
+        var parentStat = Darwin.stat()
+        guard fstat(parentFD, &parentStat) == 0,
+              FolderIdentity(volumeID: UInt64(parentStat.st_dev), inode: UInt64(parentStat.st_ino)) == parentIdentity else {
+            throw RestoreError.renameFailed(code: EBUSY, message: "Original folder changed before restore")
+        }
+        let currentFolder = currentDestURL.deletingLastPathComponent()
+        let currentFD = open(currentFolder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard currentFD >= 0 else { throw RestoreError.destinationMissing(currentFolder.path) }
+        defer { close(currentFD) }
+        var currentStat = Darwin.stat()
+        guard fstat(currentFD, &currentStat) == 0 else { throw RestoreError.destinationMissing(currentFolder.path) }
+        let currentIdentity = FolderIdentity(volumeID: UInt64(currentStat.st_dev), inode: UInt64(currentStat.st_ino))
+        beforeRenameHook?(parentDir)
+
         var lastErrorCode: Int32 = 0
         for attempt in 1...maxCollisionAttempts {
             let candidateName = Self.restoreCandidateFileName(baseName: baseName, attempt: attempt)
             let candidateURL = parentDir.appendingPathComponent(candidateName)
-            let rc = renameatx_np(AT_FDCWD, currentDestURL.path, AT_FDCWD, candidateURL.path, UInt32(RENAME_EXCL))
+            guard Self.folderIdentity(parentDir) == parentIdentity else {
+                throw RestoreError.renameFailed(code: EBUSY, message: "Original folder changed before restore; file left at \(currentDestURL.path)")
+            }
+            guard (try? FileFingerprint.inspect(currentDestURL).fingerprint) == currentFP else {
+                throw RestoreError.fileModifiedOrReplaced(currentDestURL.path)
+            }
+            try await journal.beginRestore(id: entryID, from: currentDestURL, to: candidateURL, fingerprint: currentFP)
+            guard Self.folderIdentity(currentFolder) == currentIdentity,
+                  Self.folderIdentity(parentDir) == parentIdentity,
+                  (try? FileFingerprint.inspect(currentDestURL).fingerprint) == currentFP else {
+                try await journal.clearPendingRestore()
+                throw RestoreError.fileModifiedOrReplaced(currentDestURL.path)
+            }
+            let rc = renameatx_np(currentFD, currentDestURL.lastPathComponent, parentFD, candidateName, UInt32(RENAME_EXCL))
             if rc == 0 {
+                let parentUnchanged = Self.folderIdentity(parentDir) == parentIdentity
+                guard parentUnchanged, (try? FileFingerprint.inspect(candidateURL).fingerprint) == currentFP else {
+                    let returned = renameatx_np(parentFD, candidateName, currentFD, currentDestURL.lastPathComponent, UInt32(RENAME_EXCL)) == 0
+                    if returned { try? await journal.clearPendingRestore() }
+                    if !parentUnchanged { throw RestoreError.renameFailed(code: EBUSY, message: "Original folder changed during restore; file preserved at \(returned ? currentDestURL.path : "the original folder (which was moved)")") }
+                    throw RestoreError.fileModifiedOrReplaced(returned ? currentDestURL.path : candidateURL.path)
+                }
                 try await journal.recordRestored(id: entryID, restoredURL: candidateURL)
+                try await journal.clearPendingRestore()
                 if let safetyGate {
                     await safetyGate.markRestoredExcluded(url: candidateURL, fingerprint: currentFP)
                 }
@@ -214,6 +382,9 @@ public actor ExclusiveMover {
                     collided: attempt > 1
                 )
             }
+            let savedErrno = errno
+            try await journal.clearPendingRestore()
+            errno = savedErrno
             lastErrorCode = errno
             if lastErrorCode == EEXIST {
                 continue

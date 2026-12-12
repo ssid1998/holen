@@ -27,7 +27,7 @@ async function detectSourceApp() {
 async function api(path, body, { requireAuth = true } = {}) {
   const { authToken } = await getStoredAuth();
   if (requireAuth && !authToken) {
-    throw { code: 'unpaired', message: 'Pair extension with Stow' };
+    throw { code: 'unpaired', message: 'Pair extension with Holen' };
   }
 
   let response;
@@ -44,7 +44,7 @@ async function api(path, body, { requireAuth = true } = {}) {
       signal: AbortSignal.timeout({ '/v1/media/probe': 24000, '/v1/download': 15000 }[path] ?? 3000),
     });
   } catch {
-    throw { code: 'unreachable', message: "Stow isn't running" };
+    throw { code: 'unreachable', message: "Holen isn't running" };
   }
 
   let data = {};
@@ -53,13 +53,13 @@ async function api(path, body, { requireAuth = true } = {}) {
   } catch {}
 
   if (response.status === 401) {
-    throw { code: 'unpaired', message: data.error || 'Pair extension with Stow' };
+    throw { code: 'unpaired', message: data.error || 'Pair extension with Holen' };
   }
   if (!response.ok) {
     const isMediaDisabled = response.status === 403 && /media/i.test(data.error || '');
     throw {
       code: isMediaDisabled ? 'media_disabled' : 'api',
-      message: data.error || 'Stow could not complete this request',
+      message: data.error || 'Holen could not complete this request',
     };
   }
   return data;
@@ -73,7 +73,7 @@ async function ping() {
 
 async function pair(pairingCode) {
   const code = String(pairingCode || '').trim();
-  if (!code) throw { code: 'invalid', message: 'Enter the pairing code shown in Stow' };
+  if (!code) throw { code: 'invalid', message: 'Enter the pairing code shown in Holen' };
   const data = await api('/v1/pair', { pairingCode: code }, { requireAuth: false });
   if (!data.token) throw { code: 'api', message: 'Pairing did not return a token' };
   await chrome.storage.local.set({
@@ -106,7 +106,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   await chrome.contextMenus.removeAll();
   chrome.contextMenus.create({
     id: 'stow-download',
-    title: 'Download with Stow',
+    title: 'Download with Holen',
     contexts: ['link'],
     targetUrlPatterns: ['http://*/*', 'https://*/*'],
   });
@@ -119,14 +119,14 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     pair: () => pair(message.pairingCode),
     probe: async () => {
       const { mediaEnabled } = await getStoredAuth();
-      if (!mediaEnabled) throw { code: 'media_disabled', message: 'Media downloads are disabled in Stow' };
+      if (!mediaEnabled) throw { code: 'media_disabled', message: 'Media downloads are disabled in Holen' };
       const cookies = (await chrome.cookies.getAll({ url: message.pageURL }))
         .map(({ name, value, domain, path, secure, expirationDate }) => ({ name, value, domain, path, secure, expirationDate }));
       return api('/v1/media/probe', { pageURL: message.pageURL, cookies, referer: message.referer });
     },
     mediaDownload: async () => {
       const { mediaEnabled } = await getStoredAuth();
-      if (!mediaEnabled) throw { code: 'media_disabled', message: 'Media downloads are disabled in Stow' };
+      if (!mediaEnabled) throw { code: 'media_disabled', message: 'Media downloads are disabled in Holen' };
       return api('/v1/media/download', { pageURL: message.pageURL, optionID: message.optionID, title: message.title });
     },
     download: () => download(message),
@@ -142,12 +142,21 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 });
 
 // The browser waits here for a file name before it shows its own "Save As" box, so taking the download
-// at this point means that box never appears. If Stow declines, suggest() lets the browser carry on.
+// at this point means that box never appears. If Holen declines, suggest() lets the browser carry on.
+const pendingHandoffs = new Map();
 chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-  handOff(item).then(taken => {
-    if (!taken) return suggest();
-    chrome.downloads.cancel(item.id).then(() => chrome.downloads.erase({ id: item.id }));
-  });
+  let decision = pendingHandoffs.get(item.id);
+  if (!decision) {
+    decision = handOff(item).then(async taken => {
+      if (!taken) return false;
+      await chrome.downloads.cancel(item.id);
+      // A history cleanup error must not restart a cancelled download.
+      try { await chrome.downloads.erase({ id: item.id }); } catch { /* keep history */ }
+      return true;
+    }).catch(() => false).finally(() => pendingHandoffs.delete(item.id));
+    pendingHandoffs.set(item.id, decision);
+  }
+  decision.then(taken => { if (!taken) suggest(); });
   return true;
 });
 
@@ -158,11 +167,11 @@ async function handOff(item) {
   if (!capture) return false;
   try {
     await ping();
-    const fileName = item.filename.split(/[\\/]/).pop() || new URL(url).pathname.split('/').pop();
+    const fileName = (item.filename || '').split(/[\\/]/).pop() || new URL(url).pathname.split('/').pop();
     await download({ url, referrer: item.referrer, fileName, mime: item.mime });
     return true;
   } catch (error) {
-    console.info('Stow left the browser download in place:', error.message);
+    console.info('Holen left the browser download in place:', error.message);
     return false;
   }
 }
@@ -172,7 +181,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   try {
     await download({ url: info.linkUrl, referrer: info.pageUrl || tab?.url });
   } catch (error) {
-    console.warn('Stow could not receive this link:', error.message);
+    console.warn('Holen could not receive this link:', error.message);
     await chrome.action.openPopup();
   }
 });

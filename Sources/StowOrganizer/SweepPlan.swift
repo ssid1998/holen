@@ -10,6 +10,7 @@ public struct SweepPlanItem: Identifiable, Codable, Equatable, Sendable {
     public let fingerprint: FileFingerprint
     public let sourceApp: String?
     public let tag: String?
+    let previewFolderIdentity: ExclusiveMover.FolderIdentity?
     public let requiresFolderApproval: Bool
     public var isIncluded: Bool
 
@@ -34,6 +35,7 @@ public struct SweepPlanItem: Identifiable, Codable, Equatable, Sendable {
         self.fingerprint = fingerprint
         self.sourceApp = sourceApp
         self.tag = tag
+        self.previewFolderIdentity = ExclusiveMover.folderIdentity(destinationDirectory)
         self.requiresFolderApproval = requiresFolderApproval
         self.isIncluded = isIncluded
     }
@@ -135,10 +137,31 @@ public struct SweepApplyResult: Equatable, Sendable {
 public struct AutoSortPolicyState: Codable, Equatable, Sendable {
     public var hasCompletedFirstPreviewSweep: Bool
     public var baselinePaths: Set<String>
+    public var approvedRootPath: String?
+    public var approvedRootPaths: Set<String>
 
-    public init(hasCompletedFirstPreviewSweep: Bool = false, baselinePaths: Set<String> = []) {
+    public init(
+        hasCompletedFirstPreviewSweep: Bool = false,
+        baselinePaths: Set<String> = [],
+        approvedRootPath: String? = nil,
+        approvedRootPaths: Set<String> = []
+    ) {
         self.hasCompletedFirstPreviewSweep = hasCompletedFirstPreviewSweep
         self.baselinePaths = baselinePaths
+        self.approvedRootPath = approvedRootPath
+        self.approvedRootPaths = approvedRootPaths
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        hasCompletedFirstPreviewSweep = try container.decodeIfPresent(Bool.self, forKey: .hasCompletedFirstPreviewSweep) ?? false
+        baselinePaths = try container.decodeIfPresent(Set<String>.self, forKey: .baselinePaths) ?? []
+        approvedRootPath = try container.decodeIfPresent(String.self, forKey: .approvedRootPath)
+        approvedRootPaths = try container.decodeIfPresent(Set<String>.self, forKey: .approvedRootPaths) ?? []
+    }
+
+    public func isRootApproved(_ canonicalRootPath: String) -> Bool {
+        approvedRootPath == canonicalRootPath || approvedRootPaths.contains(canonicalRootPath)
     }
 }
 
@@ -155,6 +178,8 @@ public actor SweepPlanner {
 
     private var policyState: AutoSortPolicyState
     private var onMovedCallback: (@Sendable (MoveResult) async -> Void)?
+    private var layer2: Layer2Classifier?
+    private var layer2Revision = 0
 
     public init(
         safetyGate: SafetyGate,
@@ -171,6 +196,16 @@ public actor SweepPlanner {
         self.policyStateURL = policyStateURL
         self.policyState = policyStateURL.flatMap(Self.loadPolicyState) ?? AutoSortPolicyState()
         self.onMovedCallback = onMoved
+    }
+
+    public func setLayer2(_ classifier: Layer2Classifier?) async {
+        layer2Revision += 1
+        let revision = layer2Revision
+        let old = layer2
+        layer2 = nil
+        await old?.invalidate()
+        guard revision == layer2Revision else { await classifier?.invalidate(); return }
+        layer2 = classifier
     }
 
     public func setConfiguration(_ newConfig: Layer1Configuration) {
@@ -197,7 +232,9 @@ public actor SweepPlanner {
     }
 
     public func isAutoSortEligible(for fileURL: URL) -> Bool {
-        guard policyState.hasCompletedFirstPreviewSweep else { return false }
+        let rootPath = Self.canonicalPath(fileURL.deletingLastPathComponent())
+        guard policyState.hasCompletedFirstPreviewSweep,
+              policyState.isRootApproved(rootPath) else { return false }
         return !policyState.baselinePaths.contains(Self.canonicalPath(fileURL))
     }
 
@@ -209,7 +246,7 @@ public actor SweepPlanner {
         now: Date? = nil
     ) async -> SweepPlan {
         let children = topLevelEntries(in: rootURL)
-        return await buildPlan(for: children, in: rootURL, waitForStability: waitForStability, now: now)
+        return await buildPlan(for: children, in: rootURL, waitForStability: waitForStability, now: now, useAI: true)
     }
 
     /// Plans a single arriving file if eligible under D4 (after first preview, non-baseline).
@@ -220,9 +257,30 @@ public actor SweepPlanner {
         now: Date? = nil
     ) async -> SweepPlan? {
         guard isAutoSortEligible(for: fileURL) else { return nil }
-        let plan = await buildPlan(for: [fileURL], in: rootURL, waitForStability: waitForStability, now: now)
+        let plan = await buildPlan(for: [fileURL], in: rootURL, waitForStability: waitForStability, now: now, useAI: false)
         guard !plan.items.isEmpty else { return nil }
         return plan
+    }
+
+    /// Rechecks eligible new files in one already-approved root. Existing baseline files remain untouched.
+    public func autoSortNewFiles(in rootURL: URL) async -> [SweepApplyResult] {
+        guard policyState.hasCompletedFirstPreviewSweep,
+              policyState.isRootApproved(Self.canonicalPath(rootURL)) else { return [] }
+        // Restore exclusions must survive a restart. If the journal cannot be read,
+        // fail closed instead of sorting files whose history is unknown.
+        guard !(await mover.journal.hasPendingRestore()),
+              let entries = try? await mover.journal.entries(),
+              !entries.contains(where: { $0.status == .pending }) else { return [] }
+        for entry in entries where entry.status == .restored {
+            if let path = entry.restoredPath { policyState.baselinePaths.insert(Self.canonicalPath(URL(fileURLWithPath: path))) }
+        }
+        savePolicyState()
+        var results: [SweepApplyResult] = []
+        for file in topLevelEntries(in: rootURL) {
+            guard let plan = await planAutoSortItem(at: file, in: rootURL) else { continue }
+            results.append(await apply(plan, markFirstPreviewComplete: false))
+        }
+        return results
     }
 
     /// Executes an approved `SweepPlan`, re-validating `SafetyGate` and file fingerprints before each move.
@@ -232,7 +290,9 @@ public actor SweepPlanner {
         markFirstPreviewComplete: Bool = true
     ) async -> SweepApplyResult {
         for folder in approvedExistingFolders {
-            await mover.approveExistingFolder(folder)
+            guard let item = plan.items.first(where: { $0.destinationDirectory.path == folder.path && $0.requiresFolderApproval }),
+                  let identity = item.previewFolderIdentity else { continue }
+            await mover.approvePreviewFolder(folder, identity: identity)
         }
 
         var moved: [MoveResult] = []
@@ -271,7 +331,8 @@ public actor SweepPlanner {
                     batchID: plan.id,
                     reason: item.reason,
                     sourceApp: item.sourceApp,
-                    tag: item.tag
+                    tag: item.tag,
+                    expectedFingerprint: item.fingerprint
                 )
                 switch outcome {
                 case .moved(let result):
@@ -290,8 +351,17 @@ public actor SweepPlanner {
             }
         }
 
-        if markFirstPreviewComplete && !policyState.hasCompletedFirstPreviewSweep {
+        let canonicalRoot = Self.canonicalPath(plan.rootURL)
+        if markFirstPreviewComplete && (!policyState.hasCompletedFirstPreviewSweep || !policyState.isRootApproved(canonicalRoot)) {
             policyState.hasCompletedFirstPreviewSweep = true
+            if policyState.approvedRootPath == nil {
+                policyState.approvedRootPath = canonicalRoot
+            }
+            policyState.approvedRootPaths.insert(canonicalRoot)
+            // Refresh baseline protection only for this root so other watched roots keep theirs.
+            policyState.baselinePaths = policyState.baselinePaths.filter {
+                Self.canonicalPath(URL(fileURLWithPath: $0).deletingLastPathComponent()) != canonicalRoot
+            }
             // Any remaining loose baseline files stay protected from future auto-sort.
             captureBaseline(in: plan.rootURL)
         }
@@ -312,7 +382,8 @@ public actor SweepPlanner {
         for candidates: [URL],
         in rootURL: URL,
         waitForStability: Bool,
-        now: Date?
+        now: Date?,
+        useAI: Bool
     ) async -> SweepPlan {
         let pass1Time = now ?? Date()
         var pass1Decisions: [(URL, SafetyDecision)] = []
@@ -364,12 +435,12 @@ public actor SweepPlanner {
                 continue
             }
 
-            let metadata = await metadataStore.captureFromDisk(url: url)
-            guard let match = Layer1Classifier.classify(
-                fileURL: url,
-                metadata: metadata,
-                configuration: configuration
-            ) else {
+            let metadata = await metadataStore.captureFromDisk(url: url, persist: false)
+            let layer1 = Layer1Classifier.classify(fileURL: url, metadata: metadata, configuration: configuration)
+            let folders = Array(configuration.extensionFolders.values) + Array(configuration.domainFolders.values) + configuration.filenamePatterns.map(\.destinationFolder) + configuration.userRules.map(\.destinationFolder)
+            // AI suggestions require an explicit preview until the accuracy gate passes.
+            let suggestion = useAI ? await layer2?.classify(fileURL: url, metadata: metadata, layer1: layer1, folders: folders) : nil
+            guard let match = suggestion ?? layer1 else {
                 skipped.append(SkippedPlanItem(sourceURL: url, reason: "No matching rule"))
                 continue
             }
@@ -377,9 +448,8 @@ public actor SweepPlanner {
             let destinationDir = rootURL.appendingPathComponent(match.destinationFolder, isDirectory: true)
             var isDir: ObjCBool = false
             let exists = fm.fileExists(atPath: destinationDir.path, isDirectory: &isDir)
-            let isManaged = ExtendedAttributes.isManagedFolder(destinationDir)
             let isApproved = await mover.isExistingFolderApproved(destinationDir)
-            let needsApproval = exists && isDir.boolValue && !isManaged && !isApproved
+            let needsApproval = exists && isDir.boolValue && !isApproved
 
             if needsApproval {
                 let folderCanonical = Self.canonicalPath(destinationDir)

@@ -36,6 +36,7 @@ public final class PartTransfer: NSObject, URLSessionDataDelegate, @unchecked Se
     private let fileURL: URL
     private let maxConnections: Int
     private let onFinish: @Sendable (Outcome) -> Void
+    private let proxy: SecureDNSProxy
     private var session: URLSession?
     private var fd: Int32 = -1
     /// Task id → the segment it fills and the last byte it asked for.
@@ -51,11 +52,12 @@ public final class PartTransfer: NSObject, URLSessionDataDelegate, @unchecked Se
     /// Called once with the first response, before any data is written.
     public var onFirstResponse: (@Sendable (HTTPURLResponse) -> Void)?
 
-    public init(part: Part, fileURL: URL, maxConnections: Int, onFinish: @escaping @Sendable (Outcome) -> Void) {
+    public init(part: Part, fileURL: URL, maxConnections: Int, proxy: SecureDNSProxy = .shared, onFinish: @escaping @Sendable (Outcome) -> Void) {
         self.part = part
         self.fileURL = fileURL
         self.maxConnections = max(1, maxConnections)
         self.onFinish = onFinish
+        self.proxy = proxy
     }
 
     public func start() {
@@ -74,7 +76,7 @@ public final class PartTransfer: NSObject, URLSessionDataDelegate, @unchecked Se
             config.httpMaximumConnectionsPerHost = maxConnections
             config.timeoutIntervalForRequest = 30
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            SecureDNSProxy.shared.apply(to: config)
+            proxy.apply(to: config)
             session = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
             fill()
             completeIfDone()

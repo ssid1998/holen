@@ -17,6 +17,7 @@ public struct UndoJournalEntry: Codable, Equatable, Sendable, Identifiable {
     public var actualDestinationPath: String?
     public var restoredPath: String?
     public let fingerprint: FileFingerprint
+    var originalFolder: ExclusiveMover.FolderIdentity? = nil
     public let reason: String
     public let sourceApp: String?
     public let tag: String?
@@ -45,15 +46,34 @@ private struct JournalRecord: Codable {
     let actualDestinationPath: String?
     let restoredPath: String?
     let fingerprint: FileFingerprint?
+    var originalFolder: ExclusiveMover.FolderIdentity? = nil
     let reason: String?
     let sourceApp: String?
     let tag: String?
     let errorMessage: String?
 }
 
+private struct PendingRestore: Codable {
+    let id: UUID
+    let fromPath: String
+    let toPath: String
+    let fingerprint: FileFingerprint
+}
+
+public enum UndoJournalError: LocalizedError {
+    case corrupt
+    case recoveryRequired
+    public var errorDescription: String? {
+        switch self {
+        case .corrupt: "Undo history is damaged; sorting is paused to protect your files."
+        case .recoveryRequired: "An interrupted move needs recovery before sorting can continue."
+        }
+    }
+}
+
 /// Append-only JSON Lines Undo journal with disk flush and startup inode reconciliation.
 public actor UndoJournal {
-    public let fileURL: URL
+    public nonisolated let fileURL: URL
     public let maxRetainedEntries: Int
     public let maxRetentionDays: Int
 
@@ -91,6 +111,8 @@ public actor UndoJournal {
         tag: String? = nil,
         timestamp: Date = Date()
     ) throws -> UUID {
+        let history = try entries() // Refuse to move files if undo history is unreadable.
+        guard !history.contains(where: { $0.status == .pending }), !hasPendingRestore() else { throw UndoJournalError.recoveryRequired }
         let record = JournalRecord(
             kind: .intent,
             id: id,
@@ -102,6 +124,7 @@ public actor UndoJournal {
             actualDestinationPath: nil,
             restoredPath: nil,
             fingerprint: fingerprint,
+            originalFolder: ExclusiveMover.folderIdentity(sourceURL.deletingLastPathComponent()),
             reason: reason,
             sourceApp: sourceApp,
             tag: tag,
@@ -151,6 +174,38 @@ public actor UndoJournal {
         try append(record)
     }
 
+    private var pendingRestoreURL: URL { fileURL.deletingLastPathComponent().appendingPathComponent("pending-restore.json") }
+
+    public func hasPendingRestore() -> Bool { FileManager.default.fileExists(atPath: pendingRestoreURL.path) }
+
+    public func beginRestore(id: UUID, from: URL, to: URL, fingerprint: FileFingerprint) throws {
+        guard !hasPendingRestore() else { throw UndoJournalError.recoveryRequired }
+        try FileManager.default.createDirectory(at: pendingRestoreURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let marker = PendingRestore(id: id, fromPath: from.path, toPath: to.path, fingerprint: fingerprint)
+        try encoder.encode(marker).write(to: pendingRestoreURL, options: .atomic)
+    }
+
+    public func clearPendingRestore() throws {
+        if hasPendingRestore() { try FileManager.default.removeItem(at: pendingRestoreURL) }
+    }
+
+    private func reconcileRestore() throws {
+        guard hasPendingRestore() else { return }
+        guard let data = try? Data(contentsOf: pendingRestoreURL),
+              let marker = try? decoder.decode(PendingRestore.self, from: data),
+              let entry = try entries().first(where: { $0.id == marker.id }) else { throw UndoJournalError.corrupt }
+        let oldURL = URL(fileURLWithPath: marker.fromPath)
+        let newURL = URL(fileURLWithPath: marker.toPath)
+        if let fingerprint = try? FileFingerprint.inspect(newURL).fingerprint, fingerprint == marker.fingerprint {
+            if entry.status != .restored { try recordRestored(id: marker.id, restoredURL: newURL) }
+            try clearPendingRestore()
+        } else if let fingerprint = try? FileFingerprint.inspect(oldURL).fingerprint, fingerprint == marker.fingerprint {
+            try clearPendingRestore()
+        } else {
+            throw UndoJournalError.recoveryRequired
+        }
+    }
+
     public func recordRestored(id: UUID, restoredURL: URL, timestamp: Date = Date()) throws {
         let record = JournalRecord(
             kind: .restored,
@@ -174,7 +229,8 @@ public actor UndoJournal {
     public func entries() throws -> [UndoJournalEntry] {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
         let data = try Data(contentsOf: fileURL)
-        guard !data.isEmpty, let content = String(data: data, encoding: .utf8) else { return [] }
+        if data.isEmpty { return [] }
+        guard let content = String(data: data, encoding: .utf8) else { throw UndoJournalError.corrupt }
 
         var byID: [UUID: UndoJournalEntry] = [:]
         var order: [UUID] = []
@@ -182,7 +238,7 @@ public actor UndoJournal {
         for line in content.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, let lineData = trimmed.data(using: .utf8) else { continue }
-            guard let record = try? decoder.decode(JournalRecord.self, from: lineData) else { continue }
+            guard let record = try? decoder.decode(JournalRecord.self, from: lineData) else { throw UndoJournalError.corrupt }
 
             switch record.kind {
             case .intent:
@@ -191,7 +247,7 @@ public actor UndoJournal {
                       let destDir = record.plannedDestinationDirectory,
                       let desired = record.desiredFileName,
                       let fp = record.fingerprint,
-                      let reason = record.reason else { continue }
+                      let reason = record.reason else { throw UndoJournalError.corrupt }
                 let entry = UndoJournalEntry(
                     id: record.id,
                     batchID: batchID,
@@ -202,6 +258,7 @@ public actor UndoJournal {
                     actualDestinationPath: nil,
                     restoredPath: nil,
                     fingerprint: fp,
+                    originalFolder: record.originalFolder,
                     reason: reason,
                     sourceApp: record.sourceApp,
                     tag: record.tag,
@@ -212,21 +269,21 @@ public actor UndoJournal {
                 byID[record.id] = entry
 
             case .done:
-                guard var existing = byID[record.id] else { continue }
-                existing.actualDestinationPath = record.actualDestinationPath
+                guard var existing = byID[record.id], let path = record.actualDestinationPath else { throw UndoJournalError.corrupt }
+                existing.actualDestinationPath = path
                 existing.status = .completed
                 byID[record.id] = existing
 
             case .failed:
-                guard var existing = byID[record.id] else { continue }
+                guard var existing = byID[record.id] else { throw UndoJournalError.corrupt }
                 existing.status = .failed
                 existing.errorMessage = record.errorMessage
                 byID[record.id] = existing
 
             case .restored:
-                guard var existing = byID[record.id] else { continue }
+                guard var existing = byID[record.id], let path = record.restoredPath else { throw UndoJournalError.corrupt }
                 existing.status = .restored
-                existing.restoredPath = record.restoredPath
+                existing.restoredPath = path
                 byID[record.id] = existing
             }
         }
@@ -241,15 +298,13 @@ public actor UndoJournal {
     /// Reconciles `pending` intent records on launch by locating matching `(volumeID, inode)` in the destination folder.
     @discardableResult
     public func reconcileUnfinished(fileManager: FileManager = .default) throws -> [UndoJournalEntry] {
+        try repairInterruptedAppend()
+        try reconcileRestore()
         let all = try entries()
         var reconciled: [UndoJournalEntry] = []
 
         for var entry in all where entry.status == .pending {
-            let sourceExists = fileManager.fileExists(atPath: entry.sourcePath)
-            if sourceExists {
-                try recordFailed(id: entry.id, error: "interrupted before move")
-                continue
-            }
+            // Look for the moved inode first: a different file may have appeared at the old path.
             let destDir = URL(fileURLWithPath: entry.plannedDestinationDirectory)
             if let children = try? fileManager.contentsOfDirectory(at: destDir, includingPropertiesForKeys: nil) {
                 var matchedURL: URL?
@@ -269,7 +324,14 @@ public actor UndoJournal {
                     continue
                 }
             }
-            try recordFailed(id: entry.id, error: "interrupted; destination not found")
+            // A different file at the old path does not prove that the original survived.
+            // Leave the intent pending and stop sorting when its location is unknown.
+            guard let source = try? FileFingerprint.inspect(entry.sourceURL).fingerprint,
+                  source.volumeID == entry.fingerprint.volumeID,
+                  source.inode == entry.fingerprint.inode else {
+                throw UndoJournalError.recoveryRequired
+            }
+            try recordFailed(id: entry.id, error: "interrupted before move; original file remains at source")
         }
         return reconciled
     }
@@ -298,6 +360,7 @@ public actor UndoJournal {
                 actualDestinationPath: nil,
                 restoredPath: nil,
                 fingerprint: entry.fingerprint,
+                originalFolder: entry.originalFolder,
                 reason: entry.reason,
                 sourceApp: entry.sourceApp,
                 tag: entry.tag,
@@ -348,6 +411,28 @@ public actor UndoJournal {
         }
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try output.write(to: fileURL, options: .atomic)
+    }
+
+    // A rename only starts after its intent is flushed. Preserve a damaged
+    // tail for inspection and reconcile every complete intent before resuming.
+    private func repairInterruptedAppend() throws {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        var bytes = try Data(contentsOf: fileURL)
+        guard !bytes.isEmpty, bytes.last != 10 else { return }
+        let start = bytes.lastIndex(of: 10).map { $0 + 1 } ?? 0
+        if (try? decoder.decode(JournalRecord.self, from: bytes[start...])) != nil {
+            bytes.append(10)
+        } else {
+            guard start > 0, bytes[start] == 123 else { throw UndoJournalError.corrupt }
+            for line in bytes[..<start].split(separator: 10) {
+                guard (try? decoder.decode(JournalRecord.self, from: Data(line))) != nil else {
+                    throw UndoJournalError.corrupt
+                }
+            }
+            try bytes.write(to: fileURL.appendingPathExtension("backup-" + UUID().uuidString), options: .withoutOverwriting)
+            bytes.removeSubrange(start...)
+        }
+        try bytes.write(to: fileURL, options: .atomic)
     }
 
     private func append(_ record: JournalRecord) throws {

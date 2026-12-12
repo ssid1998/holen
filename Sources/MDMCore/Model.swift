@@ -137,9 +137,10 @@ public struct Download: Codable, Identifiable, Equatable, Sendable {
 }
 
 public enum Category: String, CaseIterable, Codable, Sendable {
-    case video, music, documents, compressed, programs, other
+    case video, music, documents, compressed, programs, images, other
 
     public static let extensions: [Category: Set<String>] = [
+        .images: ["jpg", "jpeg", "png", "gif", "webp", "heic", "tif", "tiff", "svg"],
         .video: ["mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "3gp", "ts", "mpg", "mpeg"],
         .music: ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma", "aiff"],
         .documents: ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "epub", "pages", "numbers", "key", "csv"],
@@ -154,22 +155,24 @@ public enum Category: String, CaseIterable, Codable, Sendable {
 
     public var title: String {
         switch self {
+        case .images: "Images"
         case .video: "Video"
         case .music: "Music"
         case .documents: "Documents"
         case .compressed: "Compressed"
-        case .programs: "Programs"
+        case .programs: "Installers"
         case .other: "Other"
         }
     }
 
     public var symbol: String {
         switch self {
+        case .images: "photo"
         case .video: "film"
         case .music: "music.note"
         case .documents: "doc.text"
         case .compressed: "archivebox"
-        case .programs: "app.badge"
+        case .programs: "shippingbox"
         case .other: "doc"
         }
     }

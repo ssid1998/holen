@@ -28,7 +28,8 @@ public enum MediaError: LocalizedError {
 /// unpacks itself on every run, and macOS re-scans those fresh files, which cost about 9 s per probe.
 public actor MediaResolver {
     public static let enabledKey = "mediaDownloadsEnabled"
-    public static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+    public static var isEnabled: Bool { isEnabled(defaults: .standard) }
+    public static func isEnabled(defaults: UserDefaults) -> Bool { defaults.bool(forKey: enabledKey) }
 
     private static let assetName = "yt-dlp_macos.zip"
     private static let releaseURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos.zip")!

@@ -26,8 +26,7 @@ public enum RecentStoreError: LocalizedError, Equatable {
 
 /// Maintains up to `maxItems` (default 30) newest sorted files as 0-byte APFS hardlinks
 /// inside `recentDirectory` for Apple's Dock pop-up.
-/// Trims older links and prunes orphaned hardlinks (`st_nlink == 1` or missing originals)
-/// so deleted files' bytes are never kept alive on disk.
+/// Retires older links to Trash so concurrent changes cannot silently delete their data.
 public actor RecentDownloadsHardlinkStore {
     public let recentDirectory: URL
     public let indexFileURL: URL
@@ -35,22 +34,28 @@ public actor RecentDownloadsHardlinkStore {
 
     private var cachedEntries: [RecentHardlinkEntry] = []
     private let maxCollisionAttempts = 1000
+    private let retireItem: @Sendable (URL) throws -> Void
 
     public init(
         recentDirectory: URL,
         indexFileURL: URL,
-        maxItems: Int = 30
+        maxItems: Int = 30,
+        retireItem: @escaping @Sendable (URL) throws -> Void = { url in
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        }
     ) {
         self.recentDirectory = recentDirectory
         self.indexFileURL = indexFileURL
         self.maxItems = max(1, maxItems)
+        self.retireItem = retireItem
         var loaded = Self.loadEntries(from: indexFileURL)
         _ = Self.performReconcile(
             entries: &loaded,
             recentDirectory: recentDirectory,
             indexFileURL: indexFileURL,
             maxCollisionAttempts: maxCollisionAttempts,
-            trackedDestinationPaths: nil
+            trackedDestinationPaths: nil,
+            retireItem: retireItem
         )
         self.cachedEntries = loaded
     }
@@ -72,13 +77,14 @@ public actor RecentDownloadsHardlinkStore {
         let fm = FileManager.default
         try fm.createDirectory(at: recentDirectory, withIntermediateDirectories: true)
 
-        // If already tracked by path or inode, remove old hardlink first so it moves to the front cleanly.
-        if let existingIndex = cachedEntries.firstIndex(where: {
+        // A failed retirement leaves the old entry in place; never unlink a potentially last copy.
+        if let index = cachedEntries.firstIndex(where: {
             $0.originalPath == originalURL.path ||
             ($0.fingerprint.volumeID == fp.volumeID && $0.fingerprint.inode == fp.inode)
         }) {
-            let existing = cachedEntries.remove(at: existingIndex)
-            _ = Darwin.unlink(existing.linkPath)
+            let existing = cachedEntries[index]
+            try Self.retire(existing, in: recentDirectory, using: retireItem)
+            cachedEntries.remove(at: index)
         }
 
         let linkURL = try createHardlink(to: originalURL)
@@ -102,12 +108,12 @@ public actor RecentDownloadsHardlinkStore {
         let canonical = Self.canonicalPath(originalURL)
         var changed = false
         cachedEntries.removeAll { entry in
-            if entry.originalPath == originalURL.path || Self.canonicalPath(URL(fileURLWithPath: entry.originalPath)) == canonical {
-                _ = Darwin.unlink(entry.linkPath)
+            guard entry.originalPath == originalURL.path || Self.canonicalPath(URL(fileURLWithPath: entry.originalPath)) == canonical else { return false }
+            do {
+                try Self.retire(entry, in: recentDirectory, using: retireItem)
                 changed = true
                 return true
-            }
-            return false
+            } catch { return false }
         }
         if changed {
             try? saveEntries()
@@ -117,7 +123,7 @@ public actor RecentDownloadsHardlinkStore {
     /// Reconciles tracked entries and `recentDirectory` against disk state:
     /// - Prunes entries whose sorted original was deleted, trashed, or removed from `trackedDestinationPaths`.
     /// - Relinks entries when a safe-save replaced the original at the same path with a new inode.
-    /// - Unlinks any orphaned regular file inside `recentDirectory` whose link count dropped to `st_nlink == 1`.
+    /// - Preserves last copies and untracked files pending safe Trash handling.
     @discardableResult
     public func reconcile(trackedDestinationPaths: Set<String>? = nil) -> Int {
         reconcileLocked(trackedDestinationPaths: trackedDestinationPaths)
@@ -159,7 +165,8 @@ public actor RecentDownloadsHardlinkStore {
             recentDirectory: recentDirectory,
             indexFileURL: indexFileURL,
             maxCollisionAttempts: maxCollisionAttempts,
-            trackedDestinationPaths: trackedDestinationPaths
+            trackedDestinationPaths: trackedDestinationPaths,
+            retireItem: retireItem
         )
     }
 
@@ -169,7 +176,8 @@ public actor RecentDownloadsHardlinkStore {
         recentDirectory: URL,
         indexFileURL: URL,
         maxCollisionAttempts: Int,
-        trackedDestinationPaths: Set<String>?
+        trackedDestinationPaths: Set<String>?,
+        retireItem: @Sendable (URL) throws -> Void
     ) -> Int {
         let canonicalTracked: Set<String>? = trackedDestinationPaths.map { paths in
             Set(paths.map { canonicalPath(URL(fileURLWithPath: $0)) })
@@ -180,83 +188,46 @@ public actor RecentDownloadsHardlinkStore {
         var updatedEntries: [RecentHardlinkEntry] = []
 
         for entry in entries {
-            let origURL = URL(fileURLWithPath: entry.originalPath)
-            let linkURL = URL(fileURLWithPath: entry.linkPath)
-
-            if let canonicalTracked,
-               !canonicalTracked.contains(canonicalPath(origURL)) {
-                _ = Darwin.unlink(entry.linkPath)
+            let original = URL(fileURLWithPath: entry.originalPath)
+            let recent = URL(fileURLWithPath: entry.linkPath)
+            guard let (linkFP, _) = try? FileFingerprint.inspect(recent) else {
                 prunedOrUpdated += 1
                 changed = true
                 continue
             }
-
-            guard let (linkFP, linkStat) = try? FileFingerprint.inspect(linkURL) else {
-                prunedOrUpdated += 1
-                changed = true
-                continue
-            }
-
-            guard let (origFP, origStat) = try? FileFingerprint.inspect(origURL),
-                  (origStat.st_mode & S_IFMT) == S_IFREG else {
-                // Sorted original was deleted or moved away; unlink our hardlink so disk bytes are freed.
-                _ = Darwin.unlink(entry.linkPath)
-                prunedOrUpdated += 1
-                changed = true
-                continue
-            }
-
-            if origFP.volumeID == linkFP.volumeID && origFP.inode == linkFP.inode {
-                if linkStat.st_nlink <= 1 {
-                    // Safety invariant: a valid hardlink must have >= 2 links (original + recent link).
-                    _ = Darwin.unlink(entry.linkPath)
-                    prunedOrUpdated += 1
-                    changed = true
-                    continue
-                }
+            // Never retire an item that has been replaced at our tracked path.
+            guard linkFP.volumeID == entry.fingerprint.volumeID, linkFP.inode == entry.fingerprint.inode else {
                 updatedEntries.append(entry)
-            } else {
-                // Original at the same path was replaced (e.g., app safe-save): drop old inode link and relink.
-                _ = Darwin.unlink(entry.linkPath)
-                changed = true
-                prunedOrUpdated += 1
-                if let newLinkURL = try? createHardlink(
-                    to: origURL,
-                    in: recentDirectory,
-                    maxCollisionAttempts: maxCollisionAttempts
-                ) {
-                    updatedEntries.append(RecentHardlinkEntry(
-                        originalPath: entry.originalPath,
-                        linkPath: newLinkURL.path,
-                        fingerprint: origFP,
-                        addedAt: entry.addedAt
-                    ))
-                }
+                continue
+            }
+            let current = try? FileFingerprint.inspect(original)
+            let isTracked = canonicalTracked.map { $0.contains(canonicalPath(original)) } ?? true
+            let matches = current.map {
+                ($0.stat.st_mode & S_IFMT) == S_IFREG && $0.fingerprint.volumeID == linkFP.volumeID && $0.fingerprint.inode == linkFP.inode
+            } ?? false
+            if matches && isTracked {
+                updatedEntries.append(entry)
+                continue
+            }
+
+            // Moving to Trash retains the bytes even if another process removes the
+            // original between inspection and retirement. On failure, keep the index.
+            do { try retire(entry, in: recentDirectory, using: retireItem) } catch {
+                updatedEntries.append(entry)
+                continue
+            }
+            changed = true
+            prunedOrUpdated += 1
+            if isTracked, let (replacement, stat) = current,
+               (stat.st_mode & S_IFMT) == S_IFREG,
+               let newLink = try? createHardlink(to: original, in: recentDirectory, maxCollisionAttempts: maxCollisionAttempts) {
+                updatedEntries.append(RecentHardlinkEntry(originalPath: entry.originalPath, linkPath: newLink.path, fingerprint: replacement, addedAt: entry.addedAt))
             }
         }
 
         entries = updatedEntries
 
-        // Also sweep any untracked orphan hardlink files sitting inside recentDirectory with st_nlink == 1.
-        let trackedLinkPaths = Set(entries.map { canonicalPath(URL(fileURLWithPath: $0.linkPath)) })
-        if let children = try? FileManager.default.contentsOfDirectory(
-            at: recentDirectory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) {
-            for child in children {
-                let childCanonical = canonicalPath(child)
-                guard !trackedLinkPaths.contains(childCanonical) else { continue }
-                var st = Darwin.stat()
-                if lstat(child.path, &st) == 0,
-                   (st.st_mode & S_IFMT) == S_IFREG,
-                   st.st_nlink <= 1 {
-                    _ = Darwin.unlink(child.path)
-                    prunedOrUpdated += 1
-                    changed = true
-                }
-            }
-        }
+        // Untracked files can be the only remaining copy; leave them untouched.
 
         if changed {
             try? writeEntries(entries, to: indexFileURL)
@@ -298,9 +269,26 @@ public actor RecentDownloadsHardlinkStore {
 
     private func trimExcessLocked() {
         while cachedEntries.count > maxItems {
-            let oldest = cachedEntries.removeLast()
-            _ = Darwin.unlink(oldest.linkPath)
+            let index = cachedEntries.count - 1
+            do {
+                try Self.retire(cachedEntries[index], in: recentDirectory, using: retireItem)
+                cachedEntries.remove(at: index)
+            } catch { break }
         }
+    }
+
+    private static func retire(_ entry: RecentHardlinkEntry, in directory: URL, using action: @Sendable (URL) throws -> Void) throws {
+        let url = URL(fileURLWithPath: entry.linkPath).standardizedFileURL
+        guard url.deletingLastPathComponent().resolvingSymlinksInPath() == directory.standardizedFileURL.resolvingSymlinksInPath() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let (fingerprint, stat) = try FileFingerprint.inspect(url)
+        guard (stat.st_mode & S_IFMT) == S_IFREG,
+              fingerprint.volumeID == entry.fingerprint.volumeID,
+              fingerprint.inode == entry.fingerprint.inode else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try action(url)
     }
 
     private func saveEntries() throws {

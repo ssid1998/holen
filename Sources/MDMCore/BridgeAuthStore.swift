@@ -75,12 +75,14 @@ public final class BridgeAuthStore: @unchecked Sendable {
         let currentExt = extensionTokens
         lock.unlock()
 
-        if clientType == "extension" {
+        switch clientType {
+        case "extension":
             return currentExt.contains(where: { Self.constantTimeEqual(token, $0) })
-                || Self.constantTimeEqual(token, currentCLI)
+        case "cli":
+            return Self.constantTimeEqual(token, currentCLI)
+        default:
+            return false
         }
-        return Self.constantTimeEqual(token, currentCLI)
-            || currentExt.contains(where: { Self.constantTimeEqual(token, $0) })
     }
 
     public static func readToken(from url: URL) -> String? {

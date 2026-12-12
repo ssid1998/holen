@@ -44,7 +44,7 @@ struct DownloadInfoView: View {
                             TextField("", text: savePath).textFieldStyle(.roundedBorder).disabled(draft.loading)
                             Button("…", action: chooseLocation).disabled(draft.loading)
                         }
-                    }
+                    }.disabled(Trial.enabled)
                     GridRow {
                         Text("Description")
                         TextField("", text: $draft.note).textFieldStyle(.roundedBorder)

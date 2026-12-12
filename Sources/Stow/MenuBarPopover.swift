@@ -1,15 +1,26 @@
 import AppKit
 import MDMCore
+import QuickLookThumbnailing
+import StowOrganizer
 import SwiftUI
 
 /// The menu-bar companion: total speed in the bar, active downloads in the popover.
 struct MenuBarLabel: View {
     @Environment(DownloadManager.self) private var manager
 
+    /// The Needle Down Burst mark as a template image, so macOS tints it for light, dark and highlighted menu bars.
+    @MainActor private static let markImage: NSImage = {
+        let renderer = ImageRenderer(content: StowMarkShape().fill(.black).frame(width: 18, height: 16).padding(1))
+        renderer.scale = 4
+        let image = renderer.nsImage ?? NSImage()
+        image.isTemplate = true
+        return image
+    }()
+
     var body: some View {
         let speed = manager.live.values.reduce(0) { $0 + $1.speed }
         HStack(spacing: 3) {
-            Image(systemName: "arrow.down.circle")
+            Image(nsImage: Self.markImage)
             if speed > 1 { Text(Format.speed(speed)).monospacedDigit() }
         }
     }
@@ -17,7 +28,17 @@ struct MenuBarLabel: View {
 
 struct MenuBarPopover: View {
     @Environment(DownloadManager.self) private var manager
+    @Environment(OrganizerModel.self) private var organizer
+    @State private var recent: [RecentHardlinkEntry] = []
+    @State private var gridMode = false
     @Environment(\.openWindow) private var openWindow
+
+    private func fileProvider(_ item: RecentHardlinkEntry) -> NSItemProvider {
+        let url = URL(fileURLWithPath: item.originalPath)
+        guard let fp = try? FileFingerprint.inspect(url).fingerprint,
+              fp.volumeID == item.fingerprint.volumeID, fp.inode == item.fingerprint.inode else { return NSItemProvider() }
+        return NSItemProvider(object: url as NSURL)
+    }
 
     private var running: [Download] {
         manager.downloads.filter { $0.status.isActive || $0.status == .queued }
@@ -27,7 +48,7 @@ struct MenuBarPopover: View {
         let speed = manager.live.values.reduce(0) { $0 + $1.speed }
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(running.isEmpty ? "Stow" : "Stow · \(running.count) active").font(.headline)
+                Text(running.isEmpty ? "Holen" : "Holen · \(running.count) active").font(.headline)
                 Spacer()
                 if speed > 1 { Text(Format.speed(speed)).monospacedDigit().foregroundStyle(.secondary) }
             }
@@ -45,9 +66,59 @@ struct MenuBarPopover: View {
                     }
                 }
             }
+            if recent.isEmpty {
+                Divider()
+                Text("Recent Downloads").font(.headline)
+                Text("Files appear here after you sort them. Drag a file to another app or restore it to its original folder.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Divider()
+                HStack {
+                    Text("Recent Downloads").font(.headline)
+                    Spacer()
+                    Button { gridMode.toggle() } label: { Image(systemName: gridMode ? "list.bullet" : "square.grid.2x2") }
+                        .accessibilityLabel(gridMode ? "Show recent downloads as a list" : "Show recent downloads as a grid")
+                }
+                ScrollView {
+                    if gridMode {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 10) {
+                            ForEach(recent, id: \.linkPath) { item in
+                                VStack(spacing: 3) {
+                                    Button { NSWorkspace.shared.open(URL(fileURLWithPath: item.originalPath)) } label: {
+                                        RecentThumbnail(url: URL(fileURLWithPath: item.originalPath))
+                                    }.buttonStyle(.plain)
+                                    .accessibilityLabel(URL(fileURLWithPath: item.originalPath).lastPathComponent)
+                                    .onDrag { fileProvider(item) }
+                                    Text(URL(fileURLWithPath: item.originalPath).lastPathComponent).font(.caption2).lineLimit(1)
+                                    Button("Restore") { Task { await organizer.restoreRecent(item, manager: manager); recent = await organizer.recentEntries() } }.font(.caption2)
+                                }
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(recent, id: \.linkPath) { item in
+                                HStack {
+                                    VStack(alignment: .leading) {
+                                        Button(URL(fileURLWithPath: item.originalPath).lastPathComponent) { NSWorkspace.shared.open(URL(fileURLWithPath: item.originalPath)) }.lineLimit(1)
+                                            .onDrag { fileProvider(item) }
+                                        Text("→ " + URL(fileURLWithPath: item.originalPath).deletingLastPathComponent().lastPathComponent).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Restore") { Task { await organizer.restoreRecent(item, manager: manager); recent = await organizer.recentEntries() } }
+                                }.font(.caption)
+                            }
+                        }
+                    }
+                }.frame(maxHeight: 220)
+            }
             Divider()
             HStack {
-                Button("Open MDM") {
+                Button("Tidy Downloads…") {
+                    openWindow(id: "main")
+                    NSApp.activate()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NotificationCenter.default.post(name: .showTidy, object: nil) }
+                }
+                Spacer()
+                Button("Open Holen") {
                     openWindow(id: "main")
                     NSApp.activate()
                 }
@@ -61,6 +132,25 @@ struct MenuBarPopover: View {
             .buttonStyle(.borderless)
         }
         .padding(14)
-        .frame(width: 300)
+        .frame(width: 320)
+        .task { recent = await organizer.recentEntries() }
+    }
+}
+
+private struct RecentThumbnail: View {
+    let url: URL
+    @State private var image: NSImage?
+    var body: some View {
+        Group {
+            if let image { Image(nsImage: image).resizable().scaledToFit() }
+            else { Image(systemName: "doc").font(.title2).foregroundStyle(.secondary) }
+        }
+        .frame(width: 56, height: 48)
+        .task(id: url) {
+            let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 112, height: 96), scale: 1, representationTypes: .thumbnail)
+            image = await withCheckedContinuation { continuation in
+                QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { thumbnail, _ in continuation.resume(returning: thumbnail?.nsImage) }
+            }
+        }
     }
 }

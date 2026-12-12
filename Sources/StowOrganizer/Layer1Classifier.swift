@@ -54,6 +54,7 @@ public enum MatchSource: Equatable, Sendable {
     case sourceApp(String)
     case filenamePattern(String)
     case fileExtension(String)
+    case ai
 }
 
 public struct ClassificationMatch: Equatable, Sendable {

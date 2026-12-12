@@ -195,9 +195,14 @@ public enum StowCLIParser {
 }
 
 public enum StowCLIRunner {
+    #if STOW_BETA
+    public static let supportFolder = "Stow Beta"
+    #else
+    public static let supportFolder = "Stow"
+    #endif
     public static var defaultTokenURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Stow/api-token")
+            .appendingPathComponent(supportFolder).appendingPathComponent("api-token")
     }
 
     @discardableResult

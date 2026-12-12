@@ -21,6 +21,14 @@ private final class TempSandbox {
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
     }
 
+    func recentStore(indexURL: URL, maxItems: Int = 30) -> RecentDownloadsHardlinkStore {
+        let trash = root.appendingPathComponent("TestTrash", isDirectory: true)
+        return RecentDownloadsHardlinkStore(recentDirectory: recent, indexFileURL: indexURL, maxItems: maxItems, retireItem: { url in
+            try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent))
+        })
+    }
+
     func cleanup() {
         // Clear any uchg flags before deleting temp directories.
         if let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) {
@@ -281,6 +289,25 @@ final class FS02_LocksAndCooldownTests: XCTestCase {
 }
 
 final class FS03_ExistingSubfoldersTests: XCTestCase {
+    func testApprovalPersistsAndDoesNotTransferToReplacementFolder() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let folder = sandbox.downloads.appendingPathComponent("Documents")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        let first = ExclusiveMover(journal: journal)
+        let approved = await first.approveExistingFolder(folder)
+        XCTAssertTrue(approved)
+        let restarted = ExclusiveMover(journal: journal)
+        let persisted = await restarted.isExistingFolderApproved(folder)
+        XCTAssertTrue(persisted)
+        // Rename the original away so the new directory cannot reuse its inode.
+        try FileManager.default.moveItem(at: folder, to: sandbox.root.appendingPathComponent("old-folder"))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let replacementApproved = await restarted.isExistingFolderApproved(folder)
+        XCTAssertFalse(replacementApproved)
+    }
+
     func testPreExistingSubfoldersAreUntouchedAndRequireApproval() async throws {
         let sandbox = try TempSandbox()
         defer { sandbox.cleanup() }
@@ -440,10 +467,7 @@ final class FS07_UndoAndJournalTests: XCTestCase {
             stabilityInterval: 0,
             stabilitySamples: 1
         ))
-        let recent = RecentDownloadsHardlinkStore(
-            recentDirectory: sandbox.recent,
-            indexFileURL: sandbox.support.appendingPathComponent("recent.json")
-        )
+        let recent = sandbox.recentStore(indexURL: sandbox.support.appendingPathComponent("recent.json"))
         let mover = ExclusiveMover(journal: journal, safetyGate: gate, recentStore: recent)
 
         // 1. Happy path restore + auto-sort exclusion + hardlink removal
@@ -612,11 +636,7 @@ final class RecentDownloadsHardlinkStoreTests: XCTestCase {
         let sandbox = try TempSandbox()
         defer { sandbox.cleanup() }
 
-        let store = RecentDownloadsHardlinkStore(
-            recentDirectory: sandbox.recent,
-            indexFileURL: sandbox.support.appendingPathComponent("recent-index.json"),
-            maxItems: 30
-        )
+        let store = sandbox.recentStore(indexURL: sandbox.support.appendingPathComponent("recent-index.json"))
 
         let invoicesDir = sandbox.downloads.appendingPathComponent("Invoices")
         let workDir = sandbox.downloads.appendingPathComponent("Work")
@@ -652,9 +672,9 @@ final class RecentDownloadsHardlinkStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: entryB.linkPath))
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileA.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileB.path))
-        XCTAssertEqual(FileFingerprint.linkCount(of: fileA), 1)
+        XCTAssertEqual(FileFingerprint.linkCount(of: fileA), 2)
         XCTAssertEqual(try String(contentsOf: fileA, encoding: .utf8), "invoice-report")
-        XCTAssertEqual(FileFingerprint.linkCount(of: extras[2]), 1)
+        XCTAssertEqual(FileFingerprint.linkCount(of: extras[2]), 2)
         XCTAssertEqual(FileFingerprint.linkCount(of: extras[32]), 2)
     }
 }
@@ -664,16 +684,12 @@ final class RecentDownloadsHardlinkStoreTests: XCTestCase {
 import MDMCore
 
 extension RecentDownloadsHardlinkStoreTests {
-    func testReconcilePrunesOrphanedHardlinkWhenSortedOriginalIsDeleted() async throws {
+    func testReconcilePreservesLastCopyWhenSortedOriginalIsDeleted() async throws {
         let sandbox = try TempSandbox()
         defer { sandbox.cleanup() }
 
         let indexURL = sandbox.support.appendingPathComponent("recent-index.json")
-        let store = RecentDownloadsHardlinkStore(
-            recentDirectory: sandbox.recent,
-            indexFileURL: indexURL,
-            maxItems: 30
-        )
+        let store = sandbox.recentStore(indexURL: indexURL)
 
         let docsDir = sandbox.downloads.appendingPathComponent("Documents")
         let original = try sandbox.writeFile(in: docsDir, name: "contract.pdf", contents: "important-bytes")
@@ -688,20 +704,48 @@ extension RecentDownloadsHardlinkStoreTests {
         let pruned = await store.reconcile()
         XCTAssertEqual(pruned, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: entry.linkPath))
+        let trashed = try FileManager.default.contentsOfDirectory(at: sandbox.root.appendingPathComponent("TestTrash"), includingPropertiesForKeys: nil)
+        XCTAssertEqual(try String(contentsOf: XCTUnwrap(trashed.first), encoding: .utf8), "important-bytes")
         let remaining = await store.entries()
         XCTAssertTrue(remaining.isEmpty)
 
-        // Also verify untracked st_nlink == 1 orphan inside recentDirectory is swept on init/reconcile.
+        // Untracked files are preserved on init and reconcile.
         let orphan = try sandbox.writeFile(in: sandbox.recent, name: "stray-orphan.txt", contents: "orphan")
         XCTAssertEqual(FileFingerprint.linkCount(of: orphan), 1)
-        let reloaded = RecentDownloadsHardlinkStore(
-            recentDirectory: sandbox.recent,
-            indexFileURL: indexURL,
-            maxItems: 30
-        )
+        let reloaded = sandbox.recentStore(indexURL: indexURL)
         let reloadedEntries = await reloaded.entries()
         XCTAssertTrue(reloadedEntries.isEmpty)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
+    }
+
+    func testRetirementFailureKeepsLastCopyAndIndex() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let original = try sandbox.writeFile(name: "valuable.txt", contents: "valuable")
+        let store = RecentDownloadsHardlinkStore(recentDirectory: sandbox.recent, indexFileURL: sandbox.support.appendingPathComponent("index.json"), retireItem: { _ in throw CocoaError(.fileWriteNoPermission) })
+        let entry = try await store.add(originalURL: original)
+        try FileManager.default.removeItem(at: original)
+        let count = await store.reconcile()
+        XCTAssertEqual(count, 0)
+        XCTAssertEqual(try String(contentsOfFile: entry.linkPath, encoding: .utf8), "valuable")
+        let entries = await store.entries()
+        XCTAssertEqual(entries.count, 1)
+    }
+
+    func testOriginalDisappearsDuringRetirement() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let original = try sandbox.writeFile(name: "race.txt", contents: "valuable")
+        let trash = sandbox.root.appendingPathComponent("TestTrash", isDirectory: true)
+        let store = RecentDownloadsHardlinkStore(recentDirectory: sandbox.recent, indexFileURL: sandbox.support.appendingPathComponent("index.json"), retireItem: { url in
+            try FileManager.default.removeItem(at: original)
+            try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent("saved"))
+        })
+        _ = try await store.add(originalURL: original)
+        let count = await store.reconcile(trackedDestinationPaths: [])
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(try String(contentsOf: trash.appendingPathComponent("saved"), encoding: .utf8), "valuable")
     }
 
     func testReconcileRelinksSafeSaveAndHonorsTrackedDestinationPaths() async throws {
@@ -709,11 +753,7 @@ extension RecentDownloadsHardlinkStoreTests {
         defer { sandbox.cleanup() }
 
         let indexURL = sandbox.support.appendingPathComponent("recent-index.json")
-        let store = RecentDownloadsHardlinkStore(
-            recentDirectory: sandbox.recent,
-            indexFileURL: indexURL,
-            maxItems: 30
-        )
+        let store = sandbox.recentStore(indexURL: indexURL)
 
         let docsDir = sandbox.downloads.appendingPathComponent("Documents")
         let original = try sandbox.writeFile(in: docsDir, name: "notes.txt", contents: "v1")
@@ -860,10 +900,7 @@ final class FS06_SweepPlanTests: XCTestCase {
             stabilitySamples: 2
         ))
         let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
-        let recent = RecentDownloadsHardlinkStore(
-            recentDirectory: sandbox.recent,
-            indexFileURL: sandbox.support.appendingPathComponent("recent.json")
-        )
+        let recent = sandbox.recentStore(indexURL: sandbox.support.appendingPathComponent("recent.json"))
         let mover = ExclusiveMover(journal: journal, safetyGate: gate, recentStore: recent)
         let metadataStore = SourceMetadataStore(storageURL: sandbox.support.appendingPathComponent("meta.json"))
         let planner = SweepPlanner(
@@ -942,10 +979,37 @@ final class FS06_SweepPlanTests: XCTestCase {
         let brandNew = try sandbox.writeFile(name: "fresh-arrival.pdf", contents: "new-pdf")
         let isNewEligible = await planner.isAutoSortEligible(for: brandNew)
         XCTAssertTrue(isNewEligible)
+        let otherRoot = sandbox.root.appendingPathComponent("OtherRoot")
+        let unrelated = try sandbox.writeFile(in: otherRoot, name: "other.pdf", contents: "leave-alone")
+        let otherEligible = await planner.isAutoSortEligible(for: unrelated)
+        XCTAssertFalse(otherEligible)
+        let otherResults = await planner.autoSortNewFiles(in: otherRoot)
+        XCTAssertTrue(otherResults.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
         let autoPlan = await planner.planAutoSortItem(at: brandNew, in: sandbox.downloads)
         XCTAssertEqual(autoPlan?.items.count, 1)
         let autoResult = await planner.apply(autoPlan!)
         XCTAssertEqual(autoResult.moved.count, 1)
+    }
+
+    func testRestoredFileRemainsProtectedAfterRestart() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1))
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        let mover = ExclusiveMover(journal: journal, safetyGate: gate)
+        let policy = sandbox.support.appendingPathComponent("policy.json")
+        let planner = SweepPlanner(safetyGate: gate, mover: mover, metadataStore: SourceMetadataStore(), policyStateURL: policy)
+        let original = try sandbox.writeFile(name: "restart-test.pdf", contents: "valuable")
+        let plan = await planner.preview(in: sandbox.downloads)
+        let applied = await planner.apply(plan)
+        let move = try XCTUnwrap(applied.moved.first)
+        let restored = try await mover.restore(entryID: move.entryID)
+        XCTAssertEqual(restored.restoredURL.resolvingSymlinksInPath(), original.resolvingSymlinksInPath())
+        let restarted = SweepPlanner(safetyGate: SafetyGate(configuration: SafetyGateConfiguration(knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1)), mover: ExclusiveMover(journal: journal), metadataStore: SourceMetadataStore(), policyStateURL: policy)
+        let results = await restarted.autoSortNewFiles(in: sandbox.downloads)
+        XCTAssertTrue(results.isEmpty)
+        XCTAssertEqual(try String(contentsOf: original, encoding: .utf8), "valuable")
     }
 
     func testApplySkipsModifiedFileAndEnforcesExistingFolderApproval() async throws {
@@ -987,8 +1051,283 @@ final class FS06_SweepPlanTests: XCTestCase {
         // Now approve "Documents" folder and re-apply: pdf1 moves, pdf2 still skipped as changed, existing.pdf untouched.
         let approvedResult = await planner.apply(plan, approvedExistingFolders: [existingDocs])
         XCTAssertEqual(approvedResult.moved.count, 1)
-        XCTAssertEqual(approvedResult.moved[0].sourceURL.lastPathComponent, "new-1.pdf")
+        XCTAssertEqual(approvedResult.moved.first?.sourceURL.lastPathComponent, "new-1.pdf", "\(approvedResult.failures)")
         XCTAssertEqual(approvedResult.skippedGateOrChanged.count, 1)
         XCTAssertEqual(try String(contentsOf: keepDoc, encoding: .utf8), "keep-me")
+    }
+}
+
+private actor RecordingAIEngine: AIClassificationEngine {
+    var calls: [AIClassificationInput] = []
+    let answer: String
+    init(answer: String) { self.answer = answer }
+    func chooseFolder(for input: AIClassificationInput) async throws -> String {
+        calls.append(input)
+        return answer
+    }
+    func captured() -> [AIClassificationInput] { calls }
+}
+
+final class Layer2PrivacyTests: XCTestCase {
+    func testInputBoundaryAndRulePrecedence() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let contents = String(repeating: "a", count: 5000) + "SHOULD_NOT_APPEAR"
+        let file = try sandbox.writeFile(name: "sample.txt", contents: contents)
+        let engine = RecordingAIEngine(answer: "Documents")
+        let classifier = Layer2Classifier(engine: engine)
+        let metadata = SourceMetadata(sourceURLs: ["https://name:password@example.com/path?token=secret#fragment"])
+        let generic = ClassificationMatch(destinationFolder: "Documents", reason: "Extension", source: .fileExtension("txt"))
+        let result = await classifier.classify(fileURL: file, metadata: metadata, layer1: generic, folders: ["Documents"])
+        XCTAssertEqual(result?.destinationFolder, "Documents")
+        let captured = await engine.captured()
+        let input = try XCTUnwrap(captured.first)
+        XCTAssertEqual(input.sourceURL, "https://example.com/path")
+        XCTAssertLessThanOrEqual(input.snippet.utf8.count, 2048)
+        XCTAssertFalse(input.snippet.contains("SHOULD_NOT_APPEAR"))
+        let rule = ClassificationMatch(destinationFolder: "Invoices", reason: "Rule", source: .userRule(UUID()))
+        let override = await classifier.classify(fileURL: file, metadata: metadata, layer1: rule, folders: ["Documents"])
+        XCTAssertNil(override)
+        let after = await engine.captured()
+        XCTAssertEqual(after.count, 1)
+        let binary = try sandbox.writeFile(name: "binary.bin", contents: "private-content")
+        XCTAssertTrue(Layer2Classifier.snippet(binary).isEmpty)
+    }
+
+    func testInvalidAnswersNeverCreatePathsAndPauseAfterFailures() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile(name: "unknown.txt")
+        let engine = RecordingAIEngine(answer: "../../escape")
+        let classifier = Layer2Classifier(engine: engine)
+        for _ in 0..<4 {
+            let result = await classifier.classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
+            XCTAssertNil(result)
+        }
+        let calls = await engine.captured()
+        XCTAssertEqual(calls.count, 3)
+    }
+}
+
+private actor NoSnippetAIEngine: AIClassificationEngine {
+    nonisolated let includeSnippet = false
+    var seen: AIClassificationInput?
+    func chooseFolder(for input: AIClassificationInput) async throws -> String { seen = input; return "Documents" }
+    func captured() -> AIClassificationInput? { seen }
+}
+
+private struct SlowAIEngine: AIClassificationEngine {
+    func chooseFolder(for input: AIClassificationInput) async throws -> String {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().asyncAfter(deadline: .now() + 4) { continuation.resume() }
+        }
+        return "Documents"
+    }
+}
+
+extension Layer2PrivacyTests {
+    func testCloudStyleEngineReceivesNoSnippetAndBinaryIsRejected() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let text = try sandbox.writeFile(name: "private.txt", contents: "sensitive text")
+        let engine = NoSnippetAIEngine()
+        let classifier = Layer2Classifier(engine: engine)
+        _ = await classifier.classify(fileURL: text, metadata: nil, layer1: nil, folders: ["Documents"])
+        let captured = await engine.captured()
+        XCTAssertEqual(captured?.snippet, "")
+        let binary = sandbox.downloads.appendingPathComponent("fake.txt")
+        try Data([0, 1, 2, 3, 4]).write(to: binary)
+        XCTAssertEqual(Layer2Classifier.snippet(binary), "")
+    }
+
+    func testTimeoutReturnsWithoutWaitingForUncooperativeEngine() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile(name: "slow.txt")
+        let classifier = Layer2Classifier(engine: SlowAIEngine())
+        let start = Date()
+        let result = await classifier.classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
+        XCTAssertNil(result)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3.8)
+    }
+}
+
+extension Layer2PrivacyTests {
+    func testBYOKFaultsAndEndpointValidation() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile(name: "private.txt", contents: "never send this")
+        let httpFailure = BYOKClassificationEngine(endpoint: "https://example.invalid/v1/chat/completions", model: "test", keyProvider: { "test-key" }, transport: { request in
+            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            XCTAssertFalse(body.contains("never send this"))
+            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
+        })
+        let classifier = Layer2Classifier(engine: httpFailure)
+        let result = await classifier.classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
+        XCTAssertNil(result)
+        let malformed = BYOKClassificationEngine(endpoint: "https://example.invalid/v1/chat/completions", model: "test", keyProvider: { "test-key" }, transport: { request in
+            (Data("not json".utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let badJSON = await Layer2Classifier(engine: malformed).classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
+        XCTAssertNil(badJSON)
+        let insecure = BYOKClassificationEngine(endpoint: "http://example.invalid", model: "test", keyProvider: { "test-key" }, transport: { _ in XCTFail("Insecure endpoint must not be contacted"); throw AIClassificationError.unavailable })
+        let noHTTP = await Layer2Classifier(engine: insecure).classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
+        XCTAssertNil(noHTTP)
+    }
+}
+
+extension Layer2PrivacyTests {
+    func testLiveAppleModelWithSyntheticInput() async throws {
+        guard ProcessInfo.processInfo.environment["STOW_LIVE_AI"] == "1" else { throw XCTSkip("Live AI check is opt-in") }
+        let input = AIClassificationInput(filename: "invoice-2026.pdf", sourceURL: nil, sourceApp: nil, size: 10, snippet: "Synthetic sample invoice.", folders: ["Documents", "Images", "Invoices"])
+        let start = Date()
+        let answer = try await AppleClassificationEngine().chooseFolder(for: input)
+        print("Synthetic Apple model answer: \(answer); seconds: \(Date().timeIntervalSince(start))")
+        XCTAssertTrue(input.folders.contains(answer))
+    }
+}
+
+extension Layer2PrivacyTests {
+    func testLiveSyntheticAccuracySet200() async throws {
+        guard ProcessInfo.processInfo.environment["STOW_LIVE_AI_EVAL"] == "1" else { throw XCTSkip("200-file live model evaluation is opt-in") }
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let examples: [(String, [String])] = [
+            ("Invoices", ["invoice", "receipt", "bill", "payment-confirmation", "tax-invoice", "purchase-receipt", "vendor-bill", "billing-statement", "order-receipt", "paid-invoice"]),
+            ("Images", ["photo", "portrait", "landscape", "camera-image", "family-picture", "illustration", "wallpaper", "photograph", "holiday-photo", "product-picture"]),
+            ("Research", ["research-paper", "journal-article", "academic-study", "literature-review", "conference-paper", "scientific-report", "dissertation", "research-notes", "thesis-study", "scholarly-article"]),
+            ("Code", ["source-code", "python-script", "program-code", "software-module", "javascript-function", "developer-script", "coding-example", "program-source", "api-code", "software-script"]),
+            ("Documents", ["meeting-notes", "business-letter", "project-proposal", "minutes", "memo", "work-report", "agenda", "policy-document", "office-letter", "presentation-notes"])
+        ]
+        let folders = examples.map(\.0)
+        let model = ProcessInfo.processInfo.environment["STOW_EVAL_MODEL"] ?? "apple"
+        let engine: any AIClassificationEngine = model == "apple" ? AppleClassificationEngine() : OllamaClassificationEngine(model: model)
+        var correct = 0
+        var total = 0
+        let start = Date()
+        for (expected, stems) in examples {
+            for stem in stems {
+                for variant in 1...4 {
+                    let file = try sandbox.writeFile(name: "\(stem)-\(variant).txt", contents: "Synthetic sample file.")
+                    let generic = ClassificationMatch(destinationFolder: "Documents", reason: "Extension", source: .fileExtension("txt"))
+                    let classifier = Layer2Classifier(engine: engine)
+                    let result = await classifier.classify(fileURL: file, metadata: nil, layer1: generic, folders: folders)
+                    if result?.destinationFolder == expected { correct += 1 }
+                    total += 1
+                    if total.isMultiple(of: 25) {
+                        FileHandle.standardOutput.write(Data("Synthetic model evaluation: \(total)/200\n".utf8))
+                    }
+                }
+            }
+        }
+        let accuracy = Double(correct) / Double(total)
+        FileHandle.standardOutput.write(Data("Synthetic \(model) model accuracy: \(correct)/\(total), \(accuracy), seconds: \(Date().timeIntervalSince(start))\n".utf8))
+        XCTAssertGreaterThanOrEqual(accuracy, 0.85, "Proposed synthetic accuracy gate")
+    }
+}
+
+extension FS06_SweepPlanTests {
+    func testPreviewDoesNotRewriteMetadataStore() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile(name: "notes.txt")
+        let metadataURL = sandbox.support.appendingPathComponent("metadata.json")
+        let metadata = SourceMetadataStore(storageURL: metadataURL)
+        await metadata.annotate(url: file, sourceApp: "Safari", sourceURLs: ["https://example.test/notes"])
+        let before = try Data(contentsOf: metadataURL)
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1))
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        let planner = SweepPlanner(safetyGate: gate, mover: ExclusiveMover(journal: journal), metadataStore: metadata)
+        _ = await planner.preview(in: sandbox.downloads)
+        XCTAssertEqual(try Data(contentsOf: metadataURL), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sandbox.support.appendingPathComponent("undo.jsonl").path))
+    }
+}
+
+extension Layer2PrivacyTests {
+    func testLiveAppleDiagnostics() async throws {
+        guard ProcessInfo.processInfo.environment["STOW_LIVE_AI"] == "1" else { throw XCTSkip("Live AI check is opt-in") }
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let samples = [("invoice", "Invoices"), ("photo", "Images"), ("research-paper", "Research"), ("python-script", "Code"), ("meeting-notes", "Documents")]
+        let folders = ["Invoices", "Images", "Research", "Code", "Documents"]
+        let classifier = Layer2Classifier(engine: AppleClassificationEngine())
+        for (stem, expected) in samples {
+            for i in 1...3 {
+                let file = try sandbox.writeFile(name: "\(stem)-\(i).txt", contents: "Synthetic sample file.")
+                let generic = ClassificationMatch(destinationFolder: "Documents", reason: "Extension", source: .fileExtension("txt"))
+                let result = await classifier.classify(fileURL: file, metadata: nil, layer1: generic, folders: folders)
+                FileHandle.standardOutput.write(Data("Synthetic case \(stem): expected \(expected), got \(result?.destinationFolder ?? "nil")\n".utf8))
+            }
+        }
+    }
+}
+
+extension FS07_UndoAndJournalTests {
+    func testCorruptJournalStopsManualMoves() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let journalURL = sandbox.support.appendingPathComponent("undo.jsonl")
+        try Data("{broken\n".utf8).write(to: journalURL)
+        let source = try sandbox.writeFile(name: "valuable.pdf", contents: "valuable")
+        let mover = ExclusiveMover(journal: UndoJournal(fileURL: journalURL))
+        do {
+            _ = try await mover.move(sourceURL: source, toDirectory: sandbox.downloads.appendingPathComponent("Documents"), reason: "test")
+            XCTFail("Corrupt undo history must stop moves")
+        } catch { }
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "valuable")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sandbox.downloads.appendingPathComponent("Documents").path))
+    }
+}
+
+extension FS07_UndoAndJournalTests {
+    func testInterruptedRestoreIsRecoveredBeforeSorting() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let sorted = try sandbox.writeFile(in: sandbox.downloads.appendingPathComponent("Documents"), name: "recovery.pdf", contents: "valuable")
+        let restored = sandbox.downloads.appendingPathComponent("recovery.pdf")
+        let fingerprint = try FileFingerprint.inspect(sorted).fingerprint
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        let id = try await journal.recordIntent(batchID: UUID(), sourceURL: restored, destinationDirectory: sorted.deletingLastPathComponent(), desiredFileName: sorted.lastPathComponent, fingerprint: fingerprint, reason: "test")
+        try await journal.recordDone(id: id, actualDestinationURL: sorted)
+        try await journal.beginRestore(id: id, from: sorted, to: restored, fingerprint: fingerprint)
+        try FileManager.default.moveItem(at: sorted, to: restored)
+        let pendingBefore = await journal.hasPendingRestore()
+        XCTAssertTrue(pendingBefore)
+        _ = try await journal.reconcileUnfinished()
+        let pendingAfter = await journal.hasPendingRestore()
+        XCTAssertFalse(pendingAfter)
+        let recovered = try await journal.entry(id: id)
+        XCTAssertEqual(recovered?.status, .restored)
+        XCTAssertEqual(try String(contentsOf: restored, encoding: .utf8), "valuable")
+    }
+}
+
+private actor CancelAwareAIEngine: AIClassificationEngine {
+    var calls = 0
+    func chooseFolder(for input: AIClassificationInput) async throws -> String {
+        calls += 1
+        try await Task.sleep(nanoseconds: 20_000_000_000)
+        return "Documents"
+    }
+    func callCount() -> Int { calls }
+}
+
+extension Layer2PrivacyTests {
+    func testDisablingAIStopsPendingWorkAndPreventsFurtherCalls() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile(name: "sample.txt")
+        let engine = CancelAwareAIEngine()
+        let classifier = Layer2Classifier(engine: engine)
+        let task = Task { await classifier.classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"]) }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await classifier.invalidate()
+        let stopped = await task.value
+        XCTAssertNil(stopped)
+        let later = await classifier.classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
+        XCTAssertNil(later)
+        let count = await engine.callCount()
+        XCTAssertEqual(count, 1)
     }
 }

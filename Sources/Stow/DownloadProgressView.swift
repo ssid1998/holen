@@ -1,5 +1,6 @@
 import AppKit
 import MDMCore
+import StowOrganizer
 import SwiftUI
 
 /// IDM's per-download window: status, speed limiter, and completion options, with the green bar
@@ -168,28 +169,25 @@ private struct CompletionTab: View {
     }
 }
 
-/// IDM's green progress bar.
+/// Progress track shared by the transfer list and inspector.
 struct IDMProgressBar: View {
     let value: Double
-    /// Grey instead of green, for a stopped download.
     var dimmed = false
-    /// The thin version used inside table rows.
     var compact = false
-
-    static let green = LinearGradient(colors: [Color(red: 0.55, green: 0.85, blue: 0.4), Color(red: 0.25, green: 0.65, blue: 0.2)],
-                                      startPoint: .top, endPoint: .bottom)
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage(StowAccentOption.defaultsKey) private var accentOption = StowAccentOption.amber.rawValue
 
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
-                Rectangle().fill(Color(white: 0.9))
+                Rectangle().fill(Theme.progressTrack(scheme))
                 Rectangle()
-                    .fill(dimmed ? AnyShapeStyle(Color(white: 0.72)) : AnyShapeStyle(Self.green))
+                    .fill(dimmed ? Theme.textMuted(scheme) : Theme.accent(StowAccentOption(rawValue: accentOption) ?? .amber, scheme: scheme))
                     .frame(width: geometry.size.width * min(1, max(0, value)))
             }
-            .clipShape(RoundedRectangle(cornerRadius: compact ? 3 : 0))
-            .overlay { if !compact { Rectangle().stroke(Color(white: 0.6)) } }
+            .clipShape(RoundedRectangle(cornerRadius: compact ? 2 : 3))
         }
+        .accessibilityValue(value.formatted(.percent.precision(.fractionLength(0))))
     }
 }
 
@@ -232,24 +230,25 @@ private struct ConnectionsTable: View {
 /// IDM's signature view: one bar per file, each connection's segment filling in from its own start offset.
 struct SegmentBar: View {
     let part: Part
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage(StowAccentOption.defaultsKey) private var accentOption = StowAccentOption.amber.rawValue
 
     var body: some View {
         Canvas { context, size in
             let track = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 3)
-            context.fill(track, with: .color(.secondary.opacity(0.15)))
+            context.fill(track, with: .color(Theme.progressTrack(scheme)))
             guard let total = part.totalBytes, total > 0 else { return }
             let scale = size.width / CGFloat(total)
             context.clip(to: track)
             for segment in part.segments {
                 let rect = CGRect(x: CGFloat(segment.start) * scale, y: 0, width: CGFloat(segment.received) * scale, height: size.height)
-                context.fill(Path(rect), with: .linearGradient(Gradient(colors: [Color(red: 0.55, green: 0.85, blue: 0.4), Color(red: 0.25, green: 0.65, blue: 0.2)]),
-                                                               startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
+                context.fill(Path(rect), with: .color(Theme.accent(StowAccentOption(rawValue: accentOption) ?? .amber, scheme: scheme)))
                 if segment.start > 0 {
                     context.fill(Path(CGRect(x: CGFloat(segment.start) * scale, y: 0, width: 1, height: size.height)),
                                  with: .color(.primary.opacity(0.35)))
                 }
             }
         }
-        .frame(height: 14)
+        .frame(height: 8)
     }
 }
