@@ -5,7 +5,7 @@ import SwiftUI
 
 struct OnboardingView: View {
     enum Step: Int, CaseIterable {
-        case access, sorter, categories, browser
+        case access, sorter, categories, browser, media
 
         var title: String {
             switch self {
@@ -13,6 +13,7 @@ struct OnboardingView: View {
             case .sorter: "Choose Your AI Sorter"
             case .categories: "Choose Your Folders"
             case .browser: "Connect Your Browser"
+            case .media: "Download video and audio"
             }
         }
     }
@@ -38,6 +39,8 @@ struct OnboardingView: View {
     @AppStorage("aiCloudEndpoint") private var endpointPreference = ""
     @AppStorage("aiCloudModel") private var cloudModelPreference = ""
     @AppStorage("aiCloudSnippet") private var cloudSnippetPreference = false
+    @AppStorage(MediaResolver.enabledKey) private var mediaDownloadsPreference = false
+    @AppStorage(MediaResolver.verifiedVersionKey) private var mediaVerifiedVersionPreference = ""
 
     @State private var step: Step = .access
     @State private var working = false
@@ -55,6 +58,8 @@ struct OnboardingView: View {
     @State private var review: CategoryReview?
     @State private var categories: [CategoryDraft] = []
     @State private var tidy = false
+    @State private var wantsMediaDownloads = false
+    @State private var mediaStatus: MediaSetupStatus = .notSetUp
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -67,12 +72,13 @@ struct OnboardingView: View {
             case .sorter: sorterStep
             case .categories: categoriesStep
             case .browser: browserStep
+            case .media: mediaStep
             }
             if let error {
                 Label(error, systemImage: "exclamationmark.circle").font(.callout)
             }
             HStack {
-                if step != .browser {
+                if step != .media {
                     Button("Set Up Later") { close(false) }.disabled(working)
                 }
                 if step != .access {
@@ -97,6 +103,8 @@ struct OnboardingView: View {
             endpoint = endpointPreference
             cloudModel = cloudModelPreference
             cloudAutomatic = cloudAutomaticPreference
+            wantsMediaDownloads = mediaDownloadsPreference && !mediaVerifiedVersionPreference.isEmpty
+            mediaStatus = .notSetUp
         }
     }
 
@@ -207,6 +215,61 @@ struct OnboardingView: View {
         }
     }
 
+    private var mediaStep: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if organizer.isIsolated {
+                Text("Video and audio downloads are disabled in this isolated session.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Holen can download video and audio from supported pages. This uses a separate helper that Holen downloads when you enable the feature.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("Enable video and audio downloads", isOn: $wantsMediaDownloads)
+                    .disabled(working)
+                Text("You can change this later in Settings → Media.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                mediaStatusView
+            }
+        }
+        .onChange(of: wantsMediaDownloads) { _, enabled in
+            if !enabled {
+                mediaStatus = .notSetUp
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var mediaStatusView: some View {
+        switch mediaStatus {
+        case .notSetUp:
+            EmptyView()
+        case .preparing:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Preparing…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        case .ready(let version):
+            Label(
+                version.isEmpty ? "Media helper is ready." : "Media helper is ready (yt-dlp \(version)).",
+                systemImage: "checkmark.circle.fill"
+            )
+            .font(.callout)
+            .foregroundStyle(.green)
+        case .blockedBySystemSecurity:
+            Label(mediaStatus.userMessage ?? "", systemImage: "exclamationmark.triangle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .failed(let message):
+            Label(message, systemImage: "exclamationmark.circle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     @ViewBuilder private var nextAction: some View {
         switch step {
         case .access:
@@ -217,7 +280,50 @@ struct OnboardingView: View {
             Button("Start with New Downloads") { confirmCategories(tidyExisting: false) }
                 .keyboardShortcut(.defaultAction).disabled(working || review == nil)
         case .browser:
-            Button("Finish Setup", action: finish).keyboardShortcut(.defaultAction).disabled(working)
+            Button("Continue") { step = .media }.keyboardShortcut(.defaultAction).disabled(working)
+        case .media:
+            if organizer.isIsolated || !wantsMediaDownloads {
+                Button("Finish Setup") { finish(enableMedia: false) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(working)
+            } else if mediaStatus.isReady {
+                Button("Finish Setup") { finish(enableMedia: true) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(working)
+            } else if case .failed = mediaStatus {
+                HStack(spacing: 8) {
+                    Button("Continue Without It") { finish(enableMedia: false) }
+                        .disabled(working)
+                    Button("Try Again") { Task { await prepareMediaAndFinishIfReady() } }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(working)
+                }
+            } else if case .blockedBySystemSecurity = mediaStatus {
+                Button("Continue Without It") { finish(enableMedia: false) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(working)
+            } else {
+                Button("Continue") { Task { await prepareMediaAndFinishIfReady() } }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(working)
+            }
+        }
+    }
+
+    private func prepareMediaAndFinishIfReady() async {
+        error = nil
+        working = true
+        mediaStatus = .preparing
+        let status = await manager.media.prepare()
+        mediaStatus = status
+        working = false
+        switch status {
+        case .ready(let version):
+            mediaVerifiedVersionPreference = version
+            finish(enableMedia: true)
+        case .blockedBySystemSecurity, .failed, .notSetUp, .preparing:
+            mediaDownloadsPreference = false
+            mediaVerifiedVersionPreference = ""
         }
     }
 
@@ -294,7 +400,7 @@ struct OnboardingView: View {
         }
     }
 
-    private func finish() {
+    private func finish(enableMedia: Bool) {
         error = nil
         working = true
         Task {
@@ -310,6 +416,10 @@ struct OnboardingView: View {
             endpointPreference = endpoint
             cloudModelPreference = cloudModel
             cloudAutomaticPreference = allowCloud
+            mediaDownloadsPreference = enableMedia
+            if !enableMedia {
+                mediaVerifiedVersionPreference = ""
+            }
             await organizer.configureAI(enabled: aiEnabled, engine: aiEngine.rawValue, ollamaModel: ollamaModel,
                                         cloudEndpoint: endpoint, cloudModel: cloudModel, cloudSnippet: cloudSnippetPreference,
                                         cloudAutomatic: allowCloud)

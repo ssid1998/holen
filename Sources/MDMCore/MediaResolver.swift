@@ -1,5 +1,34 @@
 import CryptoKit
+import Darwin
 import Foundation
+
+public enum MediaSetupStatus: Equatable, Sendable {
+    case notSetUp
+    case preparing
+    case ready(version: String)
+    case blockedBySystemSecurity
+    case failed(String)
+
+    public var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+
+    public var userMessage: String? {
+        switch self {
+        case .notSetUp:
+            return nil
+        case .preparing:
+            return "Preparing…"
+        case .ready(let version):
+            return version.isEmpty ? "Ready." : "Ready (yt-dlp \(version))."
+        case .blockedBySystemSecurity:
+            return "macOS couldn’t verify the media helper. Video and audio downloads aren’t available yet."
+        case .failed(let reason):
+            return reason
+        }
+    }
+}
 
 public enum MediaError: LocalizedError {
     case ytDlpUnavailable(String)
@@ -28,8 +57,12 @@ public enum MediaError: LocalizedError {
 /// unpacks itself on every run, and macOS re-scans those fresh files, which cost about 9 s per probe.
 public actor MediaResolver {
     public static let enabledKey = "mediaDownloadsEnabled"
+    public static let verifiedVersionKey = "mediaDownloadsVerifiedVersion"
     public static var isEnabled: Bool { isEnabled(defaults: .standard) }
     public static func isEnabled(defaults: UserDefaults) -> Bool { defaults.bool(forKey: enabledKey) }
+
+    public typealias BinaryInstaller = @Sendable (URL) async throws -> Void
+    public typealias ProcessRunner = @Sendable (URL, [String], [String: String]?) async throws -> ProcessResult
 
     private static let assetName = "yt-dlp_macos.zip"
     private static let releaseURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos.zip")!
@@ -39,6 +72,8 @@ public actor MediaResolver {
     private static let searchPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
 
     private let installDirectory: URL
+    private let installer: BinaryInstaller
+    private let processRunner: ProcessRunner
     private var binary: URL { installDirectory.appendingPathComponent("yt-dlp_macos") }
     private var cache: [URL: (date: Date, catalog: MediaCatalog)] = [:]
     private var install: Task<Void, Error>?
@@ -48,8 +83,18 @@ public actor MediaResolver {
     private var cookieJars: [URL: URL] = [:]
     private var referers: [URL: String] = [:]
 
-    public init(supportDirectory: URL) {
+    public init(
+        supportDirectory: URL,
+        installer: BinaryInstaller? = nil,
+        processRunner: ProcessRunner? = nil
+    ) {
         installDirectory = supportDirectory.appendingPathComponent("bin/yt-dlp")
+        self.installer = installer ?? { directory in
+            try await Self.download(into: directory)
+        }
+        self.processRunner = processRunner ?? { executable, arguments, environment in
+            try await Self.run(executable, arguments, environment: environment)
+        }
         cookieDirectory = supportDirectory.appendingPathComponent("Cookies")
         trustFile = supportDirectory.appendingPathComponent("trusted-certificates.pem")
         try? FileManager.default.removeItem(at: cookieDirectory)
@@ -94,7 +139,7 @@ public actor MediaResolver {
         try await ensureInstalled()
         // YouTube always has plain HTTPS formats, so its HLS manifest is a wasted request.
         let arguments = ["-J", "--no-playlist", "--no-warnings", "--extractor-args", "youtube:skip=hls"] + sharedArguments(for: page)
-        let result = try await Self.run(binary, arguments + [page.absoluteString], environment: trustEnvironment())
+        let result = try await processRunner(binary, arguments + [page.absoluteString], trustEnvironment())
         guard result.status == 0 else {
             let line = result.stderr.split(separator: "\n").last { $0.hasPrefix("ERROR") } ?? "yt-dlp failed"
             throw MediaError.extractionFailed(String(line).replacingOccurrences(of: "ERROR: ", with: ""))
@@ -142,26 +187,120 @@ public actor MediaResolver {
         return resolved
     }
 
-    /// Installs yt-dlp if needed and runs it once, so macOS scans the new files before the first real probe.
-    public func prepare() async {
-        guard (try? await ensureInstalled()) != nil else { return }
-        _ = try? await Self.run(binary, ["--version"])
+    public var isBinaryInstalled: Bool {
+        FileManager.default.isExecutableFile(atPath: binary.path)
+    }
+
+    /// Installs yt-dlp if needed and verifies that macOS allows running it.
+    @discardableResult
+    public func prepare() async -> MediaSetupStatus {
+        do {
+            try await ensureInstalled()
+        } catch let error as MediaError {
+            install = nil
+            return .failed(error.localizedDescription)
+        } catch {
+            install = nil
+            return .failed(MediaError.ytDlpUnavailable(error.localizedDescription).localizedDescription)
+        }
+        return await verifyInstalledBinary()
+    }
+
+    /// Verifies the already-installed binary without triggering a download.
+    public func verifyInstalledBinary() async -> MediaSetupStatus {
+        guard isBinaryInstalled else { return .notSetUp }
+        do {
+            let result = try await processRunner(binary, ["--version"], nil)
+            let version = String(decoding: result.stdout, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let status = Self.classifyVerificationResult(
+                result,
+                version: version,
+                binaryExists: isBinaryInstalled,
+                hasQuarantine: Self.hasQuarantineAttribute(at: binary)
+            )
+            if !status.isReady {
+                install = nil
+            }
+            return status
+        } catch {
+            install = nil
+            if Self.isSecurityLaunchError(
+                error,
+                binaryExists: isBinaryInstalled,
+                hasQuarantine: Self.hasQuarantineAttribute(at: binary)
+            ) {
+                return .blockedBySystemSecurity
+            }
+            return .failed("Could not start the media helper: \(error.localizedDescription)")
+        }
+    }
+
+    static func classifyVerificationResult(
+        _ result: ProcessResult,
+        version: String,
+        binaryExists: Bool,
+        hasQuarantine: Bool
+    ) -> MediaSetupStatus {
+        if result.status == 0 && result.terminationReason == .exit {
+            return .ready(version: version)
+        }
+        if result.terminationReason == .uncaughtSignal || !binaryExists {
+            return .blockedBySystemSecurity
+        }
+        let lowerStderr = result.stderr.lowercased()
+        let securityKeywords = [
+            "code signature", "quarantine", "malware", "not opened",
+            "cannot be opened", "killed", "gatekeeper", "developer cannot be verified",
+        ]
+        if securityKeywords.contains(where: lowerStderr.contains) || (hasQuarantine && result.status != 0) {
+            return .blockedBySystemSecurity
+        }
+        let detail = result.stderr
+            .split(whereSeparator: \.isNewline)
+            .last
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let detail, !detail.isEmpty {
+            return .failed("Could not start the media helper: \(detail)")
+        }
+        return .failed("Could not start the media helper (exit \(result.status)).")
+    }
+
+    static func isSecurityLaunchError(
+        _ error: Error,
+        binaryExists: Bool,
+        hasQuarantine: Bool
+    ) -> Bool {
+        if !binaryExists || hasQuarantine {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain && [1, 13, 80, 81].contains(nsError.code) {
+            return true
+        }
+        let desc = nsError.localizedDescription.lowercased()
+        return desc.contains("permission") || desc.contains("not permitted") || desc.contains("quarantine")
+    }
+
+    static func hasQuarantineAttribute(at url: URL) -> Bool {
+        getxattr(url.path, "com.apple.quarantine", nil, 0, 0, 0) > 0
     }
 
     private func ensureInstalled() async throws {
         if let install { return try await install.value }
-        let directory = installDirectory, binary = binary
+        let directory = installDirectory, binary = binary, installer = installer
         let task = Task {
             let fm = FileManager.default
             if fm.isExecutableFile(atPath: binary.path) {
                 let installed = (try? fm.attributesOfItem(atPath: directory.path)[.modificationDate] as? Date) ?? .distantPast
                 if Date().timeIntervalSince(installed) > Self.updateInterval {
-                    Task.detached { try? await Self.download(into: directory) }
+                    Task.detached { try? await installer(directory) }
                 }
                 return
             }
             do {
-                try await Self.download(into: directory)
+                try await installer(directory)
             } catch let error as MediaError {
                 throw error
             } catch {
@@ -235,10 +374,23 @@ public actor MediaResolver {
         try fm.setAttributes([.modificationDate: Date()], ofItemAtPath: directory.path)
     }
 
-    struct ProcessResult {
-        var status: Int32
-        var stdout: Data
-        var stderr: String
+    public struct ProcessResult: Sendable {
+        public var status: Int32
+        public var terminationReason: Process.TerminationReason
+        public var stdout: Data
+        public var stderr: String
+
+        public init(
+            status: Int32,
+            terminationReason: Process.TerminationReason = .exit,
+            stdout: Data = Data(),
+            stderr: String = ""
+        ) {
+            self.status = status
+            self.terminationReason = terminationReason
+            self.stdout = stdout
+            self.stderr = stderr
+        }
     }
 
     /// Points yt-dlp at the certificates macOS trusts, written once per launch.
@@ -275,8 +427,12 @@ public actor MediaResolver {
                 let stdout = out.fileHandleForReading.readDataToEndOfFile()
                 group.wait()
                 process.waitUntilExit()
-                continuation.resume(returning: ProcessResult(status: process.terminationStatus, stdout: stdout,
-                                                             stderr: String(decoding: stderr, as: UTF8.self)))
+                continuation.resume(returning: ProcessResult(
+                    status: process.terminationStatus,
+                    terminationReason: process.terminationReason,
+                    stdout: stdout,
+                    stderr: String(decoding: stderr, as: UTF8.self)
+                ))
             }
         }
     }

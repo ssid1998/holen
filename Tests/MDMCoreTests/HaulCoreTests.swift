@@ -459,6 +459,63 @@ final class MediaSecurityTests: XCTestCase {
         let expected = "7a4f7883efdb89c72f4b8c3f41a2b0d8c0f00000000000000000000000000000"
         XCTAssertThrowsError(try MediaResolver.verifySHA256(fileURL: tmp, expectedHex: expected))
     }
+
+    func testPrepareReportsReadySecurityBlockAndFailureHonesty() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("media-prepare-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let makeFakeBinary: MediaResolver.BinaryInstaller = { directory in
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let bin = directory.appendingPathComponent("yt-dlp_macos")
+            try Data("#!/bin/sh\necho 2026.12.12\n".utf8).write(to: bin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+        }
+
+        // 1. Not set up initially before any install
+        let unconfigured = MediaResolver(supportDirectory: root.appendingPathComponent("empty"))
+        let initialStatus = await unconfigured.verifyInstalledBinary()
+        XCTAssertEqual(initialStatus, .notSetUp)
+
+        // 2. Ready when install & version verification succeed
+        let readyResolver = MediaResolver(
+            supportDirectory: root.appendingPathComponent("ready"),
+            installer: makeFakeBinary,
+            processRunner: { _, _, _ in
+                MediaResolver.ProcessResult(status: 0, stdout: Data("2026.12.12\n".utf8))
+            }
+        )
+        let readyStatus = await readyResolver.prepare()
+        XCTAssertEqual(readyStatus, .ready(version: "2026.12.12"))
+        XCTAssertTrue(readyStatus.isReady)
+
+        // 3. Gatekeeper / system security block (SIGKILL or binary moved to Bin)
+        let blockedResolver = MediaResolver(
+            supportDirectory: root.appendingPathComponent("blocked"),
+            installer: makeFakeBinary,
+            processRunner: { executable, _, _ in
+                try? FileManager.default.removeItem(at: executable)
+                return MediaResolver.ProcessResult(status: 9, terminationReason: .uncaughtSignal)
+            }
+        )
+        let blockedStatus = await blockedResolver.prepare()
+        XCTAssertEqual(blockedStatus, .blockedBySystemSecurity)
+        XCTAssertFalse(blockedStatus.isReady)
+        XCTAssertEqual(
+            blockedStatus.userMessage,
+            "macOS couldn’t verify the media helper. Video and audio downloads aren’t available yet."
+        )
+
+        // 4. Download or checksum failure reports distinct failure (retryable)
+        let failingResolver = MediaResolver(
+            supportDirectory: root.appendingPathComponent("failed"),
+            installer: { _ in throw MediaError.ytDlpUnavailable("yt-dlp checksum verification failed") },
+            processRunner: { _, _, _ in MediaResolver.ProcessResult(status: 0) }
+        )
+        let failedStatus = await failingResolver.prepare()
+        XCTAssertEqual(failedStatus, .failed("Could not set up yt-dlp: yt-dlp checksum verification failed"))
+        XCTAssertFalse(failedStatus.isReady)
+    }
 }
 
 import StowOrganizer

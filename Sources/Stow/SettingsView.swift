@@ -14,6 +14,7 @@ struct SettingsView: View {
     @AppStorage(Popups.showCompleteKey) private var showComplete = true
     @AppStorage(SecureDNSProxy.enabledKey) private var useSecureDNS = false
     @AppStorage(MediaResolver.enabledKey) private var mediaDownloadsEnabled = false
+    @AppStorage(MediaResolver.verifiedVersionKey) private var mediaVerifiedVersion = ""
     @AppStorage(AppearanceMode.defaultsKey) private var appearanceMode = AppearanceMode.system.rawValue
     @AppStorage(StowAccentOption.defaultsKey) private var accentOption = StowAccentOption.amber.rawValue
     @AppStorage(OrganizerModel.watchDesktopKey) private var watchDesktop = false
@@ -33,6 +34,8 @@ struct SettingsView: View {
     @State private var dockEnabled = false
     @State private var dockBusy = false
     @State private var dockMessage = ""
+    @State private var mediaStatus: MediaSetupStatus = .notSetUp
+    @State private var mediaBusy = false
 
     var body: some View {
         TabView {
@@ -65,9 +68,6 @@ struct SettingsView: View {
             }
         }
         .onChange(of: useSecureDNS) { _, enabled in if enabled { try? SecureDNSProxy.shared.ensureStarted() } }
-        .onChange(of: mediaDownloadsEnabled) { _, enabled in
-            if enabled { let media = manager.media; Task.detached(priority: .utility) { await media.prepare() } }
-        }
     }
 
     private var general: some View {
@@ -247,9 +247,84 @@ struct SettingsView: View {
 
     private var media: some View {
         Form {
-            Toggle("Enable video/audio downloads (yt-dlp)", isOn: $mediaDownloadsEnabled)
-            Text("Off by default. Turning this on downloads and verifies yt-dlp.").font(.callout).foregroundStyle(.secondary)
-        }.formStyle(.grouped)
+            Toggle("Enable video/audio downloads (yt-dlp)", isOn: Binding(
+                get: { mediaDownloadsEnabled },
+                set: { enabled in
+                    if enabled {
+                        Task { await enableAndVerifyMedia() }
+                    } else {
+                        mediaDownloadsEnabled = false
+                        mediaVerifiedVersion = ""
+                        mediaStatus = .notSetUp
+                    }
+                }
+            ))
+            .disabled(mediaBusy)
+
+            Text("Off by default. Turning this on downloads and verifies yt-dlp.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            if mediaBusy {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Preparing…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let message = mediaStatus.userMessage {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label(message, systemImage: mediaStatus.isReady ? "checkmark.circle.fill" : "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(mediaStatus.isReady ? .green : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if case .failed = mediaStatus {
+                        Spacer(minLength: 8)
+                        Button("Try Again") {
+                            Task { await enableAndVerifyMedia() }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .task {
+            await syncMediaReadiness()
+        }
+    }
+
+    @MainActor
+    private func enableAndVerifyMedia() async {
+        mediaBusy = true
+        mediaStatus = .preparing
+        let status = await manager.media.prepare()
+        mediaStatus = status
+        if case .ready(let version) = status {
+            mediaDownloadsEnabled = true
+            mediaVerifiedVersion = version
+        } else {
+            mediaDownloadsEnabled = false
+            mediaVerifiedVersion = ""
+        }
+        mediaBusy = false
+    }
+
+    @MainActor
+    private func syncMediaReadiness() async {
+        guard !mediaBusy else { return }
+        guard mediaDownloadsEnabled else {
+            mediaStatus = .notSetUp
+            return
+        }
+        let binaryInstalled = await manager.media.isBinaryInstalled
+        if !binaryInstalled || mediaVerifiedVersion.isEmpty {
+            mediaDownloadsEnabled = false
+            mediaVerifiedVersion = ""
+            mediaStatus = .notSetUp
+        } else {
+            mediaStatus = .ready(version: mediaVerifiedVersion)
+        }
     }
     private func updateAI() {
         Task { await organizer.configureAI(enabled: aiEnabled, engine: aiEngine, ollamaModel: ollamaModel, cloudEndpoint: cloudEndpoint, cloudModel: cloudModel, cloudSnippet: cloudSnippet, cloudAutomatic: cloudAutomatic) }

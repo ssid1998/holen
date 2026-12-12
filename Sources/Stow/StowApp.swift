@@ -285,7 +285,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ExtensionInstaller.syncBundledExtension()
         if MediaResolver.isEnabled {
             let media = manager.media
-            Task.detached(priority: .utility) { await media.prepare() }
+            Task.detached(priority: .utility) {
+                let installed = await media.isBinaryInstalled
+                let verified = UserDefaults.standard.string(forKey: MediaResolver.verifiedVersionKey) ?? ""
+                if !installed || verified.isEmpty {
+                    UserDefaults.standard.set(false, forKey: MediaResolver.enabledKey)
+                }
+            }
         }
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
