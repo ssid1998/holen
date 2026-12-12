@@ -125,6 +125,18 @@ public actor ExclusiveMover {
         _ = persistApproval(folder, identity)
     }
 
+    /// Approves only the folder identities presented during setup, in one write.
+    func approveReviewedFolders(_ folders: [URL: FolderIdentity]) throws {
+        guard !folders.isEmpty else { return }
+        var updated = approvedExistingFolders
+        for (folder, identity) in folders {
+            guard Self.folderIdentity(folder) == identity else { throw CocoaError(.fileWriteFileExists) }
+            updated[Self.canonicalFolderPath(folder)] = identity
+        }
+        try JSONEncoder().encode(updated).write(to: approvalsURL, options: .atomic)
+        approvedExistingFolders = updated
+    }
+
     private func persistApproval(_ folderURL: URL, _ identity: FolderIdentity) -> Bool {
         var updated = approvedExistingFolders
         updated[Self.canonicalFolderPath(folderURL)] = identity

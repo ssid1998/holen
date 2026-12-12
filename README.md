@@ -6,8 +6,8 @@ Holen is a work-in-progress macOS download manager and Downloads organizer. It c
 
 ## Product principles
 
-- **Offline first:** deterministic Layer 1 rules are the default. They can use file type and available source metadata without an AI service.
-- **AI is optional:** Layer 2 suggestions are opt-in. The planned primary option is Apple's on-device Foundation Models where available; local Ollama and explicitly configured cloud/BYOK options are separate choices. No silent local-to-cloud fallback. Current AI integration is in progress and its suggestions remain review-only in the planner.
+- **Offline first:** deterministic Layer 1 rules use file type and available source metadata without an AI service.
+- **Automatic AI sorting:** after folder setup, Holen uses Apple’s on-device model when available, or a selected Ollama model, to help sort new downloads. Existing files are protected until you review a Tidy preview. Cloud sorting requires explicit setup and separate permission for automatic use. Folder discovery reads names locally and lets you choose up to five destination folders.
 - **Review and recover:** existing clutter should be previewed before a sweep; the organizer records moves in an Undo journal. Undo is designed to be reversible but has unresolved recovery and filesystem edge cases, so it is not a release guarantee yet.
 - **Protect user files:** active or incomplete downloads and existing user-created folders require special handling. Explicit approval, safe failure and preserving data take priority over automatic sorting.
 

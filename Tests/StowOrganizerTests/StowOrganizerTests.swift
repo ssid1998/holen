@@ -1331,3 +1331,96 @@ extension Layer2PrivacyTests {
         XCTAssertEqual(count, 1)
     }
 }
+
+final class OnboardingSortTests: XCTestCase {
+    private func planner(for sandbox: TempSandbox) -> SweepPlanner {
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1
+        ))
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        return SweepPlanner(safetyGate: gate, mover: ExclusiveMover(journal: journal, safetyGate: gate),
+                            metadataStore: SourceMetadataStore(),
+                            policyStateURL: sandbox.support.appendingPathComponent("sort-policy.json"))
+    }
+
+    func testOnboardingProtectsBaselineAcrossRestartAndSortsNewDownloadsUsingAI() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let old = try sandbox.writeFile(name: "old.pdf")
+        let folder = sandbox.downloads.appendingPathComponent("Papers")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let first = planner(for: sandbox)
+        try await first.enableNewArrivals(in: sandbox.downloads)
+
+        let classifier = Layer2Classifier(engine: OnboardingModelFixture())
+        let review = try await first.discoverCategories(in: sandbox.downloads, using: classifier)
+        XCTAssertTrue(review.usedModel)
+        XCTAssertEqual(review.suggestions, ["Research"])
+        XCTAssertTrue(review.isExistingFolder("Papers"))
+        try await first.confirmCategories(["Research": "Papers"], from: review)
+
+        let renamed = sandbox.downloads.appendingPathComponent("renamed-existing.pdf")
+        try FileManager.default.moveItem(at: old, to: renamed)
+        let fresh = try sandbox.writeFile(name: "recent-paper.pdf")
+        let restarted = planner(for: sandbox)
+        try await restarted.enableNewArrivals(in: sandbox.downloads)
+        await restarted.setLayer2(classifier, allowAutomatic: true)
+
+        let policy = await restarted.currentPolicyState()
+        XCTAssertFalse(policy.hasCompletedFirstPreviewSweep)
+        let results = await restarted.autoSortNewFiles(in: sandbox.downloads)
+        let moves = results.flatMap(\.moved)
+        XCTAssertEqual(moves.count, 1)
+        let moved = try XCTUnwrap(moves.first)
+        let entries = try await restarted.mover.journal.entries()
+        XCTAssertEqual(entries.first(where: { $0.id == moved.entryID })?.reason, "AI suggestion")
+        XCTAssertEqual(moved.destinationURL.resolvingSymlinksInPath(), folder.appendingPathComponent(fresh.lastPathComponent).resolvingSymlinksInPath())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: renamed.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fresh.path))
+    }
+
+    func testCategoryReviewRejectsReplacedFolderAndBaselineRejectsRecreatedRoot() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let organizer = planner(for: sandbox)
+        let documents = sandbox.downloads.appendingPathComponent("Documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
+        try await organizer.enableNewArrivals(in: sandbox.downloads)
+        let review = try await organizer.discoverCategories(in: sandbox.downloads)
+        XCTAssertFalse(review.usedModel)
+        XCTAssertTrue(review.isExistingFolder("Documents"))
+
+        let previousFolder = sandbox.downloads.appendingPathComponent("Original Documents")
+        try FileManager.default.moveItem(at: documents, to: previousFolder)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
+        do {
+            try await organizer.confirmCategories(["Documents": "Documents"], from: review)
+            XCTFail("Replacement folder was approved with the original folder’s review")
+        } catch {
+            let approved = await organizer.mover.isExistingFolderApproved(documents)
+            XCTAssertFalse(approved)
+        }
+
+        try FileManager.default.moveItem(at: sandbox.downloads, to: sandbox.root.appendingPathComponent("Old Downloads"))
+        let inRecreatedRoot = try sandbox.writeFile(name: "valuable.pdf")
+        let results = await organizer.autoSortNewFiles(in: sandbox.downloads)
+        XCTAssertTrue(results.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inRecreatedRoot.path))
+    }
+}
+
+private struct OnboardingModelFixture: AIClassificationEngine, LocalCategoryDiscovery {
+    let includeSnippet = false
+
+    func suggestCategories(from names: [String]) async throws -> [String] {
+        XCTAssertTrue(names.contains("File: old.pdf"))
+        XCTAssertTrue(names.contains("Folder: Papers"))
+        return ["../unsafe", "Research", "research"]
+    }
+
+    func chooseFolder(for input: AIClassificationInput) async throws -> String {
+        XCTAssertEqual(input.filename, "recent-paper.pdf")
+        XCTAssertEqual(input.folders, ["Papers"])
+        return "Papers"
+    }
+}

@@ -17,7 +17,8 @@ struct SettingsView: View {
     @AppStorage(AppearanceMode.defaultsKey) private var appearanceMode = AppearanceMode.system.rawValue
     @AppStorage(StowAccentOption.defaultsKey) private var accentOption = StowAccentOption.amber.rawValue
     @AppStorage(OrganizerModel.watchDesktopKey) private var watchDesktop = false
-    @AppStorage("aiSortingEnabled") private var aiEnabled = false
+    @AppStorage("aiSortingEnabled") private var aiEnabled = true
+    @AppStorage(OrganizerModel.cloudAutomaticKey) private var cloudAutomatic = false
     @AppStorage("aiEngine") private var aiEngine = AIEngineChoice.apple.rawValue
     @AppStorage("aiOllamaModel") private var ollamaModel = "llama3.2"
     @AppStorage("aiCloudEndpoint") private var cloudEndpoint = ""
@@ -28,7 +29,6 @@ struct SettingsView: View {
     @State private var aiStatusMessage = ""
     @State private var detectedOllamaModels: [String] = []
     @State private var checkingAI = false
-    @State private var pairingCode = ""
     @State private var dockEnabled = false
     @State private var dockBusy = false
     @State private var dockMessage = ""
@@ -48,9 +48,20 @@ struct SettingsView: View {
         .onChange(of: cloudEndpoint) { _, _ in updateAI() }
         .onChange(of: cloudModel) { _, _ in updateAI() }
         .onChange(of: cloudSnippet) { _, _ in updateAI() }
+        .onChange(of: cloudAutomatic) { _, _ in updateAI() }
         .onChange(of: watchDesktop) { _, enabled in
-            organizer.watchDesktop = enabled
-            if organizer.isWatching { organizer.startAutomaticSorting(manager: manager) }
+            Task {
+                if enabled {
+                    do { try await organizer.planner.enableNewArrivals(in: organizer.desktopDirectory) }
+                    catch {
+                        watchDesktop = false
+                        organizer.message = "Holen couldn’t read Desktop. Check Files & Folders access in System Settings."
+                        return
+                    }
+                }
+                organizer.watchDesktop = watchDesktop
+                if organizer.isWatching { organizer.startAutomaticSorting(manager: manager) }
+            }
         }
         .onChange(of: useSecureDNS) { _, enabled in if enabled { try? SecureDNSProxy.shared.ensureStarted() } }
         .onChange(of: mediaDownloadsEnabled) { _, enabled in
@@ -75,6 +86,10 @@ struct SettingsView: View {
                 #if !STOW_BETA
                 Toggle("Also watch ~/Desktop", isOn: $watchDesktop)
                 #endif
+                Button("Run Setup…") {
+                    openWindow(id: "main")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NotificationCenter.default.post(name: .showOnboarding, object: nil) }
+                }
                 Text("Existing subfolders are untouched. Browser downloads wait 5 s after finishing; script writes wait 120 s.").font(.caption).foregroundStyle(.secondary)
                 Button("Tidy Downloads…") {
                     openWindow(id: "main")
@@ -142,8 +157,9 @@ struct SettingsView: View {
     private var sorting: some View {
         Form {
             Section("Smart sorting") {
-                Toggle("Suggest AI categories in preview", isOn: $aiEnabled)
-                Text("AI suggestions are reviewed before files move. Automatic sorting uses offline rules.").font(.callout).foregroundStyle(.secondary)
+                Toggle("Use AI for sorting", isOn: $aiEnabled)
+                Text("An available on-device model can help sort new downloads. Existing files stay in place until you review a Tidy preview.")
+                    .font(.callout).foregroundStyle(.secondary)
                 if aiEnabled {
                     Picker("Engine", selection: $aiEngine) {
                         Text("Apple on-device").tag(AIEngineChoice.apple.rawValue)
@@ -173,6 +189,7 @@ struct SettingsView: View {
                         }
                         if !keyMessage.isEmpty { Text(keyMessage).font(.caption) }
                         Toggle("Also send a short text preview", isOn: $cloudSnippet)
+                        Toggle("Allow automatic cloud sorting of new arrivals", isOn: $cloudAutomatic)
                     } else {
                         Text("Uses the file name, source details and a short text preview. Processing stays on this Mac.").font(.callout).foregroundStyle(.secondary)
                     }
@@ -204,14 +221,7 @@ struct SettingsView: View {
     private var browsers: some View {
         Form {
             Section("Browser extension") {
-                Text("1. Open chrome://extensions (or your browser’s extensions page) and turn on Developer mode.\n2. Select Load unpacked and choose the extension folder below.\n3. Open the extension and enter the pairing code shown here.").font(.callout)
-                HStack {
-                    Button("Show Extension Folder") { NSWorkspace.shared.activateFileViewerSelecting([ExtensionInstaller.installedURL]) }
-                    Button("Copy Path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(ExtensionInstaller.installedURL.path, forType: .string) }
-                }
-                LabeledContent("Pairing code", value: pairingCode)
-                Button("Copy Pairing Code") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(pairingCode, forType: .string) }
-                Button("New pairing code") { pairingCode = authStore.rotatePairingCode() }
+                if !organizer.isIsolated { BrowserSetupView(authStore: authStore) }
             }
             Section("Command line") {
                 Text("Use the bundled stow helper to start downloads or annotate and hold files.").font(.callout)
@@ -224,7 +234,7 @@ struct SettingsView: View {
                 Toggle("Use secure DNS (Cloudflare 1.1.1.1)", isOn: $useSecureDNS)
                 Text("Off by default. When enabled, DNS lookups use Cloudflare.").font(.callout).foregroundStyle(.secondary)
             }
-        }.formStyle(.grouped).onAppear { pairingCode = authStore.currentPairingCode() }
+        }.formStyle(.grouped)
     }
 
     private var media: some View {
@@ -234,7 +244,7 @@ struct SettingsView: View {
         }.formStyle(.grouped)
     }
     private func updateAI() {
-        Task { await organizer.configureAI(enabled: aiEnabled, engine: aiEngine, ollamaModel: ollamaModel, cloudEndpoint: cloudEndpoint, cloudModel: cloudModel, cloudSnippet: cloudSnippet) }
+        Task { await organizer.configureAI(enabled: aiEnabled, engine: aiEngine, ollamaModel: ollamaModel, cloudEndpoint: cloudEndpoint, cloudModel: cloudModel, cloudSnippet: cloudSnippet, cloudAutomatic: cloudAutomatic) }
     }
     private func refreshOllamaModelsIfNeeded() {
         guard aiEngine == AIEngineChoice.ollama.rawValue else { return }
@@ -246,6 +256,14 @@ struct SettingsView: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.directoryURL = manager.downloadDirectory
-        if panel.runModal() == .OK, let url = panel.url { manager.downloadDirectory = url }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            do {
+                try await organizer.planner.enableNewArrivals(in: url)
+                manager.downloadDirectory = url
+            } catch {
+                organizer.message = "Holen couldn’t read the selected folder or save its baseline."
+            }
+        }
     }
 }

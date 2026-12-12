@@ -11,6 +11,8 @@ import FoundationModels
 @MainActor @Observable
 final class OrganizerModel {
     nonisolated static let watchDesktopKey = "watchDesktopFolder"
+    nonisolated static let onboardingKey = "hasCompletedOnboarding"
+    nonisolated static let cloudAutomaticKey = "aiCloudAutomaticAllowed"
 
     let planner: SweepPlanner
     let mover: ExclusiveMover
@@ -25,10 +27,18 @@ final class OrganizerModel {
     var recoveryIssues: [RecoveryIssue] = []
     var rules: [ClassificationRule] = []
     var watchDesktop = false
+    var onboardingComplete = false
     var isWatching = false
     private let rulesURL: URL
     private let testRoot: URL?
     var isIsolated: Bool { testRoot != nil }
+    var canOfferDockSetup: Bool {
+        #if STOW_BETA
+        false
+        #else
+        !isIsolated
+        #endif
+    }
     private var automaticTask: Task<Void, Never>?
     private var watcher: DirectoryWatcher?
     private var watchedRootsKey: [String] = []
@@ -155,12 +165,19 @@ final class OrganizerModel {
         } catch { message = "Could not restore file: \(error.localizedDescription)" }
     }
 
-    func configureAI(enabled: Bool, engine: String, ollamaModel: String, cloudEndpoint: String = "", cloudModel: String = "", cloudSnippet: Bool = false) async {
+    func configureAI(enabled: Bool, engine: String, ollamaModel: String, cloudEndpoint: String = "",
+                     cloudModel: String = "", cloudSnippet: Bool = false, cloudAutomatic: Bool = false) async {
         guard enabled else { await planner.setLayer2(nil); return }
         switch AIEngineChoice(rawValue: engine) ?? .apple {
-        case .apple: await planner.setLayer2(Layer2Classifier(engine: AppleClassificationEngine()))
-        case .ollama: await planner.setLayer2(Layer2Classifier(engine: OllamaClassificationEngine(model: ollamaModel)))
-        case .byok: await planner.setLayer2(Layer2Classifier(engine: BYOKClassificationEngine(endpoint: cloudEndpoint, model: cloudModel, includeSnippet: cloudSnippet)))
+        case .apple:
+            let model = AppleClassificationEngine.isAvailable ? Layer2Classifier(engine: AppleClassificationEngine()) : nil
+            await planner.setLayer2(model, allowAutomatic: true)
+        case .ollama:
+            await planner.setLayer2(Layer2Classifier(engine: OllamaClassificationEngine(model: ollamaModel)), allowAutomatic: true)
+        case .byok:
+            guard !isIsolated else { await planner.setLayer2(nil); return }
+            let model = BYOKClassificationEngine(endpoint: cloudEndpoint, model: cloudModel, includeSnippet: cloudSnippet)
+            await planner.setLayer2(Layer2Classifier(engine: model), allowAutomatic: cloudAutomatic)
         }
     }
 
@@ -196,6 +213,7 @@ final class OrganizerModel {
     }
 
     func startAutomaticSorting(manager: DownloadManager) {
+        guard onboardingComplete else { return }
         guard historyRecovered else {
             message = "Sorting is paused because undo history has not been recovered. Check the original and destination folders, then choose Retry Recovery."
             return

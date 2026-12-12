@@ -46,6 +46,7 @@ enum SidebarItem: Hashable {
 }
 
 struct MainView: View {
+    let authStore: BridgeAuthStore
     @Environment(DownloadManager.self) private var manager
     @Environment(Popups.self) private var popups
     @Environment(OrganizerModel.self) private var organizer
@@ -54,7 +55,7 @@ struct MainView: View {
     @State private var showingAdd = false
     @State private var showingTidy = false
     @State private var showingWelcome = false
-    @AppStorage("hasSeenWelcome") private var hasSeenWelcome = false
+    @AppStorage(OrganizerModel.onboardingKey) private var onboardingComplete = false
     @State private var allExpanded = true
     @AppStorage("sidebarCollapsed") private var sidebarCollapsed = false
     @State private var search = ""
@@ -107,26 +108,17 @@ struct MainView: View {
         .background(Theme.bgPage(scheme))
         .tint(Theme.accent(StowAccentOption(rawValue: accentOption) ?? .amber, scheme: scheme))
         .sheet(isPresented: $showingWelcome) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Welcome to Holen").font(Theme.sheetHeading)
-                #if STOW_BETA
-                Text("This beta saves downloads in its own Inbox between launches. Use Show Inbox to add sample files. Your usual Downloads folder and Dock stay unchanged.")
-                #endif
-                Text("Keep downloads easy to find. Review existing files before moving them, and restore a move from the Undo Log.")
-                    .foregroundStyle(.secondary)
-                Text("Holen leaves existing subfolders and unfinished downloads alone.").font(.callout)
-                HStack {
-                    Button("Not Now") { hasSeenWelcome = true; showingWelcome = false }
-                    Spacer()
-                    Button("Review \(manager.downloadDirectory.lastPathComponent)…") {
-                        hasSeenWelcome = true
-                        showingWelcome = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showingTidy = true }
-                    }.keyboardShortcut(.defaultAction)
+            OnboardingView(authStore: authStore) { tidy in
+                showingWelcome = false
+                if tidy {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showingTidy = true }
                 }
-            }.padding(24).frame(width: 480)
+            }
         }
-        .onAppear { if !hasSeenWelcome { showingWelcome = true } }
+        .onAppear { if !onboardingComplete { showingWelcome = true } }
+        .onReceive(NotificationCenter.default.publisher(for: .showOnboarding)) { _ in
+            showingWelcome = true
+        }
         .sheet(isPresented: $showingAdd) { AddURLSheet() }
         .sheet(isPresented: $showingTidy) { TidyPreviewSheet() }
         .onReceive(NotificationCenter.default.publisher(for: .showTidy)) { _ in showingTidy = true }

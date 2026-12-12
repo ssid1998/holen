@@ -187,7 +187,12 @@ public final class LocalServer: @unchecked Sendable {
                 }
             }
         }
-        return await handler(request)
+        let response = await handler(request)
+        if response.status == 200, request.method == "GET", request.path == "/v1/ping",
+           request.headers[Self.clientHeaderName] == "extension" {
+            authStore?.recordExtensionPing()
+        }
+        return response
     }
 
     private func send(_ response: Response, on connection: NWConnection) {

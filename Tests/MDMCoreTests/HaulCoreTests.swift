@@ -770,6 +770,14 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
         )
         XCTAssertEqual(replayStatus, 403)
 
+        XCTAssertFalse(f.authStore.hasRecentExtensionPing)
+        let (cliPingStatus, _) = try await sendHTTP(
+            method: "GET", port: f.port, path: "/v1/ping",
+            headers: ["X-Stow-Client": "cli", "Authorization": "Bearer \(f.authStore.currentAPIToken())"]
+        )
+        XCTAssertEqual(cliPingStatus, 200)
+        XCTAssertFalse(f.authStore.hasRecentExtensionPing)
+
         // 4. Paired token accesses /v1/ping -> 200; media endpoints gated -> 403 when Media is OFF.
         let (pingStatus, pingJSON) = try await sendHTTP(
             method: "GET",
@@ -778,6 +786,7 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
             headers: ["X-Stow-Client": "extension", "Authorization": "Bearer \(extToken)"]
         )
         XCTAssertEqual(pingStatus, 200)
+        XCTAssertTrue(f.authStore.hasRecentExtensionPing)
         XCTAssertEqual(pingJSON["app"] as? String, "Stow")
         XCTAssertEqual(pingJSON["mediaEnabled"] as? Bool, false)
 

@@ -15,6 +15,7 @@ public final class BridgeAuthStore: @unchecked Sendable {
     private var apiToken: String
     private var extensionTokens: Set<String>
     private var activePairingCode: String
+    private var lastExtensionPing: TimeInterval?
 
     public init(supportDirectory: URL) {
         self.supportDirectory = supportDirectory
@@ -83,6 +84,20 @@ public final class BridgeAuthStore: @unchecked Sendable {
         default:
             return false
         }
+    }
+
+    func recordExtensionPing() {
+        lock.lock()
+        defer { lock.unlock() }
+        lastExtensionPing = ProcessInfo.processInfo.systemUptime
+    }
+
+    /// A valid pairing token alone says nothing about whether a browser is running.
+    public var hasRecentExtensionPing: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let lastExtensionPing else { return false }
+        return ProcessInfo.processInfo.systemUptime - lastExtensionPing < 30
     }
 
     public static func readToken(from url: URL) -> String? {

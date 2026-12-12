@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct SweepPlanItem: Identifiable, Codable, Equatable, Sendable {
@@ -134,13 +135,15 @@ public struct SweepApplyResult: Equatable, Sendable {
     }
 }
 
-/// Persisted D4 state: existing baseline files are never auto-sorted, and new arrivals
-/// only auto-sort after the user's first approved Preview Sweep.
+/// Existing files remain protected after onboarding or an explicit Preview Sweep.
 public struct AutoSortPolicyState: Codable, Equatable, Sendable {
     public var hasCompletedFirstPreviewSweep: Bool
     public var baselinePaths: Set<String>
     public var approvedRootPath: String?
     public var approvedRootPaths: Set<String>
+    fileprivate var baselineRootIDs: [String: String] = [:]
+    fileprivate var baselineFileIDs: [String: Set<String>] = [:]
+    fileprivate var categoryTargets: [String: [String: String]] = [:]
 
     public init(
         hasCompletedFirstPreviewSweep: Bool = false,
@@ -160,6 +163,9 @@ public struct AutoSortPolicyState: Codable, Equatable, Sendable {
         baselinePaths = try container.decodeIfPresent(Set<String>.self, forKey: .baselinePaths) ?? []
         approvedRootPath = try container.decodeIfPresent(String.self, forKey: .approvedRootPath)
         approvedRootPaths = try container.decodeIfPresent(Set<String>.self, forKey: .approvedRootPaths) ?? []
+        baselineRootIDs = try container.decodeIfPresent([String: String].self, forKey: .baselineRootIDs) ?? [:]
+        baselineFileIDs = try container.decodeIfPresent([String: Set<String>].self, forKey: .baselineFileIDs) ?? [:]
+        categoryTargets = try container.decodeIfPresent([String: [String: String]].self, forKey: .categoryTargets) ?? [:]
     }
 
     public func isRootApproved(_ canonicalRootPath: String) -> Bool {
@@ -182,6 +188,8 @@ public actor SweepPlanner {
     private var onMovedCallback: (@Sendable (MoveResult) async -> Void)?
     private var layer2: Layer2Classifier?
     private var layer2Revision = 0
+    private var aiForAutomaticSort = false
+    private var rulesRevision = 0
 
     public init(
         safetyGate: SafetyGate,
@@ -200,7 +208,7 @@ public actor SweepPlanner {
         self.onMovedCallback = onMoved
     }
 
-    public func setLayer2(_ classifier: Layer2Classifier?) async {
+    public func setLayer2(_ classifier: Layer2Classifier?, allowAutomatic: Bool = false) async {
         layer2Revision += 1
         let revision = layer2Revision
         let old = layer2
@@ -208,10 +216,12 @@ public actor SweepPlanner {
         await old?.invalidate()
         guard revision == layer2Revision else { await classifier?.invalidate(); return }
         layer2 = classifier
+        aiForAutomaticSort = allowAutomatic
     }
 
     public func setConfiguration(_ newConfig: Layer1Configuration) {
         self.configuration = newConfig
+        rulesRevision += 1
     }
 
     public func setOnMoved(_ handler: (@Sendable (MoveResult) async -> Void)?) {
@@ -222,22 +232,104 @@ public actor SweepPlanner {
         policyState
     }
 
-    /// Captures existing top-level files as baseline clutter so they are never auto-sorted (D4).
-    public func captureBaseline(in rootURL: URL) {
-        let children = topLevelEntries(in: rootURL)
-        for child in children {
-            if case .success = ScopeFilter.inspectCandidate(child, in: rootURL) {
-                policyState.baselinePaths.insert(Self.canonicalPath(child))
+    /// Called only from explicit folder setup. A failed read or write leaves the root inactive.
+    @discardableResult
+    public func enableNewArrivals(in rootURL: URL) throws -> Int {
+        let root = rootURL.resolvingSymlinksInPath()
+        guard let rootID = Self.baselineIdentity(of: root, type: S_IFDIR) else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        let children = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        if policyState.baselineRootIDs[root.path] == rootID {
+            return children.filter { policyState.baselinePaths.contains(Self.canonicalPath($0)) }.count
+        }
+
+        let paths = children.map { root.path + "/" + $0.lastPathComponent }
+        let ids = Set(children.compactMap { Self.baselineIdentity(of: $0, type: S_IFREG) })
+        guard Self.baselineIdentity(of: rootURL.resolvingSymlinksInPath(), type: S_IFDIR) == rootID else {
+            throw CocoaError(.fileReadUnknown)
+        }
+
+        var updated = policyState
+        updated.baselinePaths.formUnion(paths)
+        updated.baselineFileIDs[root.path, default: []].formUnion(ids)
+        if let previousID = updated.baselineRootIDs[root.path], previousID != rootID {
+            updated.categoryTargets.removeValue(forKey: root.path)
+        }
+        updated.baselineRootIDs[root.path] = rootID
+        try persistPolicyState(updated)
+        policyState = updated
+        return children.count
+    }
+
+    public func discoverCategories(in url: URL, using model: Layer2Classifier? = nil) async throws -> CategoryReview {
+        let root = url.resolvingSymlinksInPath()
+        guard let rootID = Self.baselineIdentity(of: root, type: S_IFDIR),
+              policyState.baselineRootIDs[root.path] == rootID else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let sample = try CategorySample(root: root)
+        let proposed = sample.names.isEmpty ? [] : await model?.discoverCategories(from: sample.names) ?? []
+        let suggestions = CategorySuggestions.validated(proposed)
+        return CategoryReview(
+            suggestions: suggestions.isEmpty ? sample.fallback : suggestions,
+            usedModel: !suggestions.isEmpty,
+            root: root,
+            rootID: rootID,
+            existingFolders: sample.existingFolders
+        )
+    }
+
+    /// The keys are presented suggestions and the values are their chosen folder names.
+    public func confirmCategories(_ choices: [String: String], from review: CategoryReview) async throws {
+        let names = Array(choices.values)
+        guard Set(choices.keys).isSubset(of: Set(review.suggestions)),
+              CategorySuggestions.validated(names).count == names.count,
+              names.allSatisfy({ Layer1Classifier.sanitizeFolderName($0) == $0 }),
+              Self.baselineIdentity(of: review.root, type: S_IFDIR) == review.rootID,
+              policyState.baselineRootIDs[review.root.path] == review.rootID else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+
+        var approvals: [URL: ExclusiveMover.FolderIdentity] = [:]
+        for name in names {
+            let folder = review.root.appendingPathComponent(name, isDirectory: true)
+            if let inspected = try? FileFingerprint.inspect(folder) {
+                guard inspected.stat.st_mode & S_IFMT == S_IFDIR,
+                      let identity = review.existingIdentity(for: name),
+                      identity == ExclusiveMover.folderIdentity(folder) else {
+                    throw CocoaError(.fileWriteFileExists)
+                }
+                approvals[folder] = identity
             }
         }
-        savePolicyState()
+        try await mover.approveReviewedFolders(approvals)
+        var updated = policyState
+        updated.categoryTargets[review.root.path] = choices
+        try persistPolicyState(updated)
+        policyState = updated
+        rulesRevision += 1
+    }
+
+    private static func baselineIdentity(of url: URL, type: mode_t) -> String? {
+        guard let (fp, info) = try? FileFingerprint.inspect(url), info.st_mode & S_IFMT == type else { return nil }
+        return "\(fp.volumeID):\(fp.inode):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
+    }
+
+    private func isRootEnabled(_ url: URL) -> Bool {
+        let root = url.resolvingSymlinksInPath()
+        if let expected = policyState.baselineRootIDs[root.path] {
+            return Self.baselineIdentity(of: root, type: S_IFDIR) == expected
+        }
+        return policyState.hasCompletedFirstPreviewSweep && policyState.isRootApproved(root.path)
     }
 
     public func isAutoSortEligible(for fileURL: URL) -> Bool {
-        let rootPath = Self.canonicalPath(fileURL.deletingLastPathComponent())
-        guard policyState.hasCompletedFirstPreviewSweep,
-              policyState.isRootApproved(rootPath) else { return false }
-        return !policyState.baselinePaths.contains(Self.canonicalPath(fileURL))
+        let root = fileURL.deletingLastPathComponent().resolvingSymlinksInPath()
+        guard isRootEnabled(root), !policyState.baselinePaths.contains(Self.canonicalPath(fileURL)) else { return false }
+        if let id = Self.baselineIdentity(of: fileURL, type: S_IFREG),
+           policyState.baselineFileIDs[root.path]?.contains(id) == true { return false }
+        return true
     }
 
     /// Pure dry-run preview of all top-level candidates in `rootURL`.
@@ -251,7 +343,7 @@ public actor SweepPlanner {
         return await buildPlan(for: children, in: rootURL, waitForStability: waitForStability, now: now, useAI: true)
     }
 
-    /// Plans a single arriving file if eligible under D4 (after first preview, non-baseline).
+    /// Plans a single arriving file after an explicit baseline snapshot or an approved sweep.
     public func planAutoSortItem(
         at fileURL: URL,
         in rootURL: URL,
@@ -259,15 +351,16 @@ public actor SweepPlanner {
         now: Date? = nil
     ) async -> SweepPlan? {
         guard isAutoSortEligible(for: fileURL) else { return nil }
-        let plan = await buildPlan(for: [fileURL], in: rootURL, waitForStability: waitForStability, now: now, useAI: false)
-        guard !plan.items.isEmpty else { return nil }
+        let revision = layer2Revision
+        let rules = rulesRevision
+        let plan = await buildPlan(for: [fileURL], in: rootURL, waitForStability: waitForStability, now: now, useAI: aiForAutomaticSort)
+        guard revision == layer2Revision, rules == rulesRevision, isAutoSortEligible(for: fileURL), !plan.items.isEmpty else { return nil }
         return plan
     }
 
     /// Rechecks eligible new files in one already-approved root. Existing baseline files remain untouched.
     public func autoSortNewFiles(in rootURL: URL) async -> [SweepApplyResult] {
-        guard policyState.hasCompletedFirstPreviewSweep,
-              policyState.isRootApproved(Self.canonicalPath(rootURL)) else { return [] }
+        guard isRootEnabled(rootURL) else { return [] }
         // Restore exclusions must survive a restart. If the journal cannot be read,
         // fail closed instead of sorting files whose history is unknown.
         guard !(await mover.journal.hasPendingRestore()),
@@ -276,7 +369,7 @@ public actor SweepPlanner {
         for entry in entries where entry.status == .restored {
             if let path = entry.restoredPath { policyState.baselinePaths.insert(Self.canonicalPath(URL(fileURLWithPath: path))) }
         }
-        savePolicyState()
+        try? persistPolicyState(policyState)
         var results: [SweepApplyResult] = []
         for file in topLevelEntries(in: rootURL) {
             guard let plan = await planAutoSortItem(at: file, in: rootURL) else { continue }
@@ -355,19 +448,17 @@ public actor SweepPlanner {
             }
         }
 
-        let canonicalRoot = Self.canonicalPath(plan.rootURL)
+        let canonicalRoot = plan.rootURL.resolvingSymlinksInPath().path
         if markFirstPreviewComplete && (!policyState.hasCompletedFirstPreviewSweep || !policyState.isRootApproved(canonicalRoot)) {
-            policyState.hasCompletedFirstPreviewSweep = true
-            if policyState.approvedRootPath == nil {
-                policyState.approvedRootPath = canonicalRoot
+            // Legacy explicit sweeps also enable the folder. Preserve any onboarding
+            // baseline instead of adding new arrivals from an already-enabled root.
+            if (try? enableNewArrivals(in: plan.rootURL)) != nil {
+                var updated = policyState
+                updated.hasCompletedFirstPreviewSweep = true
+                updated.approvedRootPath = updated.approvedRootPath ?? canonicalRoot
+                updated.approvedRootPaths.insert(canonicalRoot)
+                if (try? persistPolicyState(updated)) != nil { policyState = updated }
             }
-            policyState.approvedRootPaths.insert(canonicalRoot)
-            // Refresh baseline protection only for this root so other watched roots keep theirs.
-            policyState.baselinePaths = policyState.baselinePaths.filter {
-                Self.canonicalPath(URL(fileURLWithPath: $0).deletingLastPathComponent()) != canonicalRoot
-            }
-            // Any remaining loose baseline files stay protected from future auto-sort.
-            captureBaseline(in: plan.rootURL)
         }
 
         return SweepApplyResult(
@@ -440,9 +531,31 @@ public actor SweepPlanner {
             }
 
             let metadata = await metadataStore.captureFromDisk(url: url, persist: false)
-            let layer1 = Layer1Classifier.classify(fileURL: url, metadata: metadata, configuration: configuration)
-            let folders = Array(configuration.extensionFolders.values) + Array(configuration.domainFolders.values) + configuration.filenamePatterns.map(\.destinationFolder) + configuration.userRules.map(\.destinationFolder)
-            // AI suggestions require an explicit preview until the accuracy gate passes.
+            let rulesMatch = Layer1Classifier.classify(fileURL: url, metadata: metadata, configuration: configuration)
+            let targets = policyState.categoryTargets[rootURL.resolvingSymlinksInPath().path]
+            let layer1: ClassificationMatch?
+            if targets != nil, let match = rulesMatch, case .userRule = match.source {
+                // A custom rule is an explicit user choice independent of onboarding.
+                layer1 = match
+            } else if let targets {
+                layer1 = rulesMatch.flatMap { match in
+                    guard let folder = targets[match.destinationFolder] ??
+                        targets.values.first(where: { $0 == match.destinationFolder }) else { return nil }
+                    return ClassificationMatch(destinationFolder: folder, reason: match.reason, source: match.source)
+                }
+            } else {
+                layer1 = rulesMatch
+            }
+            let folders: [String]
+            if let targets {
+                folders = Array(targets.values)
+            } else {
+                var defaults = Array(configuration.extensionFolders.values)
+                defaults.append(contentsOf: configuration.domainFolders.values)
+                defaults.append(contentsOf: configuration.filenamePatterns.map(\.destinationFolder))
+                defaults.append(contentsOf: configuration.userRules.map(\.destinationFolder))
+                folders = defaults
+            }
             let suggestion = useAI ? await layer2?.classify(fileURL: url, metadata: metadata, layer1: layer1, folders: folders) : nil
             guard let match = suggestion ?? layer1 else {
                 skipped.append(SkippedPlanItem(sourceURL: url, reason: "No matching rule"))
@@ -527,17 +640,12 @@ public actor SweepPlanner {
         }
     }
 
-    private func savePolicyState() {
+    private func persistPolicyState(_ state: AutoSortPolicyState) throws {
         guard let policyStateURL else { return }
-        try? FileManager.default.createDirectory(
-            at: policyStateURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+        try FileManager.default.createDirectory(at: policyStateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(policyState) {
-            try? data.write(to: policyStateURL, options: .atomic)
-        }
+        try encoder.encode(state).write(to: policyStateURL, options: .atomic)
     }
 
     private static func loadPolicyState(from url: URL) -> AutoSortPolicyState? {

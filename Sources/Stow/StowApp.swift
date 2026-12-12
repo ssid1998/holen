@@ -75,7 +75,7 @@ struct StowApp: App {
 
     var body: some Scene {
         Window(Trial.enabled ? "Holen Trial" : "Holen", id: "main") {
-            MainView()
+            MainView(authStore: delegate.authStore)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if Trial.enabled {
                         HStack {
@@ -163,7 +163,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let downloads = testRoot.appendingPathComponent("Downloads")
             try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
             defaults.set(downloads.path, forKey: "downloadDirectory")
-            defaults.set(true, forKey: "hasSeenWelcome")
         } else { defaults = .standard }
         #if STOW_BETA
         do {
@@ -175,10 +174,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } catch { fatalError("Cannot create the beta inbox.") }
             defaults.set(inbox.path, forKey: "downloadDirectory")
-            if testRoot != nil { defaults.set(false, forKey: "hasSeenWelcome") }
             defaults.set(false, forKey: OrganizerModel.watchDesktopKey)
         }
         #endif
+        defaults.register(defaults: ["aiSortingEnabled": true])
         self.defaults = defaults
         self.isolatedTest = testRoot != nil
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -213,8 +212,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             applyAccentIcon()
             defaults.addObserver(self, forKeyPath: StowAccentOption.defaultsKey, options: [.new], context: nil)
             organizer.watchDesktop = defaults.bool(forKey: OrganizerModel.watchDesktopKey)
-            Task { await organizer.recoverAndStart(manager: manager) }
-            Task { await organizer.configureAI(enabled: defaults.bool(forKey: "aiSortingEnabled"), engine: defaults.string(forKey: "aiEngine") ?? "apple", ollamaModel: defaults.string(forKey: "aiOllamaModel") ?? "llama3.2", cloudEndpoint: defaults.string(forKey: "aiCloudEndpoint") ?? "", cloudModel: defaults.string(forKey: "aiCloudModel") ?? "", cloudSnippet: defaults.bool(forKey: "aiCloudSnippet")) }
+            organizer.onboardingComplete = defaults.bool(forKey: OrganizerModel.onboardingKey)
+            Task {
+                await organizer.configureAI(
+                    enabled: defaults.bool(forKey: "aiSortingEnabled"),
+                    engine: defaults.string(forKey: "aiEngine") ?? AIEngineChoice.apple.rawValue,
+                    ollamaModel: defaults.string(forKey: "aiOllamaModel") ?? "llama3.2",
+                    cloudEndpoint: defaults.string(forKey: "aiCloudEndpoint") ?? "",
+                    cloudModel: defaults.string(forKey: "aiCloudModel") ?? "",
+                    cloudSnippet: defaults.bool(forKey: "aiCloudSnippet"),
+                    cloudAutomatic: defaults.bool(forKey: OrganizerModel.cloudAutomaticKey)
+                )
+                await organizer.recoverAndStart(manager: manager)
+            }
         }
         let flightGate = safetyGate
         MainActor.assumeIsolated {
@@ -314,6 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 extension Notification.Name {
     static let showAddURL = Notification.Name("StowShowAddURL")
     static let showTidy = Notification.Name("StowShowTidy")
+    static let showOnboarding = Notification.Name("StowShowOnboarding")
     static let undoLastMove = Notification.Name("StowUndoLastMove")
     static let toggleWatching = Notification.Name("StowToggleWatching")
 }
