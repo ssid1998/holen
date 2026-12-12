@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
@@ -674,6 +674,28 @@ test('Extension sends automatic browserName/instanceID on pair & ping (ignoring 
   assert.equal(revokedRes.ok, false);
   assert.equal(revokedRes.code, 'unpaired');
   assert.equal(h.localStore.has('authToken'), false);
+});
+
+test('Manifest defines bare arrow icons and action default_icon for all browsers without background rectangle SVG', () => {
+  const manifestPath = new URL('../manifest.json', import.meta.url);
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const sizes = ['16', '32', '48', '128'];
+  assert.deepEqual(Object.keys(manifest.icons), sizes);
+  assert.deepEqual(Object.keys(manifest.action.default_icon), sizes);
+
+  for (const size of sizes) {
+    assert.equal(manifest.icons[size], `icons/${size}.png`);
+    assert.equal(manifest.action.default_icon[size], `icons/${size}.png`);
+    const pngPath = new URL(`../${manifest.icons[size]}`, import.meta.url);
+    assert.equal(existsSync(pngPath), true, `Missing ${manifest.icons[size]}`);
+    const bytes = readFileSync(pngPath);
+    assert.deepEqual(Array.from(bytes.subarray(0, 4)), [0x89, 0x50, 0x4e, 0x47], `${manifest.icons[size]} must be a PNG`);
+    assert.ok(statSync(pngPath).size > 100);
+  }
+
+  const arrowSvg = readFileSync(new URL('../icons/holen-arrow-amber.svg', import.meta.url), 'utf8');
+  assert.equal(arrowSvg.includes('<rect'), false, 'Bare arrow SVG must not draw a surrounding rectangle');
+  assert.equal(existsSync(new URL('../icons/holen-logo-amber.svg', import.meta.url)), false);
 });
 
 if (process.env.STOW_TEST_PORT) {
