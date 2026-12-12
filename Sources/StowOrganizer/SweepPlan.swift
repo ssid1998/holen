@@ -512,6 +512,7 @@ public actor SweepPlanner {
             case .emptyFile: return "Empty 0-byte file ignored"
             case .lockedFile: return "Locked file ignored"
             case .iCloudPlaceholder: return "iCloud placeholder ignored"
+            case .torrentStaging: return "Active torrent staging excluded"
             case .nonRegularFile: return "Not a regular file"
             }
         case .wait(let reason):

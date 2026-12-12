@@ -99,7 +99,7 @@ public final class DirectoryWatcher: @unchecked Sendable {
             ) else {
                 continue
             }
-            results.append(contentsOf: children)
+            results.append(contentsOf: children.filter { !TorrentStagingGuard.isTorrentStagingPath($0) })
         }
         return results
     }
@@ -122,6 +122,9 @@ public final class DirectoryWatcher: @unchecked Sendable {
                 rescan = true
             }
             let url = URL(fileURLWithPath: rawPath)
+            if TorrentStagingGuard.isTorrentStagingPath(url) {
+                continue
+            }
             let parentPath = url.deletingLastPathComponent().resolvingSymlinksInPath().path
             if canonicalRoots.contains(parentPath) {
                 if seen.insert(rawPath).inserted {

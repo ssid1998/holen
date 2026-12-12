@@ -61,6 +61,7 @@ public actor SafetyGate {
     public let configuration: SafetyGateConfiguration
 
     private var inFlightEnginePaths: Set<String> = []
+    private var torrentStagingRoots: Set<String> = []
     private var holds: [String: Date] = [:]
     private var restoredExcludedPaths: Set<String> = []
     private var restoredExcludedInodes: Set<FileIdentity> = []
@@ -90,6 +91,18 @@ public actor SafetyGate {
 
     public func unregisterInFlight(url: URL) {
         inFlightEnginePaths.remove(canonicalPath(url))
+    }
+
+    public func registerTorrentStagingDirectory(_ url: URL) {
+        torrentStagingRoots.insert(url.resolvingSymlinksInPath().path)
+    }
+
+    public func unregisterTorrentStagingDirectory(_ url: URL) {
+        torrentStagingRoots.remove(url.resolvingSymlinksInPath().path)
+    }
+
+    public func isInTorrentStagingDirectory(_ url: URL) -> Bool {
+        TorrentStagingGuard.isTorrentStagingPath(url, additionalStagingRoots: torrentStagingRoots)
     }
 
     public func markDownloadEvidence(for url: URL) {
@@ -146,6 +159,11 @@ public actor SafetyGate {
     /// Single-pass G1–G8 check (advances the G6 stability tracker when `now` advances by `stabilityInterval`).
     public func evaluateOnce(url: URL, in watchedRoot: URL, now: Date = Date()) -> SafetyDecision {
         let key = canonicalPath(url)
+
+        if TorrentStagingGuard.isTorrentStagingPath(url, additionalStagingRoots: torrentStagingRoots) {
+            stabilityHistory.removeValue(forKey: key)
+            return .skip(.torrentStaging)
+        }
 
         // Scope invariants first (top-level regular non-zero unlocked file only).
         let scope = ScopeFilter.inspectCandidate(url, in: watchedRoot)

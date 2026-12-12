@@ -17,12 +17,13 @@ public enum SkipReason: String, Error, Equatable, Sendable {
     case emptyFile
     case lockedFile
     case iCloudPlaceholder
+    case torrentStaging
 }
 
 /// Evaluates scope invariants (direct regular top-level files only; never enters folders or bundles).
 public enum ScopeFilter {
     public static let partialExtensions: Set<String> = [
-        "crdownload", "download", "part", "tmp", "opdownload", "aria2",
+        "crdownload", "download", "part", "tmp", "opdownload", "aria2", "torrentpart",
     ]
 
     public static func isPartialExtension(_ fileName: String) -> Bool {
@@ -49,6 +50,10 @@ public enum ScopeFilter {
         _ fileURL: URL,
         in watchedRoot: URL
     ) -> Result<CandidateInspection, SkipReason> {
+        if TorrentStagingGuard.isTorrentStagingPath(fileURL) {
+            return .failure(.torrentStaging)
+        }
+
         let canonicalParent = fileURL.deletingLastPathComponent().resolvingSymlinksInPath().path
         let canonicalRoot = watchedRoot.resolvingSymlinksInPath().path
         guard canonicalParent == canonicalRoot else {

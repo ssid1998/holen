@@ -1,0 +1,260 @@
+import Foundation
+import XCTest
+@testable import MDMCore
+
+final class TorrentCoreTests: XCTestCase {
+
+    // MARK: - Magnet Validation
+
+    func testValidV1HexMagnetNormalizesAndExtractsFields() throws {
+        let hex = "0123456789ABCDEF0123456789ABCDEF01234567"
+        let uri = "magnet:?xt=urn:btih:\(hex)&dn=Ubuntu+24.04.iso&tr=https%3A%2F%2Ftracker.example.com%2Fannounce&tr=udp%3A%2F%2Ftracker.example.org%3A6969&tr=https%3A%2F%2Ftracker.example.com%2Fannounce&xl=1048576"
+
+        let validated = try TorrentValidator.validateMagnet(uri)
+        XCTAssertEqual(validated.infoHash, .v1(hex.lowercased()))
+        XCTAssertEqual(validated.displayName, "Ubuntu+24.04.iso")
+        XCTAssertEqual(validated.trackers.count, 2)
+        XCTAssertEqual(validated.exactLength, 1_048_576)
+    }
+
+    func testValidV1Base32MagnetDecodesToHex() throws {
+        // 32 'A' chars in RFC 4648 Base32 decode to 20 zero bytes -> 40 '0' hex chars.
+        let base32Zero = String(repeating: "A", count: 32)
+        let uri = "magnet:?xt=urn:btih:\(base32Zero)&dn=Sample"
+
+        let validated = try TorrentValidator.validateMagnet(uri)
+        XCTAssertEqual(validated.infoHash, .v1(String(repeating: "0", count: 40)))
+    }
+
+    func testValidV2MultihashMagnet() throws {
+        let v2Hex = String(repeating: "ab", count: 32)
+        let uri = "magnet:?xt=urn:btmh:1220\(v2Hex)"
+
+        let validated = try TorrentValidator.validateMagnet(uri)
+        XCTAssertEqual(validated.infoHash, .v2(v2Hex))
+    }
+
+    func testInvalidMagnetsAreRejected() {
+        XCTAssertThrowsError(try TorrentValidator.validateMagnet("https://example.com/file.torrent")) { error in
+            XCTAssertEqual(error as? TorrentValidationError, .invalidMagnetScheme)
+        }
+        XCTAssertThrowsError(try TorrentValidator.validateMagnet("magnet:?dn=NoHash")) { error in
+            XCTAssertEqual(error as? TorrentValidationError, .missingExactTopic)
+        }
+        XCTAssertThrowsError(try TorrentValidator.validateMagnet("magnet:?xt=urn:btih:short")) { error in
+            XCTAssertEqual(error as? TorrentValidationError, .invalidInfoHash("urn:btih:short"))
+        }
+        XCTAssertThrowsError(
+            try TorrentValidator.validateMagnet("magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))&tr=file:///etc/passwd")
+        ) { error in
+            XCTAssertEqual(error as? TorrentValidationError, .invalidTrackerURL("file:///etc/passwd"))
+        }
+    }
+
+    // MARK: - .torrent Metadata Validation
+
+    func testValidSingleFileTorrentMetadata() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TorrentCoreTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pieces = Data(repeating: 0x42, count: 60) // 3 pieces * 20 bytes
+        let bencode = makeSingleFileTorrent(
+            announce: "https://tracker.example.com/announce",
+            name: "debian.iso",
+            pieceLength: 262_144,
+            length: 700_000,
+            pieces: pieces,
+            isPrivate: true
+        )
+        let fileURL = tempDir.appendingPathComponent("debian.torrent")
+        try bencode.write(to: fileURL)
+
+        let meta = try TorrentValidator.validateTorrentFile(at: fileURL)
+        XCTAssertEqual(meta.name, "debian.iso")
+        XCTAssertEqual(meta.pieceLength, 262_144)
+        XCTAssertEqual(meta.pieceCount, 3)
+        XCTAssertEqual(meta.totalLength, 700_000)
+        XCTAssertEqual(meta.fileCount, 1)
+        XCTAssertFalse(meta.isMultiFile)
+        XCTAssertTrue(meta.isPrivate)
+        XCTAssertEqual(meta.trackers.map(\.absoluteString), ["https://tracker.example.com/announce"])
+    }
+
+    func testValidMultiFileTorrentMetadata() throws {
+        let pieces = Data(repeating: 0x11, count: 40) // 2 pieces
+        var raw = Data("d8:announce31:udp://tracker.example.org:6969/4:infod5:filesl".utf8)
+        raw.append(Data("d6:lengthi1024e4:pathl9:README.mdee".utf8))
+        raw.append(Data("d6:lengthi2048e4:pathl4:docs9:guide.pdfee".utf8))
+        raw.append(Data("e4:name11:SamplePack112:piece lengthi16384e6:pieces40:".utf8))
+        raw.append(pieces)
+        raw.append(Data("ee".utf8))
+
+        let meta = try TorrentValidator.validateTorrentData(raw)
+        XCTAssertEqual(meta.name, "SamplePack1")
+        XCTAssertTrue(meta.isMultiFile)
+        XCTAssertEqual(meta.fileCount, 2)
+        XCTAssertEqual(meta.totalLength, 3072)
+        XCTAssertEqual(meta.pieceCount, 2)
+    }
+
+    func testInvalidTorrentDataAndPathTraversalAreRejected() throws {
+        XCTAssertThrowsError(try TorrentValidator.validateTorrentData(Data())) { error in
+            XCTAssertEqual(error as? TorrentValidationError, .emptyTorrentFile)
+        }
+        XCTAssertThrowsError(try TorrentValidator.validateTorrentData(Data("not-bencode".utf8))) { error in
+            guard case .malformedBencode = error as? TorrentValidationError else {
+                return XCTFail("Expected malformedBencode, got \(error)")
+            }
+        }
+
+        // Bad pieces length (19 bytes, not multiple of 20).
+        let badPieces = makeSingleFileTorrent(
+            announce: "https://tracker.example.com/announce",
+            name: "bad.iso",
+            pieceLength: 16384,
+            length: 1024,
+            pieces: Data(repeating: 0, count: 19),
+            isPrivate: false
+        )
+        XCTAssertThrowsError(try TorrentValidator.validateTorrentData(badPieces)) { error in
+            XCTAssertEqual(error as? TorrentValidationError, .invalidPiecesLength)
+        }
+
+        // Path traversal in torrent name.
+        let traversal = makeSingleFileTorrent(
+            announce: "https://tracker.example.com/announce",
+            name: "../escape.sh",
+            pieceLength: 16384,
+            length: 1024,
+            pieces: Data(repeating: 0, count: 20),
+            isPrivate: false
+        )
+        XCTAssertThrowsError(try TorrentValidator.validateTorrentData(traversal)) { error in
+            XCTAssertEqual(error as? TorrentValidationError, .invalidName("../escape.sh"))
+        }
+    }
+
+    // MARK: - 8-Segment Piece Progress Mapping
+
+    func testEmptyPieceProgressMapsToEightZeroSegments() {
+        let bins = TorrentPieceProgress.empty.inspectorSegments()
+        XCTAssertEqual(bins.count, 8)
+        XCTAssertTrue(bins.allSatisfy { $0.fraction == 0 && $0.totalCount == 0 })
+    }
+
+    func testBitfieldMapsExactPieceRangesToEightSegments() {
+        // 16 pieces -> 2 pieces per bin.
+        // Bin 0: [true, true] -> 1.0
+        // Bin 1: [true, false] -> 0.5
+        // Bin 2..6: [false, false] -> 0.0
+        // Bin 7: [false, true] -> 0.5
+        var bitfield = Array(repeating: false, count: 16)
+        bitfield[0] = true
+        bitfield[1] = true
+        bitfield[2] = true
+        bitfield[15] = true
+
+        let progress = TorrentPieceProgress(totalPieces: 16, verifiedPieces: 0, verifiedBitfield: bitfield)
+        XCTAssertEqual(progress.verifiedPieces, 4)
+        XCTAssertEqual(progress.overallFraction, 0.25, accuracy: 0.0001)
+        XCTAssertFalse(progress.isComplete)
+
+        let bins = progress.inspectorSegments(count: 8)
+        XCTAssertEqual(bins.count, 8)
+        XCTAssertEqual(bins[0].pieceRange, 0..<2)
+        XCTAssertEqual(bins[0].fraction, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(bins[1].pieceRange, 2..<4)
+        XCTAssertEqual(bins[1].fraction, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(bins[4].fraction, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(bins[7].pieceRange, 14..<16)
+        XCTAssertEqual(bins[7].fraction, 0.5, accuracy: 0.0001)
+
+        let mdmSegments = progress.projectedMDMSegments(totalBytes: 1600, count: 8)
+        XCTAssertEqual(mdmSegments.count, 8)
+        XCTAssertEqual(mdmSegments[0], Segment(start: 0, end: 199, received: 200))
+        XCTAssertEqual(mdmSegments[1], Segment(start: 200, end: 399, received: 100))
+        XCTAssertEqual(mdmSegments[7], Segment(start: 1400, end: 1599, received: 100))
+    }
+
+    func testNonDivisiblePieceCountCoversFullRangeWithoutGaps() {
+        let progress = TorrentPieceProgress(totalPieces: 100, verifiedPieces: 50)
+        let bins = progress.inspectorSegments(count: 8)
+
+        XCTAssertEqual(bins.count, 8)
+        XCTAssertEqual(bins.first?.pieceRange.lowerBound, 0)
+        XCTAssertEqual(bins.last?.pieceRange.upperBound, 100)
+        XCTAssertEqual(bins.reduce(0) { $0 + $1.totalCount }, 100)
+        XCTAssertEqual(bins.reduce(0) { $0 + $1.verifiedCount }, 50)
+        for idx in 1..<bins.count {
+            XCTAssertEqual(bins[idx - 1].pieceRange.upperBound, bins[idx].pieceRange.lowerBound)
+        }
+    }
+
+    func testSmallTorrentWithFewerThanEightPiecesMapsCleanly() {
+        let halfDone = TorrentPieceProgress(totalPieces: 2, verifiedPieces: 1, verifiedBitfield: [true, false])
+        XCTAssertEqual(halfDone.segmentFillFractions(count: 8), [1, 1, 1, 1, 0, 0, 0, 0])
+
+        let allDone = TorrentPieceProgress(totalPieces: 2, verifiedPieces: 2, verifiedBitfield: [true, true])
+        XCTAssertEqual(allDone.segmentFillFractions(count: 8), Array(repeating: 1.0, count: 8))
+        XCTAssertTrue(allDone.isComplete)
+    }
+
+    func testTaskHandoffRequiresCompletedStateAndVerifiedPieces() {
+        let staging = URL(fileURLWithPath: "/tmp/.holen-torrents-staging/task-1")
+        let dest = URL(fileURLWithPath: "/tmp/Downloads")
+        let partialTask = TorrentTask(
+            name: "archive.tar",
+            source: .magnet("magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))"),
+            state: .downloading,
+            pieceProgress: TorrentPieceProgress(totalPieces: 10, verifiedPieces: 9),
+            stagingDirectory: staging,
+            destinationDirectory: dest
+        )
+        XCTAssertFalse(partialTask.isReadyForHandoff)
+
+        let completeButUnverified = TorrentTask(
+            name: "archive.tar",
+            source: partialTask.source,
+            state: .completed,
+            pieceProgress: TorrentPieceProgress(totalPieces: 10, verifiedPieces: 9),
+            stagingDirectory: staging,
+            destinationDirectory: dest
+        )
+        XCTAssertFalse(completeButUnverified.isReadyForHandoff)
+
+        let verifiedSeeding = TorrentTask(
+            name: "archive.tar",
+            source: partialTask.source,
+            state: .seeding,
+            pieceProgress: TorrentPieceProgress(totalPieces: 10, verifiedPieces: 10),
+            stagingDirectory: staging,
+            destinationDirectory: dest
+        )
+        XCTAssertTrue(verifiedSeeding.isReadyForHandoff)
+    }
+
+    // MARK: - Helpers
+
+    private func makeSingleFileTorrent(
+        announce: String,
+        name: String,
+        pieceLength: Int64,
+        length: Int64,
+        pieces: Data,
+        isPrivate: Bool
+    ) -> Data {
+        var data = Data("d8:announce\(announce.utf8.count):\(announce)4:infod".utf8)
+        data.append(Data("6:lengthi\(length)e".utf8))
+        data.append(Data("4:name\(name.utf8.count):\(name)".utf8))
+        data.append(Data("12:piece lengthi\(pieceLength)e".utf8))
+        data.append(Data("6:pieces\(pieces.count):".utf8))
+        data.append(pieces)
+        if isPrivate {
+            data.append(Data("7:privatei1e".utf8))
+        }
+        data.append(Data("ee".utf8))
+        return data
+    }
+}

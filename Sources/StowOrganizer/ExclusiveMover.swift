@@ -8,6 +8,7 @@ public enum MoverError: LocalizedError, Equatable {
     case tooManyCollisions(URL)
     case sourceChanged(String)
     case destinationChanged(String)
+    case torrentStagingExcluded(URL)
     case renameFailed(code: Int32, message: String)
 
     public var errorDescription: String? {
@@ -18,6 +19,7 @@ public enum MoverError: LocalizedError, Equatable {
         case .tooManyCollisions(let url): "Too many filename collisions for \(url.lastPathComponent)"
         case .sourceChanged(let detail): "Source changed during move: \(detail)"
         case .destinationChanged(let detail): "Destination folder changed during move: \(detail)"
+        case .torrentStagingExcluded(let url): "Refused to touch active torrent staging item: \(url.lastPathComponent)"
         case .renameFailed(let code, let message): "Move failed (\(code)): \(message)"
         }
     }
@@ -158,6 +160,21 @@ public actor ExclusiveMover {
         tag: String? = nil,
         expectedFingerprint: FileFingerprint? = nil
     ) async throws -> MoveOutcome {
+        if TorrentStagingGuard.isExcludedFromOrganization(sourceURL) {
+            throw MoverError.torrentStagingExcluded(sourceURL)
+        }
+        if TorrentStagingGuard.isTorrentStagingPath(destinationDirectory) {
+            throw MoverError.torrentStagingExcluded(destinationDirectory)
+        }
+        if let safetyGate {
+            if await safetyGate.isInTorrentStagingDirectory(sourceURL) {
+                throw MoverError.torrentStagingExcluded(sourceURL)
+            }
+            if await safetyGate.isInTorrentStagingDirectory(destinationDirectory) {
+                throw MoverError.torrentStagingExcluded(destinationDirectory)
+            }
+        }
+
         let (sourceFP, sourceStat) = try FileFingerprint.inspect(sourceURL)
         guard (sourceStat.st_mode & S_IFMT) == S_IFREG else {
             throw MoverError.sourceNotRegularFile
