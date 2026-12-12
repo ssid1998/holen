@@ -1,7 +1,7 @@
 import MDMCore
 import SwiftUI
 
-/// The selected download's segment map and numbers, under the list. Replaces a progress pop-up per download.
+/// The selected download's progress, aligned with the sidebar footer.
 struct DetailsDrawer: View {
     @Environment(DownloadManager.self) private var manager
     @Environment(\.colorScheme) private var scheme
@@ -9,51 +9,65 @@ struct DetailsDrawer: View {
 
     var body: some View {
         let live = manager.live[download.id]
-        HStack(alignment: .top, spacing: 18) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(download.fileName + (live.map { " · \($0.connections) connections" } ?? ""))
+        let filename = download.fileName + ((download.status.isActive ? live : nil).map { " · \($0.connections) connections" } ?? "")
+        let rate = download.status == .downloading && (live?.speed ?? 0) > 1 ? live.map { Format.speed($0.speed) } ?? "--" : "--"
+        let remaining = Format.timeLeft(download, speed: live?.speed)
+        let time = remaining.isEmpty ? "--" : remaining
+        let downloaded = Format.size(download.receivedBytes) + (download.progress.map { " (\(Int($0 * 100))%)" } ?? "")
+        VStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 16) {
+                Text(filename)
                     .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1).truncationMode(.middle).foregroundStyle(Theme.textPrimary(scheme))
+                    .foregroundStyle(Theme.textPrimary(scheme))
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel("File: \(filename)")
+                Text(statusLine)
+                    .font(.system(size: 11))
+                    .foregroundStyle(download.status.isFailure ? Theme.errorText(scheme) : Theme.textSecondary(scheme))
+                    .lineLimit(1).truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .accessibilityLabel(statusLine)
+            }
+            Spacer(minLength: 3)
+            Group {
                 if download.parts.isEmpty {
-                    IDMProgressBar(value: download.progress ?? 0, dimmed: download.status == .paused).frame(height: 8)
+                    IDMProgressBar(value: download.progress ?? 0, dimmed: download.status == .paused, cornerRadius: 4)
                 } else {
-                    ForEach(Array(download.parts.enumerated()), id: \.offset) { _, part in SegmentBar(part: part) }
+                    InspectorSegmentBar(parts: download.parts, progress: download.progress)
                 }
-                Text(statusLine).foregroundStyle(download.status.isFailure ? Theme.errorText(scheme) : Theme.textSecondary(scheme)).lineLimit(2)
             }
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 2) {
-                row("Downloaded", Format.size(download.receivedBytes) + (download.progress.map { " (\(Int($0 * 100))%)" } ?? ""))
-                row("Transfer rate", live.map { Format.speed($0.speed) } ?? "")
-                row("Time left", Format.timeLeft(download, speed: live?.speed))
-            }
-            .frame(width: Theme.Metrics.inspectorStatsWidth, alignment: .leading)
+            .frame(height: 8)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Download progress")
+            .accessibilityValue(download.progress.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "Unknown")
+            Spacer(minLength: 3)
+            (Text("Downloaded: ").foregroundColor(Theme.textSecondary(scheme)) + Text(downloaded).foregroundColor(Theme.textPrimary(scheme)) +
+             Text("  |  Transfer rate: ").foregroundColor(Theme.textSecondary(scheme)) + Text(rate).foregroundColor(Theme.textPrimary(scheme)) +
+             Text("  |  Time left: ").foregroundColor(Theme.textSecondary(scheme)) + Text(time).foregroundColor(Theme.textPrimary(scheme)))
+                .font(.system(size: 11)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.75)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .accessibilityLabel("Downloaded: \(downloaded), transfer rate: \(rate), time left: \(time)")
         }
-        .font(Theme.captionFont)
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .frame(maxWidth: .infinity, minHeight: Theme.Metrics.inspectorHeight, maxHeight: Theme.Metrics.inspectorHeight, alignment: .leading)
+        .padding(.horizontal, 18).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, minHeight: Theme.Metrics.inspectorHeight, maxHeight: Theme.Metrics.inspectorHeight)
         .background(Theme.bgSidebar(scheme))
     }
 
     private var statusLine: String {
         let resumable = download.parts.allSatisfy(\.acceptsRanges) && !download.parts.isEmpty ? "Yes" : "No"
-        let sourceNote = [download.sourceApp, download.tag].compactMap { $0 }.joined(separator: " · ")
-        let suffix = sourceNote.isEmpty ? "" : " · \(sourceNote)"
+        let status: String
         switch download.status {
-        case .downloading: return "Receiving data… · Resume capability: \(resumable)\(suffix)"
-        case .paused: return "Stopped · Resume capability: \(resumable)\(suffix)"
-        case .queued: return "Waiting in queue\(suffix)"
-        case .resolving: return "Connecting…\(suffix)"
-        case .merging: return "Merging video and audio…\(suffix)"
-        case .completed: return "Complete" + (download.finishedAt.map { " · \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "") + suffix
-        case .failed(let message): return message
+        case .downloading: status = "Receiving data…"
+        case .paused: status = "Stopped"
+        case .queued: status = "Waiting in queue"
+        case .resolving: status = "Connecting…"
+        case .merging: status = "Merging video and audio…"
+        case .completed: status = "Complete"
+        case .failed(let message): status = "Failed: \(message)"
         }
-    }
-
-    private func row(_ label: String, _ value: String) -> some View {
-        GridRow {
-            Text(label).foregroundStyle(Theme.textSecondary(scheme))
-            Text(value).font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundStyle(Theme.textPrimary(scheme))
-                .lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .trailing)
-        }
+        let note = [download.sourceApp, download.tag].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        return status + (note.isEmpty ? "" : " · \(note)") + " | Resume capability: \(resumable)"
     }
 }
