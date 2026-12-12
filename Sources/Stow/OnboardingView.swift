@@ -60,6 +60,7 @@ struct OnboardingView: View {
     @State private var tidy = false
     @State private var wantsMediaDownloads = false
     @State private var mediaStatus: MediaSetupStatus = .notSetUp
+    @State private var mediaBinaryPresent = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -105,6 +106,7 @@ struct OnboardingView: View {
             cloudAutomatic = cloudAutomaticPreference
             wantsMediaDownloads = mediaDownloadsPreference && !mediaVerifiedVersionPreference.isEmpty
             mediaStatus = .notSetUp
+            mediaBinaryPresent = false
         }
     }
 
@@ -234,39 +236,19 @@ struct OnboardingView: View {
         .onChange(of: wantsMediaDownloads) { _, enabled in
             if !enabled {
                 mediaStatus = .notSetUp
+                mediaBinaryPresent = false
             }
         }
     }
 
     @ViewBuilder
     private var mediaStatusView: some View {
-        switch mediaStatus {
-        case .notSetUp:
-            EmptyView()
-        case .preparing:
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("Preparing…")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-        case .ready(let version):
-            Label(
-                version.isEmpty ? "Media helper is ready." : "Media helper is ready (yt-dlp \(version)).",
-                systemImage: "checkmark.circle.fill"
-            )
-            .font(.callout)
-            .foregroundStyle(.green)
-        case .blockedBySystemSecurity:
-            Label(mediaStatus.userMessage ?? "", systemImage: "exclamationmark.triangle")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        case .failed(let message):
-            Label(message, systemImage: "exclamationmark.circle")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        MediaSetupStatusView(
+            status: mediaStatus,
+            binaryPresent: mediaBinaryPresent,
+            showRetryInline: false
+        ) {
+            Task { await prepareMediaAndFinishIfReady() }
         }
     }
 
@@ -299,9 +281,15 @@ struct OnboardingView: View {
                         .disabled(working)
                 }
             } else if case .blockedBySystemSecurity = mediaStatus {
-                Button("Continue Without It") { finish(enableMedia: false) }
+                HStack(spacing: 8) {
+                    Button("Continue Without It") { finish(enableMedia: false) }
+                        .disabled(working)
+                    Button(MediaSecurityPrompt.retryButtonTitle(binaryPresent: mediaBinaryPresent)) {
+                        Task { await prepareMediaAndFinishIfReady() }
+                    }
                     .keyboardShortcut(.defaultAction)
                     .disabled(working)
+                }
             } else {
                 Button("Continue") { Task { await prepareMediaAndFinishIfReady() } }
                     .keyboardShortcut(.defaultAction)
@@ -315,6 +303,7 @@ struct OnboardingView: View {
         working = true
         mediaStatus = .preparing
         let status = await manager.media.prepare()
+        mediaBinaryPresent = await manager.media.hasInstalledFallbackBinary
         mediaStatus = status
         working = false
         switch status {

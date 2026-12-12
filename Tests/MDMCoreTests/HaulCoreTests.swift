@@ -472,8 +472,11 @@ final class MediaSecurityTests: XCTestCase {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
         }
 
-        // 1. Not set up initially before any install
-        let unconfigured = MediaResolver(supportDirectory: root.appendingPathComponent("empty"))
+        // 1. Not set up initially before any install (when no system yt-dlp is present)
+        let unconfigured = MediaResolver(
+            supportDirectory: root.appendingPathComponent("empty"),
+            systemBinaryProvider: { nil }
+        )
         let initialStatus = await unconfigured.verifyInstalledBinary()
         XCTAssertEqual(initialStatus, .notSetUp)
 
@@ -483,7 +486,8 @@ final class MediaSecurityTests: XCTestCase {
             installer: makeFakeBinary,
             processRunner: { _, _, _ in
                 MediaResolver.ProcessResult(status: 0, stdout: Data("2026.12.12\n".utf8))
-            }
+            },
+            systemBinaryProvider: { nil }
         )
         let readyStatus = await readyResolver.prepare()
         XCTAssertEqual(readyStatus, .ready(version: "2026.12.12"))
@@ -496,7 +500,8 @@ final class MediaSecurityTests: XCTestCase {
             processRunner: { executable, _, _ in
                 try? FileManager.default.removeItem(at: executable)
                 return MediaResolver.ProcessResult(status: 9, terminationReason: .uncaughtSignal)
-            }
+            },
+            systemBinaryProvider: { nil }
         )
         let blockedStatus = await blockedResolver.prepare()
         XCTAssertEqual(blockedStatus, .blockedBySystemSecurity)
@@ -510,11 +515,126 @@ final class MediaSecurityTests: XCTestCase {
         let failingResolver = MediaResolver(
             supportDirectory: root.appendingPathComponent("failed"),
             installer: { _ in throw MediaError.ytDlpUnavailable("yt-dlp checksum verification failed") },
-            processRunner: { _, _, _ in MediaResolver.ProcessResult(status: 0) }
+            processRunner: { _, _, _ in MediaResolver.ProcessResult(status: 0) },
+            systemBinaryProvider: { nil }
         )
         let failedStatus = await failingResolver.prepare()
         XCTAssertEqual(failedStatus, .failed("Could not set up yt-dlp: yt-dlp checksum verification failed"))
         XCTAssertFalse(failedStatus.isReady)
+
+        // 5. Privacy & Security prompt guidance covers yt-dlp_macos, Python, and Homebrew advice
+        XCTAssertFalse(MediaSecurityPrompt.privacySecuritySettingsURLs.isEmpty)
+        XCTAssertTrue(MediaSecurityPrompt.privacySecuritySettingsURLs.allSatisfy { $0.scheme == "x-apple.systempreferences" })
+        let keptInstructions = MediaSecurityPrompt.instructions(binaryPresent: true)
+        XCTAssertTrue(keptInstructions.contains("Privacy & Security"))
+        XCTAssertTrue(keptInstructions.contains("Open Anyway"))
+        XCTAssertTrue(keptInstructions.contains("yt-dlp_macos"))
+        XCTAssertTrue(keptInstructions.contains("Python"))
+        XCTAssertTrue(keptInstructions.contains("brew install yt-dlp"))
+        XCTAssertEqual(MediaSecurityPrompt.retryButtonTitle(binaryPresent: true), "Check Again")
+
+        let trashedInstructions = MediaSecurityPrompt.instructions(binaryPresent: false)
+        XCTAssertTrue(trashedInstructions.contains("Privacy & Security"))
+        XCTAssertTrue(trashedInstructions.contains("Bin"))
+        XCTAssertTrue(trashedInstructions.contains("Python"))
+        XCTAssertTrue(trashedInstructions.contains("brew install yt-dlp"))
+        XCTAssertEqual(MediaSecurityPrompt.retryButtonTitle(binaryPresent: false), "Try Again")
+    }
+
+    func testSystemBinaryPreferredWithoutDownloadAndFallsBackWhenBroken() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("media-system-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let systemBinary = root.appendingPathComponent("brew-yt-dlp")
+        try Data("#!/bin/sh\necho 2026.03.17\n".utf8).write(to: systemBinary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: systemBinary.path)
+
+        let sampleInfoJSON = Data(#"{"title":"Clip","formats":[{"format_id":"http-360","url":"https://x.test/a.mp4","protocol":"https","ext":"mp4","height":360}]}"#.utf8)
+
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var installerCalls = 0
+            var ranExecutables: [URL] = []
+            func recordInstall() { lock.withLock { installerCalls += 1 } }
+            func recordRun(_ url: URL) { lock.withLock { ranExecutables.append(url) } }
+        }
+
+        // 1. Verified system binary skips installer download and is used by catalog() and streamJob()
+        let okRecorder = Recorder()
+        let preferredResolver = MediaResolver(
+            supportDirectory: root.appendingPathComponent("preferred"),
+            installer: { _ in okRecorder.recordInstall() },
+            processRunner: { executable, arguments, _ in
+                okRecorder.recordRun(executable)
+                if arguments.first == "--version" {
+                    return MediaResolver.ProcessResult(status: 0, stdout: Data("2026.03.17\n".utf8))
+                }
+                return MediaResolver.ProcessResult(status: 0, stdout: sampleInfoJSON)
+            },
+            systemBinaryProvider: { systemBinary }
+        )
+
+        let prepared = await preferredResolver.prepare()
+        XCTAssertEqual(prepared, .ready(version: "2026.03.17"))
+        XCTAssertEqual(okRecorder.installerCalls, 0)
+        let isInstalled = await preferredResolver.isBinaryInstalled
+        let hasFallback = await preferredResolver.hasInstalledFallbackBinary
+        XCTAssertTrue(isInstalled)
+        XCTAssertFalse(hasFallback)
+
+        let pageURL = URL(string: "https://example.com/watch?v=1")!
+        let catalog = try await preferredResolver.catalog(for: pageURL)
+        XCTAssertEqual(catalog.info.title, "Clip")
+        let streamJob = try await preferredResolver.streamJob(
+            page: pageURL,
+            format: "http-360",
+            outputBase: root.appendingPathComponent("out"),
+            speedLimit: nil
+        ) { _ in }
+        XCTAssertEqual(streamJob.executableURL, systemBinary)
+        XCTAssertEqual(okRecorder.ranExecutables, [systemBinary, systemBinary])
+        XCTAssertEqual(okRecorder.installerCalls, 0)
+
+        // 2. Broken system binary falls back cleanly to downloaded yt-dlp_macos
+        let fallbackRecorder = Recorder()
+        let fallbackSupport = root.appendingPathComponent("fallback")
+        let expectedFallbackBinary = fallbackSupport.appendingPathComponent("bin/yt-dlp/yt-dlp_macos")
+        let fallbackResolver = MediaResolver(
+            supportDirectory: fallbackSupport,
+            installer: { directory in
+                fallbackRecorder.recordInstall()
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let bin = directory.appendingPathComponent("yt-dlp_macos")
+                try Data("#!/bin/sh\necho 2026.12.12\n".utf8).write(to: bin)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+            },
+            processRunner: { executable, arguments, _ in
+                fallbackRecorder.recordRun(executable)
+                if executable == systemBinary {
+                    return MediaResolver.ProcessResult(status: 1, stderr: "broken system yt-dlp")
+                }
+                if arguments.first == "--version" {
+                    return MediaResolver.ProcessResult(status: 0, stdout: Data("2026.12.12\n".utf8))
+                }
+                return MediaResolver.ProcessResult(status: 0, stdout: sampleInfoJSON)
+            },
+            systemBinaryProvider: { systemBinary }
+        )
+
+        let fallbackStatus = await fallbackResolver.prepare()
+        XCTAssertEqual(fallbackStatus, .ready(version: "2026.12.12"))
+        XCTAssertEqual(fallbackRecorder.installerCalls, 1)
+
+        _ = try await fallbackResolver.catalog(for: pageURL)
+        let fallbackJob = try await fallbackResolver.streamJob(
+            page: pageURL,
+            format: "http-360",
+            outputBase: root.appendingPathComponent("out2"),
+            speedLimit: nil
+        ) { _ in }
+        XCTAssertEqual(fallbackJob.executableURL, expectedFallbackBinary)
+        XCTAssertTrue(fallbackRecorder.ranExecutables.contains(expectedFallbackBinary))
     }
 }
 

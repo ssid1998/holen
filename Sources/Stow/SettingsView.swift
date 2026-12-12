@@ -36,6 +36,7 @@ struct SettingsView: View {
     @State private var dockMessage = ""
     @State private var mediaStatus: MediaSetupStatus = .notSetUp
     @State private var mediaBusy = false
+    @State private var mediaBinaryPresent = false
 
     var body: some View {
         TabView {
@@ -256,6 +257,7 @@ struct SettingsView: View {
                         mediaDownloadsEnabled = false
                         mediaVerifiedVersion = ""
                         mediaStatus = .notSetUp
+                        mediaBinaryPresent = false
                     }
                 }
             ))
@@ -265,27 +267,12 @@ struct SettingsView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
-            if mediaBusy {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Preparing…")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-            } else if let message = mediaStatus.userMessage {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Label(message, systemImage: mediaStatus.isReady ? "checkmark.circle.fill" : "exclamationmark.triangle")
-                        .font(.callout)
-                        .foregroundStyle(mediaStatus.isReady ? .green : .secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if case .failed = mediaStatus {
-                        Spacer(minLength: 8)
-                        Button("Try Again") {
-                            Task { await enableAndVerifyMedia() }
-                        }
-                        .controlSize(.small)
-                    }
-                }
+            MediaSetupStatusView(
+                status: mediaBusy ? .preparing : mediaStatus,
+                binaryPresent: mediaBinaryPresent,
+                showRetryInline: !mediaBusy
+            ) {
+                Task { await enableAndVerifyMedia() }
             }
         }
         .formStyle(.grouped)
@@ -299,6 +286,7 @@ struct SettingsView: View {
         mediaBusy = true
         mediaStatus = .preparing
         let status = await manager.media.prepare()
+        mediaBinaryPresent = await manager.media.hasInstalledFallbackBinary
         mediaStatus = status
         if case .ready(let version) = status {
             mediaDownloadsEnabled = true
@@ -313,11 +301,12 @@ struct SettingsView: View {
     @MainActor
     private func syncMediaReadiness() async {
         guard !mediaBusy else { return }
+        let binaryInstalled = await manager.media.isBinaryInstalled
+        mediaBinaryPresent = await manager.media.hasInstalledFallbackBinary
         guard mediaDownloadsEnabled else {
             mediaStatus = .notSetUp
             return
         }
-        let binaryInstalled = await manager.media.isBinaryInstalled
         if !binaryInstalled || mediaVerifiedVersion.isEmpty {
             mediaDownloadsEnabled = false
             mediaVerifiedVersion = ""
