@@ -29,6 +29,7 @@ struct SettingsView: View {
     @State private var aiStatusMessage = ""
     @State private var detectedOllamaModels: [String] = []
     @State private var checkingAI = false
+    @State private var advancedAI = false
     @State private var dockEnabled = false
     @State private var dockBusy = false
     @State private var dockMessage = ""
@@ -163,9 +164,16 @@ struct SettingsView: View {
                 if aiEnabled {
                     Picker("Engine", selection: $aiEngine) {
                         Text("Apple on-device").tag(AIEngineChoice.apple.rawValue)
-                        Text("Ollama on this Mac").tag(AIEngineChoice.ollama.rawValue)
-                        if !organizer.isIsolated { Text("Your cloud provider").tag(AIEngineChoice.byok.rawValue) }
+                        Text("Direct local model").tag(AIEngineChoice.direct.rawValue)
+                        if advancedAI || aiEngine == AIEngineChoice.ollama.rawValue || aiEngine == AIEngineChoice.byok.rawValue {
+                            Text("Ollama on this Mac").tag(AIEngineChoice.ollama.rawValue)
+                            if !organizer.isIsolated { Text("Your cloud provider").tag(AIEngineChoice.byok.rawValue) }
+                        }
                     }
+                    DisclosureGroup("Advanced options", isExpanded: $advancedAI) {
+                        Text("Choose Ollama or a cloud provider from the Engine menu.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if aiEngine == AIEngineChoice.direct.rawValue { DirectModelsView() }
                     if aiEngine == AIEngineChoice.ollama.rawValue {
                         TextField("Ollama model", text: $ollamaModel)
                         if !detectedOllamaModels.isEmpty {

@@ -6,6 +6,7 @@ import SwiftUI
 enum SidebarItem: Hashable {
     case all, unfinished, finished, media, rules, undo
     case category(MDMCore.Category)
+    case folder(URL)
 
     func includes(_ download: Download) -> Bool {
         switch self {
@@ -16,6 +17,7 @@ enum SidebarItem: Hashable {
             if case .media = download.source { return true }
             return download.category == .video || download.category == .music
         case .category(let category): return download.category == category
+        case .folder(let folder): return download.directory.standardizedFileURL.resolvingSymlinksInPath() == folder.standardizedFileURL.resolvingSymlinksInPath()
         case .rules, .undo: return false
         }
     }
@@ -27,6 +29,7 @@ enum SidebarItem: Hashable {
         case .finished: "Completed"
         case .media: "Media"
         case .category(let category): category.title
+        case .folder(let folder): folder.lastPathComponent
         case .rules: "Rules"
         case .undo: "Undo Log"
         }
@@ -39,6 +42,7 @@ enum SidebarItem: Hashable {
         case .finished: .completed
         case .media: .media
         case .category(let category): StowGlyph(category: category)
+        case .folder: .folder
         case .rules: .rules
         case .undo: .undoLog
         }
@@ -51,6 +55,7 @@ struct MainView: View {
     @Environment(Popups.self) private var popups
     @Environment(OrganizerModel.self) private var organizer
     @State private var sidebar: SidebarItem = .all
+    @State private var confirmedFolders: [String] = []
     @State private var selection: Set<UUID> = []
     @State private var showingAdd = false
     @State private var showingTidy = false
@@ -115,7 +120,9 @@ struct MainView: View {
                 }
             }
         }
-        .onAppear { if !onboardingComplete { showingWelcome = true } }
+        .onAppear { if !onboardingComplete { showingWelcome = true }; refreshFolders() }
+        .onChange(of: showingWelcome) { _, visible in if !visible { refreshFolders() } }
+        .onChange(of: showingTidy) { _, visible in if !visible { refreshFolders() } }
         .onReceive(NotificationCenter.default.publisher(for: .showOnboarding)) { _ in
             showingWelcome = true
         }
@@ -137,6 +144,7 @@ struct MainView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .undoLastMove)) { _ in Task { await organizer.undoLast(manager: manager) } }
         .onChange(of: manager.downloadDirectory) { _, _ in
+            refreshFolders()
             if organizer.isWatching { organizer.startAutomaticSorting(manager: manager) }
         }
         .onChange(of: manager.downloads.filter(\.status.isActive).count) { _, active in
@@ -166,6 +174,13 @@ struct MainView: View {
                     sectionHeader("Organizer")
                     treeRow(.rules)
                     treeRow(.undo)
+                    if !confirmedFolders.isEmpty {
+                        sectionHeader("Folders")
+                        ForEach(confirmedFolders, id: \.self) { name in
+                            let item = SidebarItem.folder(manager.downloadDirectory.appendingPathComponent(name, isDirectory: true))
+                            treeRow(item, count: manager.downloads.filter { item.includes($0) }.count)
+                        }
+                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.top, Theme.Metrics.toolbarHeight + 1)   // starts under the toolbar line, so "Transfers" shares a row with the "File Name" column header
@@ -179,6 +194,13 @@ struct MainView: View {
         }
         .frame(maxHeight: .infinity)
         .background(Theme.bgSidebar(scheme))
+    }
+
+    private func refreshFolders() {
+        Task {
+            let folders = await organizer.planner.confirmedFolderNames(in: manager.downloadDirectory)
+            confirmedFolders = Array(folders.prefix(CategorySuggestions.maximumCount))
+        }
     }
 
     private func sectionHeader(_ title: String, first: Bool = false) -> some View {

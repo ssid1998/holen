@@ -228,6 +228,12 @@ public actor SweepPlanner {
         self.onMovedCallback = handler
     }
 
+    public func confirmedFolderNames(in root: URL) -> [String] {
+        let canonical = root.resolvingSymlinksInPath().path
+        guard isRootEnabled(root) else { return [] }
+        return Array(Set(policyState.categoryTargets[canonical]?.values ?? Dictionary<String, String>().values)).sorted()
+    }
+
     public func currentPolicyState() -> AutoSortPolicyState {
         policyState
     }

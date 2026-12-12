@@ -1358,6 +1358,10 @@ final class OnboardingSortTests: XCTestCase {
         XCTAssertEqual(review.suggestions, ["Research"])
         XCTAssertTrue(review.isExistingFolder("Papers"))
         try await first.confirmCategories(["Research": "Papers"], from: review)
+        let confirmed = await first.confirmedFolderNames(in: sandbox.downloads)
+        XCTAssertEqual(confirmed, ["Papers"])
+        let unrelated = await first.confirmedFolderNames(in: sandbox.support)
+        XCTAssertEqual(unrelated, [])
 
         let renamed = sandbox.downloads.appendingPathComponent("renamed-existing.pdf")
         try FileManager.default.moveItem(at: old, to: renamed)
@@ -1366,6 +1370,8 @@ final class OnboardingSortTests: XCTestCase {
         try await restarted.enableNewArrivals(in: sandbox.downloads)
         await restarted.setLayer2(classifier, allowAutomatic: true)
 
+        let restoredFolders = await restarted.confirmedFolderNames(in: sandbox.downloads)
+        XCTAssertEqual(restoredFolders, ["Papers"])
         let policy = await restarted.currentPolicyState()
         XCTAssertFalse(policy.hasCompletedFirstPreviewSweep)
         let results = await restarted.autoSortNewFiles(in: sandbox.downloads)

@@ -24,7 +24,7 @@ func render(_ pixels: Int) -> Data {
     let inset = s * 0.1
     let tile = NSRect(x: inset, y: inset, width: s - 2 * inset, height: s - 2 * inset)
     let shape = NSBezierPath(roundedRect: tile, xRadius: tile.width * 0.225, yRadius: tile.width * 0.225)
-    // Stow amber (#D97706 to #B45309) with the white Needle Down Burst mark from design/logo/stow-logo-amber.svg.
+    // Holen amber (#D97706 to #B45309) with the white Needle Down Burst mark from design/logo/holen-logo-amber.svg.
     NSGradient(colors: [gradientColors.0, gradientColors.1])!
         .draw(in: shape, angle: -90)
     NSColor.white.setFill()

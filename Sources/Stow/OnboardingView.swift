@@ -92,7 +92,7 @@ struct OnboardingView: View {
             aiEnabled = aiEnabledPreference
             aiEngine = AIEngineChoice(rawValue: enginePreference) ?? .apple
             if organizer.isIsolated && aiEngine == .byok { aiEngine = .apple }
-            advanced = aiEngine != .apple
+            advanced = aiEngine == .ollama || aiEngine == .byok
             ollamaModel = ollamaPreference
             endpoint = endpointPreference
             cloudModel = cloudModelPreference
@@ -123,7 +123,8 @@ struct OnboardingView: View {
             if aiEnabled {
                 Picker("Sorter", selection: $aiEngine) {
                     Text("Apple on-device").tag(AIEngineChoice.apple)
-                    if advanced || aiEngine != .apple {
+                    Text("Direct local model").tag(AIEngineChoice.direct)
+                    if advanced || aiEngine == .ollama || aiEngine == .byok {
                         Text("Ollama on this Mac").tag(AIEngineChoice.ollama)
                         if !organizer.isIsolated { Text("Your cloud provider").tag(AIEngineChoice.byok) }
                     }
@@ -134,8 +135,7 @@ struct OnboardingView: View {
                          : "Apple’s on-device model is unavailable. Holen will use offline rules.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                LabeledContent("Direct model downloads", value: "Coming later")
-                    .foregroundStyle(.secondary)
+                if aiEngine == .direct { DirectModelsView() }
                 DisclosureGroup("Advanced options", isExpanded: $advanced) {
                     if aiEngine == .ollama {
                         TextField("Ollama model", text: $ollamaModel)
@@ -154,7 +154,7 @@ struct OnboardingView: View {
                     }
                 }
                 .onChange(of: aiEngine) { _, value in
-                    if value != .apple { advanced = true }
+                    if value == .ollama || value == .byok { advanced = true }
                 }
             } else {
                 Text("Holen will use offline rules.").foregroundStyle(.secondary)
@@ -249,6 +249,8 @@ struct OnboardingView: View {
             switch aiEnabled ? aiEngine : nil {
             case .apple where AppleClassificationEngine.isAvailable:
                 model = Layer2Classifier(engine: AppleClassificationEngine())
+            case .direct:
+                model = organizer.directClassifier()
             case .ollama:
                 model = Layer2Classifier(engine: OllamaClassificationEngine(model: ollamaModel))
             default:

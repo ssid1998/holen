@@ -6,7 +6,7 @@ import SwiftUI
 enum StowGlyph {
     case allDownloads, active, completed, media
     case documents, archives, installers, images, video, music, other
-    case rules, undoLog
+    case rules, undoLog, folder
     case resume, pause, stop, delete, clearDone, settings, search
     case inbox, tidy, recent, sidebar, add
 
@@ -77,6 +77,8 @@ enum StowGlyph {
             p.addCurve(to: CGPoint(x: 11, y: 12), control1: CGPoint(x: 14, y: 10.657), control2: CGPoint(x: 12.657, y: 12))
             p.addLine(to: CGPoint(x: 7, y: 12))
             poly([(6, 4), (4, 6), (6, 8)])
+        case .folder:
+            poly([(2, 4.5), (2, 13), (14, 13), (14, 5.5), (8, 5.5), (6.5, 3.8), (2.7, 3.8), (2, 4.5)], closed: true)
         case .resume:
             poly([(5, 3), (13, 8), (5, 13)], closed: true)
         case .pause:

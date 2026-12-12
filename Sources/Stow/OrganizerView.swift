@@ -29,6 +29,7 @@ final class OrganizerModel {
     var watchDesktop = false
     var onboardingComplete = false
     var isWatching = false
+    let supportDirectory: URL
     private let rulesURL: URL
     private let testRoot: URL?
     var isIsolated: Bool { testRoot != nil }
@@ -67,6 +68,7 @@ final class OrganizerModel {
 
     init(support: URL, safety: SafetyGate, metadata: SourceMetadataStore, manager: DownloadManager, testRoot: URL? = nil) {
         self.testRoot = testRoot
+        self.supportDirectory = support
         let journal = UndoJournal(fileURL: support.appendingPathComponent("undo.jsonl"))
         let recent: RecentDownloadsHardlinkStore
         if let testRoot {
@@ -165,6 +167,17 @@ final class OrganizerModel {
         } catch { message = "Could not restore file: \(error.localizedDescription)" }
     }
 
+    var modelsDirectory: URL { supportDirectory.appendingPathComponent("Models") }
+    var llamaCliURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/llama-cli") }
+    var isLlamaCliInstalled: Bool { FileManager.default.isExecutableFile(atPath: llamaCliURL.path) }
+
+    func directClassifier(modelID: String? = nil) -> Layer2Classifier? {
+        let id = modelID ?? UserDefaults.standard.string(forKey: "directModelTier") ?? "balanced"
+        guard let selected = DirectModelCatalog.model(id) else { return nil }
+        let engine = LlamaCppClassificationEngine(model: selected, modelDirectory: modelsDirectory, executable: llamaCliURL)
+        return Layer2Classifier(engine: engine)
+    }
+
     func configureAI(enabled: Bool, engine: String, ollamaModel: String, cloudEndpoint: String = "",
                      cloudModel: String = "", cloudSnippet: Bool = false, cloudAutomatic: Bool = false) async {
         guard enabled else { await planner.setLayer2(nil); return }
@@ -172,6 +185,8 @@ final class OrganizerModel {
         case .apple:
             let model = AppleClassificationEngine.isAvailable ? Layer2Classifier(engine: AppleClassificationEngine()) : nil
             await planner.setLayer2(model, allowAutomatic: true)
+        case .direct:
+            await planner.setLayer2(directClassifier(), allowAutomatic: true)
         case .ollama:
             await planner.setLayer2(Layer2Classifier(engine: OllamaClassificationEngine(model: ollamaModel)), allowAutomatic: true)
         case .byok:
@@ -346,6 +361,13 @@ final class OrganizerModel {
             }
             #endif
             return "Apple on-device sorting requires macOS 26 or newer."
+        case .direct:
+            let id = UserDefaults.standard.string(forKey: "directModelTier") ?? "balanced"
+            guard let selected = DirectModelCatalog.model(id) else { return "Choose a local model." }
+            guard isLlamaCliInstalled else { return "The local model runner isn’t installed in this build, so sorting stays on offline rules." }
+            let downloader = DirectModelDownloader(directory: modelsDirectory)
+            let verified = await Task.detached { downloader.isVerified(selected) }.value
+            return verified ? "Local model is verified and ready." : "Download a verified model to use it."
         case .ollama:
             let models = await installedOllamaModels()
             guard !models.isEmpty else { return "Ollama is not reachable on 127.0.0.1:11434." }

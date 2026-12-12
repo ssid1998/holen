@@ -8,7 +8,7 @@ import FoundationModels
 
 /// The selected engine is explicit. No local failure can route a request to a remote service.
 public enum AIEngineChoice: String, Codable, Sendable, CaseIterable {
-    case apple, ollama, byok
+    case apple, direct, ollama, byok
 }
 
 public struct AIClassificationInput: Sendable {
@@ -22,10 +22,11 @@ public struct AIClassificationInput: Sendable {
 
 public protocol AIClassificationEngine: Sendable {
     var includeSnippet: Bool { get }
+    var timeoutSeconds: Int { get }
     func chooseFolder(for input: AIClassificationInput) async throws -> String
 }
 
-public extension AIClassificationEngine { var includeSnippet: Bool { true } }
+public extension AIClassificationEngine { var includeSnippet: Bool { true }; var timeoutSeconds: Int { 3 } }
 
 public enum AIClassificationError: Error { case unavailable, invalidResponse, timeout, busy }
 
@@ -88,7 +89,7 @@ public actor Layer2Classifier {
         let input = AIClassificationInput(filename: fileURL.lastPathComponent, sourceURL: source, sourceApp: metadata?.sourceApp, size: fp.size, snippet: engine.includeSnippet ? Self.snippet(fileURL) : "", folders: safeFolders)
         let engine = self.engine
         do {
-            let raw = try await request(timeout: 3) { try await engine.chooseFolder(for: input) }
+            let raw = try await request(timeout: engine.timeoutSeconds) { try await engine.chooseFolder(for: input) }
             let choice = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard safeFolders.contains(choice) else { throw AIClassificationError.invalidResponse }
             consecutiveFailures = 0
