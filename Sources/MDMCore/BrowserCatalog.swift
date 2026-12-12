@@ -306,3 +306,34 @@ public enum BrowserCatalog {
         return rows
     }
 }
+
+public struct PairingCodeCooldown: Equatable, Sendable {
+    public static let defaultDurationSeconds = 30
+
+    public let durationSeconds: Int
+    public private(set) var remainingSeconds: Int
+
+    public init(durationSeconds: Int = defaultDurationSeconds) {
+        let clamped = max(0, durationSeconds)
+        self.durationSeconds = clamped
+        self.remainingSeconds = clamped
+    }
+
+    public var isEnabled: Bool {
+        remainingSeconds == 0
+    }
+
+    public var buttonLabel: String {
+        remainingSeconds > 0 ? "Generate again in \(remainingSeconds)s" : "Generate again"
+    }
+
+    public mutating func tick() {
+        if remainingSeconds > 0 {
+            remainingSeconds -= 1
+        }
+    }
+
+    public mutating func reset() {
+        remainingSeconds = durationSeconds
+    }
+}

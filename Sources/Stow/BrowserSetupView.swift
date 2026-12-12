@@ -212,7 +212,8 @@ private struct ConnectBrowserSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var pairingCode = ""
-    @State private var cooldownRemaining = 0
+    @State private var cooldown = PairingCodeCooldown()
+    @State private var cooldownResetCount = 0
     @State private var copiedCode = false
     @State private var copiedURL = false
     @State private var initialConnectionIDs: Set<String> = []
@@ -264,9 +265,11 @@ private struct ConnectBrowserSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 500)
         .onAppear {
             pairingCode = authStore.currentPairingCode()
+            cooldown.reset()
+            cooldownResetCount += 1
             let existing = matchingConnections()
             initialConnectionIDs = Set(existing.map(\.id))
             initialLatestSeen = existing.map(\.lastSeenAt).max() ?? .distantPast
@@ -281,10 +284,14 @@ private struct ConnectBrowserSheet: View {
                     pairedInSession = true
                     onChanged()
                 }
-                if cooldownRemaining > 0 {
-                    cooldownRemaining -= 1
-                }
                 try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        .task(id: cooldownResetCount) {
+            while !Task.isCancelled && !cooldown.isEnabled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                cooldown.tick()
             }
         }
     }
@@ -352,33 +359,63 @@ private struct ConnectBrowserSheet: View {
 
     private var pairingCodeSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("Pairing code")
-                    .foregroundStyle(.secondary)
-                Text(pairingCode)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-                Spacer()
-                Button(copiedCode ? "Copied" : "Copy Code") {
-                    copy(pairingCode)
-                    copiedCode = true
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    pairingCodeHeader
+                    Spacer(minLength: 8)
+                    pairingCodeButtons
                 }
-                .disabled(pairingCode.isEmpty)
-                Button(cooldownRemaining > 0 ? "Generate again in \(cooldownRemaining)s" : "New Code") {
-                    pairingCode = authStore.rotatePairingCode()
-                    copiedCode = false
-                    cooldownRemaining = 30
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        pairingCodeHeader
+                        Spacer()
+                    }
+                    HStack(spacing: 8) {
+                        Spacer()
+                        pairingCodeButtons
+                    }
                 }
-                .disabled(cooldownRemaining > 0)
             }
-            if cooldownRemaining > 0 {
-                Text("Codes are single-use. Wait \(cooldownRemaining)s before generating another.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            Text("Codes are single-use and stay valid until paired or replaced.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(10)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private var pairingCodeHeader: some View {
+        Text("Pairing code")
+            .foregroundStyle(.secondary)
+            .fixedSize()
+        Text(pairingCode)
+            .font(.system(.body, design: .monospaced))
+            .textSelection(.enabled)
+            .fixedSize()
+    }
+
+    @ViewBuilder
+    private var pairingCodeButtons: some View {
+        Button(copiedCode ? "Copied" : "Copy Code") {
+            copy(pairingCode)
+            copiedCode = true
+        }
+        .disabled(pairingCode.isEmpty)
+        .fixedSize()
+
+        Button {
+            pairingCode = authStore.rotatePairingCode()
+            copiedCode = false
+            cooldown.reset()
+            cooldownResetCount += 1
+        } label: {
+            Text(cooldown.buttonLabel)
+                .monospacedDigit()
+        }
+        .disabled(!cooldown.isEnabled)
+        .fixedSize()
     }
 
     private func matchingConnections() -> [ExtensionConnection] {

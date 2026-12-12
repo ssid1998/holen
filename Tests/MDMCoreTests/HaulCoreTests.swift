@@ -1344,4 +1344,45 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
         XCTAssertFalse(legacyRowsAfter.contains { $0.isOtherConnectionRow })
         XCTAssertEqual(legacyRowsAfter.first { $0.id == "com.officecommun.search" }?.state, .connected(activeCount: 1, totalCount: 1))
     }
+
+    func testPairingCodeCooldownLifecycleAndCodeValidity() throws {
+        var cooldown = PairingCodeCooldown()
+        XCTAssertEqual(cooldown.durationSeconds, 30)
+        XCTAssertEqual(cooldown.remainingSeconds, 30)
+        XCTAssertFalse(cooldown.isEnabled)
+        XCTAssertEqual(cooldown.buttonLabel, "Generate again in 30s")
+
+        cooldown.tick()
+        XCTAssertEqual(cooldown.remainingSeconds, 29)
+        XCTAssertFalse(cooldown.isEnabled)
+        XCTAssertEqual(cooldown.buttonLabel, "Generate again in 29s")
+
+        for _ in 0..<29 {
+            cooldown.tick()
+        }
+        XCTAssertEqual(cooldown.remainingSeconds, 0)
+        XCTAssertTrue(cooldown.isEnabled)
+        XCTAssertEqual(cooldown.buttonLabel, "Generate again")
+
+        // Extra ticks never drop below zero.
+        cooldown.tick()
+        XCTAssertEqual(cooldown.remainingSeconds, 0)
+        XCTAssertTrue(cooldown.isEnabled)
+
+        // Reset restores the 30-second cooldown.
+        cooldown.reset()
+        XCTAssertEqual(cooldown.remainingSeconds, 30)
+        XCTAssertFalse(cooldown.isEnabled)
+        XCTAssertEqual(cooldown.buttonLabel, "Generate again in 30s")
+
+        // Pairing code stays valid until paired or explicitly rotated.
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("pairing-cooldown-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let authStore = BridgeAuthStore(supportDirectory: tempDir)
+        let originalCode = authStore.currentPairingCode()
+        XCTAssertEqual(authStore.currentPairingCode(), originalCode)
+        let rotatedCode = authStore.rotatePairingCode()
+        XCTAssertNotEqual(rotatedCode, originalCode)
+        XCTAssertEqual(authStore.currentPairingCode(), rotatedCode)
+    }
 }
