@@ -204,12 +204,13 @@ struct SettingsView: View {
     private var browsers: some View {
         Form {
             Section("Browser extension") {
-                Text("Load the bundled extension in Chrome, Brave, Arc or Dia using the browser's extension settings.").font(.callout)
+                Text("1. Open chrome://extensions (or your browser’s extensions page) and turn on Developer mode.\n2. Select Load unpacked and choose the extension folder below.\n3. Open the extension and enter the pairing code shown here.").font(.callout)
                 HStack {
                     Button("Show Extension Folder") { NSWorkspace.shared.activateFileViewerSelecting([ExtensionInstaller.installedURL]) }
                     Button("Copy Path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(ExtensionInstaller.installedURL.path, forType: .string) }
                 }
                 LabeledContent("Pairing code", value: pairingCode)
+                Button("Copy Pairing Code") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(pairingCode, forType: .string) }
                 Button("New pairing code") { pairingCode = authStore.rotatePairingCode() }
             }
             Section("Command line") {

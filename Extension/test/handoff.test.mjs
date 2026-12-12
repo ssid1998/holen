@@ -179,7 +179,7 @@ function createExtensionHarness({
 
     const suggest = () => {
       state.suggestCalls += 1;
-      state.state = 'suggested';
+      if (state.state === 'pending') state.state = 'suggested';
       settledResolve('suggested');
     };
 
@@ -225,7 +225,7 @@ function createExtensionHarness({
   };
 }
 
-test('Accepted handoff: forwards metadata, cancels and erases browser download without calling suggest', async () => {
+test('Accepted handoff: forwards metadata, cancels and erases browser download and completes filename decision', async () => {
   const h = createExtensionHarness();
   const state = await h.triggerDownload({
     id: 101,
@@ -236,7 +236,7 @@ test('Accepted handoff: forwards metadata, cancels and erases browser download w
     mime: 'application/zip',
   });
 
-  assert.equal(state.suggestCalls, 0, 'suggest() should not be called when Stow accepts');
+  assert.equal(state.suggestCalls, 1, 'suggest() must be called exactly once when Holen accepts');
   assert.equal(state.state, 'erased', 'Browser download should be cancelled and erased');
 
   const downloads = h.stowRequests.filter(r => r.path === '/v1/download');

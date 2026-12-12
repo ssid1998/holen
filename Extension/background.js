@@ -156,7 +156,9 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
     }).catch(() => false).finally(() => pendingHandoffs.delete(item.id));
     pendingHandoffs.set(item.id, decision);
   }
-  decision.then(taken => { if (!taken) suggest(); });
+  // Chrome requires every listener invocation to complete its filename decision,
+  // including when the download was successfully cancelled after handoff.
+  decision.then(() => suggest());
   return true;
 });
 

@@ -327,10 +327,10 @@ enum ExtensionInstaller {
     /// Browsers load unpacked extensions by path, so keep a stable copy outside the app bundle.
     static func syncBundledExtension() {
         guard let bundled = Bundle.main.url(forResource: "Extension", withExtension: nil) else { return }
-        let fm = FileManager.default
-        try? fm.createDirectory(at: installedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // Preserve any existing extension folder and user changes inside it.
-        guard !fm.fileExists(atPath: installedURL.path) else { return }
-        try? fm.copyItem(at: bundled, to: installedURL)
+        do {
+            try BundledExtension.sync(from: bundled, to: installedURL)
+        } catch {
+            NSLog("Holen: could not refresh the browser extension: \(error.localizedDescription)")
+        }
     }
 }
