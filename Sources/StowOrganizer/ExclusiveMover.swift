@@ -30,6 +30,9 @@ public enum RestoreError: LocalizedError, Equatable {
     case fileModifiedOrReplaced(String)
     case tooManyCollisions
     case renameFailed(code: Int32, message: String)
+    /// Legacy journal entries recorded no original folder, so there is no
+    /// safe restore destination. Restore fails closed and moves nothing.
+    case originalFolderNotRecorded
 
     public var errorDescription: String? {
         switch self {
@@ -39,6 +42,8 @@ public enum RestoreError: LocalizedError, Equatable {
         case .fileModifiedOrReplaced(let path): "File at \(path) was modified or replaced since Holen moved it"
         case .tooManyCollisions: "Too many filename collisions while restoring"
         case .renameFailed(let code, let message): "Restore failed (\(code)): \(message)"
+        case .originalFolderNotRecorded:
+            "This older undo entry does not record the original folder, so Holen cannot restore it safely. The file has not been moved."
         }
     }
 }
@@ -340,6 +345,11 @@ public actor ExclusiveMover {
         let parentDir = originalParent.resolvingSymlinksInPath()
         let baseName = originalURL.lastPathComponent
 
+        // Legacy entries never recorded the original folder: fail closed with
+        // a plain explanation instead of guessing where the file came from.
+        guard entry.hasRecordedOriginalFolder else {
+            throw RestoreError.originalFolderNotRecorded
+        }
         // The original folder must still be the same real directory (never a symlink swapped in), or restore stops.
         guard let parentIdentity = Self.folderIdentity(parentDir), entry.originalFolder == parentIdentity else {
             throw RestoreError.renameFailed(code: ENOENT, message: "Original folder is missing, replaced, or is not a plain folder")

@@ -180,10 +180,26 @@ public final class OrganizerModel {
             }
             let result = try await mover.restore(entryID: target)
             _ = manager.syncMovedDownload(from: result.fromURL, to: result.restoredURL)
-            try? await journal.prune()
+            let pruned = await pruneJournal()
             await refreshHistory()
             message = "Restored \(result.restoredURL.lastPathComponent)."
+                + (pruned ? "" : " Holen could not clean up old undo history, but the file was restored.")
+        } catch let error as RestoreError where error == .originalFolderNotRecorded {
+            // Already a complete, plain explanation; show it without a prefix.
+            message = error.localizedDescription
         } catch { message = "Could not restore file: \(error.localizedDescription)" }
+    }
+
+    /// Cleanup of settled undo history. Failure never undoes the completed
+    /// work, so callers surface it as a note instead of failing the operation.
+    /// Only called while `busy` is held, after journal entries are settled.
+    private func pruneJournal() async -> Bool {
+        do {
+            try await journal.prune()
+            return true
+        } catch {
+            return false
+        }
     }
 
     public static func classifier(enabled: Bool) -> Layer2Classifier? {
@@ -200,10 +216,13 @@ public final class OrganizerModel {
         defer { busy = false }
         do {
             _ = try await journal.reconcileUnfinished()
-            try? await journal.prune()
+            let pruned = await pruneJournal()
             historyRecovered = true
             recoveryIssues = []
             startAutomaticSorting(manager: manager)
+            if !pruned {
+                message = "Sorting has started, but Holen could not clean up old undo history. Your files are safe."
+            }
         } catch {
             historyRecovered = false
             recoveryIssues = (try? await journal.recoveryIssues()) ?? []
@@ -299,9 +318,10 @@ public final class OrganizerModel {
         busy = true
         let result = await planner.apply(plan, approvedExistingFolders: approvals)
         showRestoreAction = !result.moved.isEmpty
-        try? await journal.prune()
+        let pruned = await pruneJournal()
         await refreshHistory()
         let summary = "Moved \(result.moved.count) file\(result.moved.count == 1 ? "" : "s"). Skipped \(result.skippedGateOrChanged.count + result.skippedAwaitingFolderApproval.count). Failed \(result.failures.count)."
+            + (pruned ? "" : " Holen could not clean up old undo history.")
         if let failure = result.failures.first {
             message = "\(summary) \(failure.item.sourceURL.lastPathComponent): \(failure.errorDescription)"
         } else {

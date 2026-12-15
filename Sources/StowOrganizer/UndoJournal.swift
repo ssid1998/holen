@@ -26,6 +26,10 @@ public struct UndoJournalEntry: Codable, Equatable, Sendable, Identifiable {
 
     public var sourceURL: URL { URL(fileURLWithPath: sourcePath) }
     public var destinationURL: URL? { actualDestinationPath.map { URL(fileURLWithPath: $0) } }
+
+    /// Older journal entries predate recording the original folder. Restore
+    /// must fail closed for those instead of guessing a destination.
+    public var hasRecordedOriginalFolder: Bool { originalFolder != nil }
 }
 
 private enum JournalRecordKind: String, Codable {
@@ -388,12 +392,24 @@ public actor UndoJournal {
     public func prune(now: Date = Date()) throws {
         let all = try entries()
         guard !all.isEmpty else { return }
+        // An entry referenced by a pending-restore marker must survive pruning,
+        // however old it is: startup reconciliation needs it to finish or
+        // report the interrupted restore. An unreadable marker fails closed.
+        var pendingRestoreEntryID: UUID?
+        if hasPendingRestore() {
+            guard let data = try? Data(contentsOf: pendingRestoreURL),
+                  let marker = try? decoder.decode(PendingRestore.self, from: data) else {
+                throw UndoJournalError.corrupt
+            }
+            pendingRestoreEntryID = marker.id
+        }
         let cutoff = now.addingTimeInterval(-TimeInterval(maxRetentionDays) * 86_400)
         let pending = all.filter { $0.status == .pending }
         let settled = all.filter { $0.status != .pending && $0.timestamp >= cutoff }
         let settledLimit = max(0, maxRetainedEntries - pending.count)
         let keptSettled = settled.count > settledLimit ? Array(settled.suffix(settledLimit)) : settled
-        let keptIDs = Set(pending.map(\.id)).union(keptSettled.map(\.id))
+        var keptIDs = Set(pending.map(\.id)).union(keptSettled.map(\.id))
+        if let pendingRestoreEntryID { keptIDs.insert(pendingRestoreEntryID) }
         let kept = all.filter { keptIDs.contains($0.id) }
         guard kept.count != all.count else { return }
 

@@ -154,7 +154,12 @@ struct OrganizerHistoryView: View {
                         Spacer()
                         if entry.status == .completed, let url = entry.destinationURL {
                             Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                            Button("Restore") { Task { await organizer.restore(entry, manager: manager) } }
+                            if entry.hasRecordedOriginalFolder {
+                                Button("Restore") { Task { await organizer.restore(entry, manager: manager) } }
+                            } else {
+                                Text("Older entry — can't restore safely")
+                                    .font(Theme.captionFont).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
