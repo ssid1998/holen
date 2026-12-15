@@ -13,10 +13,17 @@ Stow builds on open-source software and respects all upstream licenses and attri
 - **License:** The Unlicense
 - **Usage:** Optional runtime download only when the user enables Media downloads in Settings (off by default). Verified via SHA-256 against `SHA2-256SUMS` before unpacking.
 
-## llama.cpp & Direct Local Models (Optional On-Device AI)
-- **llama.cpp (`llama-cli` helper):** https://github.com/ggml-org/llama.cpp — **License:** MIT License. Optional process-isolated local runner (`Contents/Helpers/llama-cli`) for verified GGUF sorting models.
-- **Qwen2.5-0.5B-Instruct & Qwen2.5-1.5B-Instruct (GGUF):** https://huggingface.co/Qwen — **License:** Apache License 2.0. Optional user-downloaded models stored under `Application Support/Stow/Models/`.
-- **Llama 3.2 3B Instruct (GGUF):** https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct — **License:** Llama 3.2 Community License (Built with Llama). Optional user-downloaded model stored under `Application Support/Stow/Models/`.
+## Schoolbell
+- **Font:** `Sources/Stow/Resources/Fonts/Schoolbell-Regular.ttf`
+- **License:** Apache License, Version 2.0
+- **Copyright:** Copyright (c) 2010 by Font Diner, Inc. All rights reserved.
+- **Usage:** Bundled wordmark font for the Holen brand mark.
+
+## Runeicons
+- **Repository:** https://runeicons.com (`public/normal/tools/settings.svg`, `public/normal/tools/search.svg`)
+- **License:** Apache License, Version 2.0 (Part 1: Icons)
+- **Copyright:** Copyright (c) 2026 Rune Icons Team
+- **Usage:** Toolbar Settings gear and Search icon vector artwork (`Sources/Stow/StowGlyph.swift`).
 
 ## Google Sans
 - **Repository:** https://github.com/googlefonts/googlesans

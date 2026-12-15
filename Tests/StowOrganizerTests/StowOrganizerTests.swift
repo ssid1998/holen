@@ -1153,30 +1153,6 @@ extension Layer2PrivacyTests {
 }
 
 extension Layer2PrivacyTests {
-    func testBYOKFaultsAndEndpointValidation() async throws {
-        let sandbox = try TempSandbox()
-        defer { sandbox.cleanup() }
-        let file = try sandbox.writeFile(name: "private.txt", contents: "never send this")
-        let httpFailure = BYOKClassificationEngine(endpoint: "https://example.invalid/v1/chat/completions", model: "test", keyProvider: { "test-key" }, transport: { request in
-            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
-            XCTAssertFalse(body.contains("never send this"))
-            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
-        })
-        let classifier = Layer2Classifier(engine: httpFailure)
-        let result = await classifier.classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
-        XCTAssertNil(result)
-        let malformed = BYOKClassificationEngine(endpoint: "https://example.invalid/v1/chat/completions", model: "test", keyProvider: { "test-key" }, transport: { request in
-            (Data("not json".utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-        })
-        let badJSON = await Layer2Classifier(engine: malformed).classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
-        XCTAssertNil(badJSON)
-        let insecure = BYOKClassificationEngine(endpoint: "http://example.invalid", model: "test", keyProvider: { "test-key" }, transport: { _ in XCTFail("Insecure endpoint must not be contacted"); throw AIClassificationError.unavailable })
-        let noHTTP = await Layer2Classifier(engine: insecure).classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
-        XCTAssertNil(noHTTP)
-    }
-}
-
-extension Layer2PrivacyTests {
     func testLiveAppleModelWithSyntheticInput() async throws {
         guard ProcessInfo.processInfo.environment["STOW_LIVE_AI"] == "1" else { throw XCTSkip("Live AI check is opt-in") }
         let input = AIClassificationInput(filename: "invoice-2026.pdf", sourceURL: nil, sourceApp: nil, size: 10, snippet: "Synthetic sample invoice.", folders: ["Documents", "Images", "Invoices"])
@@ -1200,8 +1176,8 @@ extension Layer2PrivacyTests {
             ("Documents", ["meeting-notes", "business-letter", "project-proposal", "minutes", "memo", "work-report", "agenda", "policy-document", "office-letter", "presentation-notes"])
         ]
         let folders = examples.map(\.0)
-        let model = ProcessInfo.processInfo.environment["STOW_EVAL_MODEL"] ?? "apple"
-        let engine: any AIClassificationEngine = model == "apple" ? AppleClassificationEngine() : OllamaClassificationEngine(model: model)
+        let model = "apple"
+        let engine = AppleClassificationEngine()
         var correct = 0
         var total = 0
         let start = Date()
@@ -1333,6 +1309,15 @@ extension Layer2PrivacyTests {
 }
 
 final class OnboardingSortTests: XCTestCase {
+    private actor CountingEngine: AIClassificationEngine {
+        private var calls = 0
+        func chooseFolder(for input: AIClassificationInput) async throws -> String {
+            calls += 1
+            return "Papers"
+        }
+        func count() -> Int { calls }
+    }
+
     private func planner(for sandbox: TempSandbox) -> SweepPlanner {
         let gate = SafetyGate(configuration: SafetyGateConfiguration(
             knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1
@@ -1341,6 +1326,27 @@ final class OnboardingSortTests: XCTestCase {
         return SweepPlanner(safetyGate: gate, mover: ExclusiveMover(journal: journal, safetyGate: gate),
                             metadataStore: SourceMetadataStore(),
                             policyStateURL: sandbox.support.appendingPathComponent("sort-policy.json"))
+    }
+
+    func testPreviewOnlyAIIsNotCalledForAutomaticSorting() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let planner = planner(for: sandbox)
+        try FileManager.default.createDirectory(at: sandbox.downloads.appendingPathComponent("Papers"), withIntermediateDirectories: false)
+        _ = try sandbox.writeFile(name: "old.pdf")
+        try await planner.enableNewArrivals(in: sandbox.downloads)
+        let review = try await planner.discoverCategories(in: sandbox.downloads)
+        let suggested = try XCTUnwrap(review.suggestions.first)
+        try await planner.confirmCategories([suggested: "Papers"], from: review)
+        let engine = CountingEngine()
+        await planner.setLayer2(Layer2Classifier(engine: engine), allowAutomatic: false)
+        let fresh = try sandbox.writeFile(name: "recent-paper.pdf")
+        _ = await planner.planAutoSortItem(at: fresh, in: sandbox.downloads, waitForStability: false)
+        let automaticCalls = await engine.count()
+        XCTAssertEqual(automaticCalls, 0)
+        _ = await planner.preview(in: sandbox.downloads, waitForStability: false)
+        let previewCalls = await engine.count()
+        XCTAssertEqual(previewCalls, 2) // Preview includes both the existing and new PDF.
     }
 
     func testOnboardingProtectsBaselineAcrossRestartAndSortsNewDownloadsUsingAI() async throws {
