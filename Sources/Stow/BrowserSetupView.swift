@@ -4,6 +4,7 @@ import SwiftUI
 
 struct BrowserSetupView: View {
     let authStore: BridgeAuthStore
+    var connectionChanged: (Bool) -> Void = { _ in }
 
     @State private var rows: [BrowserRowModel] = []
     @State private var isChecking = false
@@ -58,6 +59,12 @@ struct BrowserSetupView: View {
                 reloadRows(checking: isChecking)
                 try? await Task.sleep(for: .seconds(1))
             }
+        }
+        .onChange(of: rows, initial: true) { _, current in
+            connectionChanged(current.contains { row in
+                if case .connected = row.state { return true }
+                return false
+            })
         }
         .sheet(item: $connectTarget) { installed in
             ConnectBrowserSheet(

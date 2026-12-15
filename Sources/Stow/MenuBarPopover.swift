@@ -1,6 +1,7 @@
 import AppKit
 import MDMCore
 import QuickLookThumbnailing
+import StowAppSupport
 import StowOrganizer
 import SwiftUI
 

@@ -1,5 +1,6 @@
 import AppKit
 import MDMCore
+import StowAppSupport
 import StowOrganizer
 import SwiftUI
 import UserNotifications
@@ -54,7 +55,7 @@ enum Trial {
             ("Weekend itinerary.txt", "Saturday • Train at 09:00\nSunday • Museum at 11:00"),
             ("Expenses.csv", "Item,Amount\nTrain,42\nLunch,18"),
             ("Palette.json", "{\"accent\":\"amber\"}"),
-            ("Notes.md", "# Stow trial\nTry restoring this file after sorting.")
+            ("Notes.md", "# Holen trial\nTry restoring this file after sorting.")
         ] {
             let url = folder.appendingPathComponent(name)
             try body.write(to: url, atomically: true, encoding: .utf8)
@@ -76,21 +77,6 @@ struct StowApp: App {
     var body: some Scene {
         Window(Trial.enabled ? "Holen Trial" : "Holen", id: "main") {
             MainView(authStore: delegate.authStore)
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    if Trial.enabled {
-                        HStack {
-                            Text("Trial").bold()
-                            Text("Temporary files only. Each launch starts fresh.").foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Show Files") { NSWorkspace.shared.open(delegate.manager.downloadDirectory) }
-                            Button("Tidy Downloads…") { NotificationCenter.default.post(name: .showTidy, object: nil) }
-                #if STOW_BETA
-                Button("Show Inbox") { NSWorkspace.shared.open(delegate.manager.downloadDirectory) }
-                    .keyboardShortcut("i", modifiers: [.command, .shift])
-                #endif
-                        }.padding(12).background(.bar)
-                    }
-                }
                 .environment(delegate.manager)
                 .environment(delegate.popups)
                 .environment(delegate.organizer)
@@ -110,7 +96,7 @@ struct StowApp: App {
             // The window zooms to fill the screen under the menu bar; it never enters full screen.
             CommandGroup(replacing: .toolbar) {}
             CommandGroup(replacing: .undoRedo) {
-                Button("Restore Last Moved File") { NotificationCenter.default.post(name: .undoLastMove, object: nil) }
+                Button("Restore Last File") { NotificationCenter.default.post(name: .undoLastMove, object: nil) }
                     .keyboardShortcut("z")
             }
         }
@@ -177,7 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             defaults.set(false, forKey: OrganizerModel.watchDesktopKey)
         }
         #endif
-        defaults.register(defaults: ["aiSortingEnabled": true])
+        defaults.register(defaults: [OrganizerModel.aiSortingKey: true])
         self.defaults = defaults
         self.isolatedTest = testRoot != nil
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -214,15 +200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             organizer.watchDesktop = defaults.bool(forKey: OrganizerModel.watchDesktopKey)
             organizer.onboardingComplete = defaults.bool(forKey: OrganizerModel.onboardingKey)
             Task {
-                await organizer.configureAI(
-                    enabled: defaults.bool(forKey: "aiSortingEnabled"),
-                    engine: defaults.string(forKey: "aiEngine") ?? AIEngineChoice.apple.rawValue,
-                    ollamaModel: defaults.string(forKey: "aiOllamaModel") ?? "llama3.2",
-                    cloudEndpoint: defaults.string(forKey: "aiCloudEndpoint") ?? "",
-                    cloudModel: defaults.string(forKey: "aiCloudModel") ?? "",
-                    cloudSnippet: defaults.bool(forKey: "aiCloudSnippet"),
-                    cloudAutomatic: defaults.bool(forKey: OrganizerModel.cloudAutomaticKey)
-                )
+                await organizer.configureAI(enabled: defaults.bool(forKey: OrganizerModel.aiSortingKey))
                 await organizer.recoverAndStart(manager: manager)
             }
         }

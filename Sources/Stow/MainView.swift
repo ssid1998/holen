@@ -1,4 +1,5 @@
 import MDMCore
+import StowAppSupport
 import StowOrganizer
 import SwiftUI
 
@@ -59,7 +60,8 @@ struct MainView: View {
     @State private var selection: Set<UUID> = []
     @State private var showingAdd = false
     @State private var showingTidy = false
-    @State private var showingWelcome = false
+    @AppStorage("skippedSortingSetup") private var skipped = false
+    @State private var welcomeOverride: Bool?
     @AppStorage(OrganizerModel.onboardingKey) private var onboardingComplete = false
     @State private var allExpanded = true
     @AppStorage("sidebarCollapsed") private var sidebarCollapsed = false
@@ -79,6 +81,32 @@ struct MainView: View {
     private var selected: [Download] { manager.downloads.filter { selection.contains($0.id) } }
 
     var body: some View {
+        if welcomeOverride ?? (!onboardingComplete && !skipped) {
+            OnboardingView(authStore: authStore) { tidy in
+                welcomeOverride = false
+                showingTidy = tidy
+            }
+        } else {
+            workspace
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if Trial.enabled {
+                        HStack {
+                            Text("Trial").bold()
+                            Text("Temporary files only. Each launch starts fresh.").foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Show Files") { NSWorkspace.shared.open(manager.downloadDirectory) }
+                            Button("Tidy Downloads…") { NotificationCenter.default.post(name: .showTidy, object: nil) }
+                        }.padding(12).background(.bar)
+                    }
+                }
+                .onAppear { refreshFolders() }
+                .onReceive(NotificationCenter.default.publisher(for: .showOnboarding)) { _ in
+                    welcomeOverride = true
+                }
+        }
+    }
+
+    private var workspace: some View {
         HStack(spacing: 0) {
             if !sidebarCollapsed {
                 categories.frame(width: Theme.Metrics.sidebarWidth)
@@ -90,11 +118,15 @@ struct MainView: View {
                 if sidebar == .rules { OrganizerRulesView() }
                 else if sidebar == .undo { OrganizerHistoryView() }
                 else {
-                    DownloadTable(downloads: visible, selection: $selection)
-                    Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
+                    if visible.isEmpty {
+                        emptyTransfers
+                    } else {
+                        DownloadTable(downloads: visible, selection: $selection)
+                    }
+                    if !visible.isEmpty || drawerDownload != nil { Divider() }
                     if let download = drawerDownload {
                         DetailsDrawer(download: download)
-                    } else {
+                    } else if !visible.isEmpty {
                         Text("Select a download to see details.")
                             .font(Theme.captionFont).foregroundStyle(Theme.textSecondary(scheme))
                             .frame(maxWidth: .infinity, minHeight: Theme.Metrics.inspectorHeight, alignment: .leading)
@@ -112,31 +144,18 @@ struct MainView: View {
         .animation(.easeInOut(duration: 0.18), value: sidebarCollapsed)
         .background(Theme.bgPage(scheme))
         .tint(Theme.accent(StowAccentOption(rawValue: accentOption) ?? .amber, scheme: scheme))
-        .sheet(isPresented: $showingWelcome) {
-            OnboardingView(authStore: authStore) { tidy in
-                showingWelcome = false
-                if tidy {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showingTidy = true }
-                }
-            }
-        }
-        .onAppear { if !onboardingComplete { showingWelcome = true }; refreshFolders() }
-        .onChange(of: showingWelcome) { _, visible in if !visible { refreshFolders() } }
         .onChange(of: showingTidy) { _, visible in if !visible { refreshFolders() } }
-        .onReceive(NotificationCenter.default.publisher(for: .showOnboarding)) { _ in
-            showingWelcome = true
-        }
         .sheet(isPresented: $showingAdd) { AddURLSheet() }
         .sheet(isPresented: $showingTidy) { TidyPreviewSheet() }
         .onReceive(NotificationCenter.default.publisher(for: .showTidy)) { _ in showingTidy = true }
-        .alert("Holen", isPresented: Binding(get: { organizer.message != nil }, set: { if !$0 { organizer.message = nil } })) {
+        .alert("Holen", isPresented: Binding(get: { organizer.message != nil }, set: { if !$0 { organizer.dismissMessage() } })) {
             Button("OK") { organizer.message = nil }
             if !organizer.historyRecovered {
                 Button("Show History Files") { NSWorkspace.shared.activateFileViewerSelecting([organizer.journal.fileURL]) }
                 Button("Retry Recovery") { Task { await organizer.recoverAndStart(manager: manager) } }
                 if !organizer.recoveryIssues.isEmpty { Button("Review in Undo Log") { sidebar = .undo } }
             }
-            if !organizer.lastMoves.isEmpty { Button("Restore last file") { Task { await organizer.undoLast(manager: manager) } } }
+            if organizer.showRestoreAction { Button("Restore Last File") { Task { await organizer.undoLast(manager: manager) } } }
         } message: { Text(organizer.message ?? "") }
         .onReceive(NotificationCenter.default.publisher(for: .showAddURL)) { _ in showingAdd = true }
         .onReceive(NotificationCenter.default.publisher(for: .toggleWatching)) { _ in
@@ -153,6 +172,36 @@ struct MainView: View {
         }
     }
 
+
+    private var emptyTransfers: some View {
+        VStack(spacing: 14) {
+            StowMarkShape()
+                .fill(Theme.accent(StowAccentOption(rawValue: accentOption) ?? .amber, scheme: scheme))
+                .frame(width: 50, height: 50)
+                .accessibilityHidden(true)
+            if !search.isEmpty {
+                Text("No matching downloads").font(Theme.headingFont(size: 23))
+                Button("Clear search") { search = "" }
+            } else if sidebar == .all {
+                Text("Your first download").font(Theme.headingFont(size: 25))
+                Text(Trial.enabled ? "Preview how Holen would organize four sample files." :
+                     "Download a file from a connected browser or paste a link here.")
+                    .foregroundStyle(.secondary)
+                if Trial.enabled {
+                    Button("Preview sample files") { showingTidy = true }
+                } else {
+                    Button("Add a link…") { showingAdd = true }
+                }
+            } else {
+                Text("No downloads here").font(Theme.headingFont(size: 23))
+                Button("Show all downloads") { sidebar = .all }
+            }
+        }
+        .multilineTextAlignment(.center)
+        .controlSize(.large)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
     // MARK: - Sidebar (matches the HTML preview: flat #F6F6F6, thin line icons, counts, 12.5 pt medium rows)
 

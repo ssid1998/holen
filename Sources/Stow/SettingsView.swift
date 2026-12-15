@@ -1,5 +1,6 @@
 import AppKit
 import MDMCore
+import StowAppSupport
 import StowOrganizer
 import SwiftUI
 
@@ -18,19 +19,7 @@ struct SettingsView: View {
     @AppStorage(AppearanceMode.defaultsKey) private var appearanceMode = AppearanceMode.system.rawValue
     @AppStorage(StowAccentOption.defaultsKey) private var accentOption = StowAccentOption.amber.rawValue
     @AppStorage(OrganizerModel.watchDesktopKey) private var watchDesktop = false
-    @AppStorage("aiSortingEnabled") private var aiEnabled = true
-    @AppStorage(OrganizerModel.cloudAutomaticKey) private var cloudAutomatic = false
-    @AppStorage("aiEngine") private var aiEngine = AIEngineChoice.apple.rawValue
-    @AppStorage("aiOllamaModel") private var ollamaModel = "llama3.2"
-    @AppStorage("aiCloudEndpoint") private var cloudEndpoint = ""
-    @AppStorage("aiCloudModel") private var cloudModel = ""
-    @AppStorage("aiCloudSnippet") private var cloudSnippet = false
-    @State private var apiKey = ""
-    @State private var keyMessage = ""
-    @State private var aiStatusMessage = ""
-    @State private var detectedOllamaModels: [String] = []
-    @State private var checkingAI = false
-    @State private var advancedAI = false
+    @AppStorage(OrganizerModel.aiSortingKey) private var aiEnabled = true
     @State private var dockEnabled = false
     @State private var dockBusy = false
     @State private var dockMessage = ""
@@ -47,13 +36,9 @@ struct SettingsView: View {
             media.disabled(organizer.isIsolated).tabItem { Label("Media", systemImage: "play.rectangle") }
         }
         .frame(width: 620, height: 520)
-        .onChange(of: aiEnabled) { _, _ in updateAI(); aiStatusMessage = "" }
-        .onChange(of: aiEngine) { _, _ in updateAI(); aiStatusMessage = ""; refreshOllamaModelsIfNeeded() }
-        .onChange(of: ollamaModel) { _, _ in updateAI() }
-        .onChange(of: cloudEndpoint) { _, _ in updateAI() }
-        .onChange(of: cloudModel) { _, _ in updateAI() }
-        .onChange(of: cloudSnippet) { _, _ in updateAI() }
-        .onChange(of: cloudAutomatic) { _, _ in updateAI() }
+        .onChange(of: aiEnabled) { _, enabled in
+            Task { await organizer.configureAI(enabled: enabled) }
+        }
         .onChange(of: watchDesktop) { _, enabled in
             Task {
                 if enabled {
@@ -159,72 +144,11 @@ struct SettingsView: View {
     private var sorting: some View {
         Form {
             Section("Smart sorting") {
-                Toggle("Use AI for sorting", isOn: $aiEnabled)
-                Text("An available on-device model can help sort new downloads. Existing files stay in place until you review a Tidy preview.")
+                SortingChoice(enabled: $aiEnabled)
+                Text("Preview Tidy lets you choose which existing files to move.")
                     .font(.callout).foregroundStyle(.secondary)
-                if aiEnabled {
-                    Picker("Engine", selection: $aiEngine) {
-                        Text("Apple on-device").tag(AIEngineChoice.apple.rawValue)
-                        Text("Direct local model").tag(AIEngineChoice.direct.rawValue)
-                        if advancedAI || aiEngine == AIEngineChoice.ollama.rawValue || aiEngine == AIEngineChoice.byok.rawValue {
-                            Text("Ollama on this Mac").tag(AIEngineChoice.ollama.rawValue)
-                            if !organizer.isIsolated { Text("Your cloud provider").tag(AIEngineChoice.byok.rawValue) }
-                        }
-                    }
-                    DisclosureGroup("Advanced options", isExpanded: $advancedAI) {
-                        Text("Choose Ollama or a cloud provider from the Engine menu.").font(.caption).foregroundStyle(.secondary)
-                    }
-                    if aiEngine == AIEngineChoice.direct.rawValue { DirectModelsView() }
-                    if aiEngine == AIEngineChoice.ollama.rawValue {
-                        TextField("Ollama model", text: $ollamaModel)
-                        if !detectedOllamaModels.isEmpty {
-                            Picker("Installed models", selection: $ollamaModel) {
-                                ForEach(detectedOllamaModels, id: \.self) { model in
-                                    Text(model).tag(model)
-                                }
-                            }
-                        }
-                    }
-                    if aiEngine == AIEngineChoice.byok.rawValue {
-                        Text("File names and source details will be sent to your selected provider.").foregroundStyle(.secondary)
-                        TextField("HTTPS chat-completions endpoint", text: $cloudEndpoint)
-                        TextField("Model name", text: $cloudModel)
-                        HStack {
-                            SecureField("API key", text: $apiKey)
-                            Button("Save Key") {
-                                do { try AIKeychain.save(apiKey); apiKey = ""; keyMessage = "Saved in Keychain." }
-                                catch { keyMessage = "Could not save the key." }
-                            }
-                        }
-                        if !keyMessage.isEmpty { Text(keyMessage).font(.caption) }
-                        Toggle("Also send a short text preview", isOn: $cloudSnippet)
-                        Toggle("Allow automatic cloud sorting of new arrivals", isOn: $cloudAutomatic)
-                    } else {
-                        Text("Uses the file name, source details and a short text preview. Processing stays on this Mac.").font(.callout).foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Button(checkingAI ? "Checking…" : "Check Availability") {
-                            checkingAI = true
-                            Task {
-                                if aiEngine == AIEngineChoice.ollama.rawValue {
-                                    detectedOllamaModels = await organizer.installedOllamaModels()
-                                }
-                                aiStatusMessage = await organizer.checkAIAvailability(
-                                    engine: aiEngine,
-                                    ollamaModel: ollamaModel,
-                                    cloudEndpoint: cloudEndpoint,
-                                    cloudModel: cloudModel
-                                )
-                                checkingAI = false
-                            }
-                        }.disabled(checkingAI)
-                        if !aiStatusMessage.isEmpty {
-                            Text(aiStatusMessage).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
             }
-        }.formStyle(.grouped).onAppear { refreshOllamaModelsIfNeeded() }
+        }.formStyle(.grouped)
     }
 
     private var browsers: some View {
@@ -315,13 +239,6 @@ struct SettingsView: View {
             mediaStatus = .ready(version: mediaVerifiedVersion)
         }
     }
-    private func updateAI() {
-        Task { await organizer.configureAI(enabled: aiEnabled, engine: aiEngine, ollamaModel: ollamaModel, cloudEndpoint: cloudEndpoint, cloudModel: cloudModel, cloudSnippet: cloudSnippet, cloudAutomatic: cloudAutomatic) }
-    }
-    private func refreshOllamaModelsIfNeeded() {
-        guard aiEngine == AIEngineChoice.ollama.rawValue else { return }
-        Task { detectedOllamaModels = await organizer.installedOllamaModels() }
-    }
     private func chooseFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -337,5 +254,22 @@ struct SettingsView: View {
                 organizer.message = "Holen couldn’t read the selected folder or save its baseline."
             }
         }
+    }
+}
+
+struct SortingChoice: View {
+    @Binding var enabled: Bool
+
+    var body: some View {
+        Toggle("Use Apple Intelligence for sorting", isOn: $enabled)
+        Text(detail).font(.callout).foregroundStyle(.secondary)
+    }
+
+    private var detail: String {
+        guard enabled else { return "Holen sorts new downloads using offline rules." }
+        guard AppleClassificationEngine.isAvailable else {
+            return "Apple Intelligence is unavailable. Holen uses offline rules."
+        }
+        return "Holen uses file names and short text excerpts on this Mac to sort new downloads."
     }
 }

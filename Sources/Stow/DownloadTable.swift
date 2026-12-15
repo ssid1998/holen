@@ -202,7 +202,7 @@ private struct CapsuleSelection: NSViewRepresentable {
             if self.table !== table {
                 observers.forEach(NotificationCenter.default.removeObserver)
                 self.table = table
-                let refresh: (Notification) -> Void = { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
+                let refresh: @Sendable (Notification) -> Void = { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
                 observers = [
                     NotificationCenter.default.addObserver(forName: NSTableView.selectionDidChangeNotification, object: table, queue: .main, using: refresh),
                     NotificationCenter.default.addObserver(forName: NSTableView.columnDidResizeNotification, object: table, queue: .main, using: refresh),

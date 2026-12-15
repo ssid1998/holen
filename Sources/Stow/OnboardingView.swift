@@ -1,19 +1,18 @@
 import AppKit
 import MDMCore
+import StowAppSupport
 import StowOrganizer
 import SwiftUI
 
 struct OnboardingView: View {
     enum Step: Int, CaseIterable {
-        case access, sorter, categories, browser, media
+        case access, categories, browser
 
-        func title(canOfferDockSetup: Bool) -> String {
+        var heading: String {
             switch self {
-            case .access: canOfferDockSetup ? "Folder & Dock Access" : "Folder Access"
-            case .sorter: "Choose Your AI Sorter"
-            case .categories: "Choose Your Folders"
-            case .browser: "Connect Your Browser"
-            case .media: "Download video and audio"
+            case .access: "Welcome to Holen"
+            case .categories: "Pick your folders"
+            case .browser: "Connect your browser"
             }
         }
     }
@@ -32,15 +31,7 @@ struct OnboardingView: View {
     @Environment(\.colorScheme) private var scheme
     @AppStorage(OrganizerModel.onboardingKey) private var completed = false
     @AppStorage(OrganizerModel.watchDesktopKey) private var watchDesktopPreference = false
-    @AppStorage(OrganizerModel.cloudAutomaticKey) private var cloudAutomaticPreference = false
-    @AppStorage("aiSortingEnabled") private var aiEnabledPreference = true
-    @AppStorage("aiEngine") private var enginePreference = AIEngineChoice.apple.rawValue
-    @AppStorage("aiOllamaModel") private var ollamaPreference = "llama3.2"
-    @AppStorage("aiCloudEndpoint") private var endpointPreference = ""
-    @AppStorage("aiCloudModel") private var cloudModelPreference = ""
-    @AppStorage("aiCloudSnippet") private var cloudSnippetPreference = false
-    @AppStorage(MediaResolver.enabledKey) private var mediaDownloadsPreference = false
-    @AppStorage(MediaResolver.verifiedVersionKey) private var mediaVerifiedVersionPreference = ""
+    @AppStorage(OrganizerModel.aiSortingKey) private var aiEnabledPreference = true
 
     @State private var step: Step = .access
     @State private var working = false
@@ -48,126 +39,90 @@ struct OnboardingView: View {
     @State private var watchDesktop = false
     @State private var configureDock = false
     @State private var aiEnabled = true
-    @State private var aiEngine = AIEngineChoice.apple
-    @State private var advanced = false
-    @State private var ollamaModel = ""
-    @State private var endpoint = ""
-    @State private var cloudModel = ""
-    @State private var apiKey = ""
-    @State private var cloudAutomatic = false
     @State private var review: CategoryReview?
     @State private var categories: [CategoryDraft] = []
     @State private var tidy = false
-    @State private var wantsMediaDownloads = false
-    @State private var mediaStatus: MediaSetupStatus = .notSetUp
-    @State private var mediaBinaryPresent = false
+    @AppStorage("skippedSortingSetup") private var skipped = false
+    @State private var connected = false
+    @State private var skipSorting = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("\(step.rawValue + 1) of \(Step.allCases.count)").font(Theme.captionFont).foregroundStyle(.secondary)
-                Text(step.title(canOfferDockSetup: organizer.canOfferDockSetup)).font(Theme.sheetHeading).accessibilityAddTraits(.isHeader)
-            }
-            switch step {
-            case .access: accessStep
-            case .sorter: sorterStep
-            case .categories: categoriesStep
-            case .browser: browserStep
-            case .media: mediaStep
-            }
-            if let error {
-                Label(error, systemImage: "exclamationmark.circle").font(.callout)
-            }
-            HStack {
-                if step != .media {
-                    Button("Set Up Later") { close(false) }.disabled(working)
+        GeometryReader { proxy in
+            HStack(spacing: 0) {
+                ArrivalArt(stage: step.rawValue)
+                    .frame(width: proxy.size.width * 0.41)
+                    .clipped()
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack(spacing: 6) {
+                        ForEach(Step.allCases, id: \.self) { item in
+                            Capsule().fill(item.rawValue <= step.rawValue ? Color.primary : .secondary.opacity(0.25))
+                                .frame(width: 26, height: 4)
+                        }
+                        Text("\(step.rawValue + 1) of 3").font(.callout).foregroundStyle(.secondary)
+                    }.accessibilityElement(children: .combine)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            Text(step.heading).font(Theme.headingFont(size: 32)).accessibilityAddTraits(.isHeader)
+                            switch step {
+                            case .access: accessStep
+                            case .categories: categoriesStep
+                            case .browser: browserStep
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(4)
+                        .disabled(working)
+                    }.id(step)
+                    if let error {
+                        Label(error, systemImage: "exclamationmark.circle").font(.callout)
+                    }
+                    HStack {
+                        if step == .access {
+                            Button("Skip sorting") {
+                                skipSorting = true
+                                error = nil
+                                step = .browser
+                            }
+                        } else {
+                            Button("Back") {
+                                error = nil
+                                step = step == .browser && !skipSorting ? .categories : .access
+                            }
+                        }
+                        Spacer()
+                        if working { ProgressView().controlSize(.small).accessibilityLabel("Working") }
+                        nextAction.buttonStyle(.borderedProminent).tint(Color(hex: "254942"))
+                            .keyboardShortcut(.defaultAction)
+                    }.controlSize(.large).disabled(working)
                 }
-                if step != .access {
-                    Button("Back", action: goBack).disabled(working)
-                }
-                Spacer()
-                if working { ProgressView().controlSize(.small).accessibilityLabel("Working") }
-                nextAction
+                .frame(maxWidth: 470, maxHeight: min(415, max(0, proxy.size.height - 80)))
+                .padding(.horizontal, 34)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .padding(32)
-        .frame(width: 520, alignment: .leading)
         .background(Theme.bgPage(scheme))
-        .interactiveDismissDisabled(working)
+        .ignoresSafeArea(.container, edges: .top)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: step)
         .onAppear {
             watchDesktop = watchDesktopPreference
             aiEnabled = aiEnabledPreference
-            aiEngine = AIEngineChoice(rawValue: enginePreference) ?? .apple
-            if organizer.isIsolated && aiEngine == .byok { aiEngine = .apple }
-            advanced = aiEngine == .ollama || aiEngine == .byok
-            ollamaModel = ollamaPreference
-            endpoint = endpointPreference
-            cloudModel = cloudModelPreference
-            cloudAutomatic = cloudAutomaticPreference
-            wantsMediaDownloads = mediaDownloadsPreference && !mediaVerifiedVersionPreference.isEmpty
-            mediaStatus = .notSetUp
-            mediaBinaryPresent = false
         }
     }
 
     private var accessStep: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Allow Holen to watch \(manager.downloadDirectory.lastPathComponent) and sort new arrivals.")
-            Text(manager.downloadDirectory.path).font(Theme.captionFont).foregroundStyle(.secondary).textSelection(.enabled)
-            Text("Existing files stay where they are until you review a Tidy preview.")
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Holen can sort new downloads as they arrive. Your existing files stay put until you review and approve a move.")
+                .font(.system(size: 16)).lineSpacing(3)
+            Label(organizer.isIsolated ? "Downloads · Temporary files" : manager.downloadDirectory.path, systemImage: "folder")
+                .textSelection(.enabled)
+            Divider()
+            SortingChoice(enabled: $aiEnabled)
             #if !STOW_BETA
-            Toggle("Also watch Desktop", isOn: $watchDesktop)
+            if !organizer.isIsolated { Toggle("Also watch Desktop", isOn: $watchDesktop) }
             #endif
             if organizer.canOfferDockSetup {
                 Toggle("Show Recent Downloads in the Dock (experimental)", isOn: $configureDock)
-            }
-            Text("Recent Downloads is also available from Holen in the menu bar.")
-                .font(.callout).foregroundStyle(.secondary)
-        }
-    }
-
-    private var sorterStep: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Toggle("Use AI for sorting", isOn: $aiEnabled)
-            if aiEnabled {
-                Picker("Sorter", selection: $aiEngine) {
-                    Text("Apple on-device").tag(AIEngineChoice.apple)
-                    Text("Direct local model").tag(AIEngineChoice.direct)
-                    if advanced || aiEngine == .ollama || aiEngine == .byok {
-                        Text("Ollama on this Mac").tag(AIEngineChoice.ollama)
-                        if !organizer.isIsolated { Text("Your cloud provider").tag(AIEngineChoice.byok) }
-                    }
-                }
-                if aiEngine == .apple {
-                    Text(AppleClassificationEngine.isAvailable
-                         ? "Apple’s on-device model is available on this Mac."
-                         : "Apple’s on-device model is unavailable. Holen will use offline rules.")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                if aiEngine == .direct { DirectModelsView() }
-                DisclosureGroup("Advanced options", isExpanded: $advanced) {
-                    if aiEngine == .ollama {
-                        TextField("Ollama model", text: $ollamaModel)
-                    } else if aiEngine == .byok {
-                        VStack(alignment: .leading, spacing: 8) {
-                            TextField("HTTPS chat-completions endpoint", text: $endpoint)
-                            TextField("Model name", text: $cloudModel)
-                            SecureField("API key (leave empty to use saved key)", text: $apiKey)
-                            Toggle("Allow automatic cloud sorting of new arrivals", isOn: $cloudAutomatic)
-                            Text("Cloud sorting sends file names and source details to the provider you choose. Category discovery uses local data only.")
-                                .font(.callout).foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Text("Choose Ollama or a cloud provider from the Sorter menu.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                }
-                .onChange(of: aiEngine) { _, value in
-                    if value == .ollama || value == .byok { advanced = true }
-                }
-            } else {
-                Text("Holen will use offline rules.").foregroundStyle(.secondary)
             }
         }
     }
@@ -180,7 +135,7 @@ struct OnboardingView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     Text(review.usedModel
-                         ? "Your local model suggested these folders from file and folder names."
+                         ? "Apple Intelligence suggested these folders from file and folder names."
                          : "These suggestions come from offline rules and the types of files already here.")
                     Text("Choose up to five folders. Selected existing folders can receive new downloads.")
                         .font(.callout).foregroundStyle(.secondary)
@@ -194,7 +149,7 @@ struct OnboardingView: View {
                             }
                         }
                     }
-                    Button("Tidy Existing Files…") { confirmCategories(tidyExisting: true) }.disabled(working)
+                    Toggle("Preview existing files after setup", isOn: $tidy)
                     Button("Scan Again", action: scanCategories).disabled(working)
                 }
             } else if working {
@@ -206,119 +161,35 @@ struct OnboardingView: View {
     }
 
     private var browserStep: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Send supported downloads straight to Holen. Keep Holen running and leave “Capture browser downloads” on in the extension.")
+                .font(.system(size: 16)).lineSpacing(3)
             if organizer.isIsolated {
-                Text("Browser pairing is disabled in this isolated session.")
+                Label("Browser connections are off in this trial.", systemImage: "lock")
             } else {
-                BrowserSetupView(authStore: authStore)
-            }
-            Text("Holen can sort files saved to your watched folder without an extension.")
-                .font(.callout).foregroundStyle(.secondary)
-        }
-    }
-
-    private var mediaStep: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if organizer.isIsolated {
-                Text("Video and audio downloads are disabled in this isolated session.")
+                BrowserSetupView(authStore: authStore) { connected = $0 }
+                Text(connected ? "Try a download after setup and look for the file in Holen." :
+                     "You can also connect later in Settings.")
                     .foregroundStyle(.secondary)
-            } else {
-                Text("Holen can download video and audio from supported pages using a separate helper (reusing yt-dlp if already installed).")
-                    .fixedSize(horizontal: false, vertical: true)
-                Toggle("Enable video and audio downloads", isOn: $wantsMediaDownloads)
-                    .disabled(working)
-                Text("You can change this later in Settings → Media.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                mediaStatusView
             }
-        }
-        .onChange(of: wantsMediaDownloads) { _, enabled in
-            if !enabled {
-                mediaStatus = .notSetUp
-                mediaBinaryPresent = false
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var mediaStatusView: some View {
-        MediaSetupStatusView(
-            status: mediaStatus,
-            binaryPresent: mediaBinaryPresent,
-            showRetryInline: false
-        ) {
-            Task { await prepareMediaAndFinishIfReady() }
         }
     }
 
     @ViewBuilder private var nextAction: some View {
         switch step {
         case .access:
-            Button("Allow Folder Access", action: grantAccess).keyboardShortcut(.defaultAction).disabled(working)
-        case .sorter:
-            Button("Continue", action: scanCategories).keyboardShortcut(.defaultAction).disabled(working)
+            Button("Allow folder access", action: grantAccess)
         case .categories:
-            Button("Start with New Downloads") { confirmCategories(tidyExisting: false) }
-                .keyboardShortcut(.defaultAction).disabled(working || review == nil)
+            Button("Continue") {
+                error = nil
+                connected = false
+                step = .browser
+            }.disabled(review == nil)
         case .browser:
-            Button("Continue") { step = .media }.keyboardShortcut(.defaultAction).disabled(working)
-        case .media:
-            if organizer.isIsolated || !wantsMediaDownloads {
-                Button("Finish Setup") { finish(enableMedia: false) }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(working)
-            } else if mediaStatus.isReady {
-                Button("Finish Setup") { finish(enableMedia: true) }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(working)
-            } else if case .failed = mediaStatus {
-                HStack(spacing: 8) {
-                    Button("Continue Without It") { finish(enableMedia: false) }
-                        .disabled(working)
-                    Button("Try Again") { Task { await prepareMediaAndFinishIfReady() } }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(working)
-                }
-            } else if case .blockedBySystemSecurity = mediaStatus {
-                HStack(spacing: 8) {
-                    Button("Continue Without It") { finish(enableMedia: false) }
-                        .disabled(working)
-                    Button(MediaSecurityPrompt.retryButtonTitle(binaryPresent: mediaBinaryPresent)) {
-                        Task { await prepareMediaAndFinishIfReady() }
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(working)
-                }
-            } else {
-                Button("Continue") { Task { await prepareMediaAndFinishIfReady() } }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(working)
+            Button(connected || organizer.isIsolated ? "Open Holen" : "Continue without connecting") {
+                if skipSorting { skipped = true; close(false) } else { confirmCategories() }
             }
         }
-    }
-
-    private func prepareMediaAndFinishIfReady() async {
-        error = nil
-        working = true
-        mediaStatus = .preparing
-        let status = await manager.media.prepare()
-        mediaBinaryPresent = await manager.media.hasInstalledFallbackBinary
-        mediaStatus = status
-        working = false
-        switch status {
-        case .ready(let version):
-            mediaVerifiedVersionPreference = version
-            finish(enableMedia: true)
-        case .blockedBySystemSecurity, .failed, .notSetUp, .preparing:
-            mediaDownloadsPreference = false
-            mediaVerifiedVersionPreference = ""
-        }
-    }
-
-    private func goBack() {
-        error = nil
-        if let previous = Step(rawValue: step.rawValue - 1) { step = previous }
     }
 
     private func grantAccess() {
@@ -331,7 +202,8 @@ struct OnboardingView: View {
                 if watchDesktop {
                     try await organizer.planner.enableNewArrivals(in: organizer.desktopDirectory)
                 }
-                step = .sorter
+                skipSorting = false
+                await readCategories()
             } catch {
                 self.error = "Holen couldn’t read or save access to the folder. Check Files & Folders access in System Settings and try again."
             }
@@ -341,32 +213,26 @@ struct OnboardingView: View {
     private func scanCategories() {
         error = nil
         working = true
-        step = .categories
-        review = nil
         Task {
             defer { working = false }
-            let model: Layer2Classifier?
-            switch aiEnabled ? aiEngine : nil {
-            case .apple where AppleClassificationEngine.isAvailable:
-                model = Layer2Classifier(engine: AppleClassificationEngine())
-            case .direct:
-                model = organizer.directClassifier()
-            case .ollama:
-                model = Layer2Classifier(engine: OllamaClassificationEngine(model: ollamaModel))
-            default:
-                model = nil
-            }
-            do {
-                let found = try await organizer.planner.discoverCategories(in: manager.downloadDirectory, using: model)
-                categories = found.suggestions.map { CategoryDraft(id: $0, name: $0) }
-                review = found
-            } catch {
-                self.error = "Holen couldn’t read this folder. Go back to check access, or scan again."
-            }
+            await readCategories()
         }
     }
 
-    private func confirmCategories(tidyExisting: Bool) {
+    private func readCategories() async {
+        step = .categories
+        review = nil
+        let model = OrganizerModel.classifier(enabled: aiEnabled)
+        do {
+            let found = try await organizer.planner.discoverCategories(in: manager.downloadDirectory, using: model)
+            categories = found.suggestions.map { CategoryDraft(id: $0, name: $0) }
+            review = found
+        } catch {
+            self.error = "Holen couldn’t read this folder. Go back to check access, or scan again."
+        }
+    }
+
+    private func confirmCategories() {
         guard let review else { return }
         let choices = Dictionary(uniqueKeysWithValues: categories.filter(\.selected).map {
             ($0.id, $0.name.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -381,47 +247,71 @@ struct OnboardingView: View {
             defer { working = false }
             do {
                 try await organizer.planner.confirmCategories(choices, from: review)
-                tidy = tidyExisting
-                step = .browser
+                await finish()
             } catch {
                 self.error = "Holen couldn’t save those folders. Check the names or scan again if a folder changed."
             }
         }
     }
 
-    private func finish(enableMedia: Bool) {
-        error = nil
-        working = true
-        Task {
-            defer { working = false }
-            if aiEnabled && aiEngine == .byok && !apiKey.isEmpty {
-                do { try AIKeychain.save(apiKey) }
-                catch { self.error = "Holen couldn’t save the API key. Go back to check it, or choose another sorter."; return }
-            }
-            let allowCloud = aiEnabled && aiEngine == .byok && cloudAutomatic
-            aiEnabledPreference = aiEnabled
-            enginePreference = aiEngine.rawValue
-            ollamaPreference = ollamaModel
-            endpointPreference = endpoint
-            cloudModelPreference = cloudModel
-            cloudAutomaticPreference = allowCloud
-            mediaDownloadsPreference = enableMedia
-            if !enableMedia {
-                mediaVerifiedVersionPreference = ""
-            }
-            await organizer.configureAI(enabled: aiEnabled, engine: aiEngine.rawValue, ollamaModel: ollamaModel,
-                                        cloudEndpoint: endpoint, cloudModel: cloudModel, cloudSnippet: cloudSnippetPreference,
-                                        cloudAutomatic: allowCloud)
-            watchDesktopPreference = watchDesktop
-            organizer.watchDesktop = watchDesktop
-            organizer.onboardingComplete = true
-            completed = true
-            if organizer.historyRecovered { organizer.startAutomaticSorting(manager: manager) }
-            if configureDock && organizer.canOfferDockSetup {
-                do { _ = try await organizer.setDockEnabled(true) }
-                catch { organizer.message = "Holen couldn’t update the Dock. Recent Downloads is available in the menu bar." }
-            }
-            close(tidy)
+    private func finish() async {
+        aiEnabledPreference = aiEnabled
+        await organizer.configureAI(enabled: aiEnabled)
+        watchDesktopPreference = watchDesktop
+        organizer.watchDesktop = watchDesktop
+        organizer.onboardingComplete = true
+        if organizer.historyRecovered { organizer.startAutomaticSorting(manager: manager) }
+        if configureDock && organizer.canOfferDockSetup {
+            do { _ = try await organizer.setDockEnabled(true) }
+            catch { organizer.message = "Holen couldn’t update the Dock. Recent Downloads is available in the menu bar." }
         }
+        skipped = false
+        completed = true
+        close(tidy)
+    }
+}
+
+/// A folded paper glider follows the user across the three steps.
+private struct ArrivalArt: View {
+    let stage: Int
+
+    var body: some View {
+        GeometryReader { proxy in
+            let w = proxy.size.width
+            let h = proxy.size.height
+            let end = CGPoint(x: w * (0.36 + 0.13 * CGFloat(stage)), y: h * (0.46 - 0.04 * CGFloat(stage)))
+            ZStack {
+                LinearGradient(colors: [Color(hex: "F9EBD5"), Color(hex: "FFB05A")], startPoint: .top, endPoint: .bottom)
+                Circle().fill(Color(hex: "FFF4CE")).frame(width: w * 0.49).position(x: w * 0.76, y: h * 0.62)
+                Canvas { context, size in
+                    for (i, color) in ["E89650", "B85836", "38625C", "163F3A"].enumerated() {
+                        let y = h * (0.59 + CGFloat(i) * 0.095)
+                        let dy = i.isMultiple(of: 2) ? h * 0.16 : -h * 0.15
+                        var ridge = Path()
+                        ridge.move(to: CGPoint(x: 0, y: y - dy / 2))
+                        ridge.addCurve(to: CGPoint(x: w, y: y + dy / 2),
+                                       control1: CGPoint(x: w * 0.38, y: y - dy),
+                                       control2: CGPoint(x: w * 0.62, y: y + dy))
+                        ridge.addLine(to: CGPoint(x: w, y: h))
+                        ridge.addLine(to: CGPoint(x: 0, y: h))
+                        ridge.closeSubpath()
+                        context.fill(ridge, with: .color(Color(hex: color)))
+                    }
+                }
+                Path { path in
+                    path.move(to: CGPoint(x: -10, y: h * 0.31))
+                    path.addCurve(to: end, control1: CGPoint(x: 0.12 * w, y: h * 0.32),
+                                  control2: CGPoint(x: end.x - 0.24 * w, y: end.y + h * 0.14))
+                }.stroke(.black.opacity(0.52), style: StrokeStyle(lineWidth: 1.6, dash: [5, 6]))
+                Image(systemName: "paperplane.fill").resizable().scaledToFit()
+                    .foregroundStyle(.white).shadow(color: .brown.opacity(0.35), radius: 5, y: 6)
+                    .frame(width: min(96, w * 0.22))
+                    .rotationEffect(.degrees(14)).position(x: end.x + 25, y: end.y - 20)
+                HStack(spacing: 10) {
+                    StowMarkShape().frame(width: 38, height: 38)
+                    Text("Holen").font(Theme.wordmarkFont(size: 38))
+                }.foregroundStyle(Color(hex: "163F3A")).position(x: w / 2, y: h * 0.18)
+            }
+        }.accessibilityHidden(true)
     }
 }
