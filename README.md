@@ -7,7 +7,7 @@ Holen is a work-in-progress macOS download manager and Downloads organizer. It c
 ## Product principles
 
 - **Offline first:** deterministic Layer 1 rules use file type and available source metadata without an AI service.
-- **Automatic AI sorting:** after folder setup, Holen uses Apple’s on-device model when available, or a selected Ollama model, to help sort new downloads. Existing files are protected until you review a Tidy preview. Cloud sorting requires explicit setup and separate permission for automatic use. Folder discovery reads names locally and lets you choose up to five destination folders.
+- **Sorting** uses offline rules. Apple Intelligence can help on supported Macs. You can turn it off in Settings. Existing files stay in place until you confirm a Tidy preview.
 - **Review and recover:** existing clutter should be previewed before a sweep; the organizer records moves in an Undo journal. Undo is designed to be reversible but has unresolved recovery and filesystem edge cases, so it is not a release guarantee yet.
 - **Protect user files:** active or incomplete downloads and existing user-created folders require special handling. Explicit approval, safe failure and preserving data take priority over automatic sorting.
 
@@ -27,6 +27,8 @@ The package declares macOS 14 or later and Swift tools 5.10, with no third-party
 ## Build and isolated testing
 
 Requires macOS, Xcode command-line tools and a Swift toolchain capable of building this package. The app packaging script builds both arm64 and x86_64, makes an icon and ad-hoc signs the bundle. This is not Developer ID signing or notarization. The script refuses to overwrite an existing output directory.
+
+**Packaging (v1.0.0 freeze):** `scripts/build-app.sh` defaults to version `1.0.0`, build `1` (override only with explicit `HOLEN_VERSION`/`HOLEN_BUILD`) and emits `Holen.app` + `Holen.zip` (the legacy `Stow.zip` name is retired). `scripts/package-dmg.sh <build-dir> --internal` makes a local-only `Holen-Internal.dmg` from an ad-hoc build for internal testing; with no flag it makes public `Holen.dmg` and refuses anything without a Developer ID Application signature. Public distribution additionally requires notarization, stapling and clean-install checks — do not publish ad-hoc or `--internal` builds.
 
 Run the following from the repository root. The temporary root is also used for the app's test support folder and preferences; beta downloads go to its own test Inbox. This mode disables the local HTTP bridge, so it cannot verify browser pairing or the CLI end to end.
 
