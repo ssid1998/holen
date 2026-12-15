@@ -560,4 +560,62 @@ final class SafetyStressTests: XCTestCase {
         let allEntries = try await journal2.entries()
         XCTAssertEqual(allEntries.count, 76)
     }
+
+    func testLegacyJournalEntryWithoutOriginalFolderFailsClosedOnRestore() async throws {
+        let box = try makeSandbox()
+        defer { box.cleanup() }
+
+        let docs = box.downloads.appendingPathComponent("Documents")
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let movedFile = docs.appendingPathComponent("legacy.pdf")
+        try Data("legacy-data".utf8).write(to: movedFile)
+        let (fp, _) = try FileFingerprint.inspect(movedFile)
+
+        let id = UUID()
+        let batchID = UUID()
+        let source = box.downloads.appendingPathComponent("legacy.pdf")
+        let fpJSON = String(decoding: try JSONEncoder().encode(fp), as: UTF8.self)
+        let ts = "2026-12-01T10:00:00Z"
+        let lines = [
+            "{\"batchID\":\"\(batchID.uuidString)\",\"desiredFileName\":\"legacy.pdf\",\"fingerprint\":\(fpJSON),\"id\":\"\(id.uuidString)\",\"kind\":\"intent\",\"plannedDestinationDirectory\":\"\(docs.path)\",\"reason\":\"Legacy test\",\"sourcePath\":\"\(source.path)\",\"timestamp\":\"\(ts)\"}",
+            "{\"actualDestinationPath\":\"\(movedFile.path)\",\"id\":\"\(id.uuidString)\",\"kind\":\"done\",\"timestamp\":\"\(ts)\"}"
+        ].joined(separator: "\n") + "\n"
+
+        let journalURL = box.support.appendingPathComponent("undo.jsonl")
+        try Data(lines.utf8).write(to: journalURL)
+
+        let mover = ExclusiveMover(journal: UndoJournal(fileURL: journalURL))
+        do {
+            _ = try await mover.restore(entryID: id)
+            XCTFail("Legacy entry missing originalFolder must fail closed")
+        } catch RestoreError.renameFailed { }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: movedFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+    }
+
+    func testPrunePreservesPendingEntriesOlderThanRetentionWindow() async throws {
+        let box = try makeSandbox()
+        defer { box.cleanup() }
+
+        let file = box.downloads.appendingPathComponent("pending.pdf")
+        try Data("pending".utf8).write(to: file)
+        let (fp, _) = try FileFingerprint.inspect(file)
+        let docs = box.downloads.appendingPathComponent("Documents")
+        let journal = UndoJournal(fileURL: box.support.appendingPathComponent("undo.jsonl"), maxRetainedEntries: 1, maxRetentionDays: 30)
+
+        let oldDate = Date(timeIntervalSinceNow: -90 * 86_400)
+        let pendingID = try await journal.recordIntent(
+            batchID: UUID(),
+            sourceURL: file,
+            destinationDirectory: docs,
+            desiredFileName: "pending.pdf",
+            fingerprint: fp,
+            reason: "Old pending",
+            timestamp: oldDate
+        )
+        try await journal.prune(now: Date())
+        let entries = try await journal.entries()
+        XCTAssertEqual(entries.map(\.id), [pendingID])
+        XCTAssertEqual(entries.first?.status, .pending)
+    }
 }

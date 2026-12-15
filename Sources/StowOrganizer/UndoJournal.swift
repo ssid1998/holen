@@ -389,10 +389,12 @@ public actor UndoJournal {
         let all = try entries()
         guard !all.isEmpty else { return }
         let cutoff = now.addingTimeInterval(-TimeInterval(maxRetentionDays) * 86_400)
-        var kept = all.filter { $0.timestamp >= cutoff }
-        if kept.count > maxRetainedEntries {
-            kept = Array(kept.suffix(maxRetainedEntries))
-        }
+        let pending = all.filter { $0.status == .pending }
+        let settled = all.filter { $0.status != .pending && $0.timestamp >= cutoff }
+        let settledLimit = max(0, maxRetainedEntries - pending.count)
+        let keptSettled = settled.count > settledLimit ? Array(settled.suffix(settledLimit)) : settled
+        let keptIDs = Set(pending.map(\.id)).union(keptSettled.map(\.id))
+        let kept = all.filter { keptIDs.contains($0.id) }
         guard kept.count != all.count else { return }
 
         var lines: [Data] = []
