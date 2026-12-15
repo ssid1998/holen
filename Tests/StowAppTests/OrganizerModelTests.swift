@@ -142,12 +142,16 @@ final class OrganizerModelTests: XCTestCase {
         await h.organizer.recoverAndStart(manager: h.manager)
         XCTAssertFalse(h.organizer.historyRecovered)
         XCTAssertFalse(h.organizer.isWatching)
+        XCTAssertFalse(h.organizer.busy)
+        XCTAssertEqual(h.organizer.message?.contains("Sorting is paused because undo history could not be recovered"), true)
         XCTAssertEqual(h.organizer.recoveryIssues.count, 1)
 
         let issue = try XCTUnwrap(h.organizer.recoveryIssues.first)
         await h.organizer.resolve(issue, manager: h.manager)
         XCTAssertTrue(h.organizer.historyRecovered)
         XCTAssertTrue(h.organizer.isWatching)
+        XCTAssertFalse(h.organizer.busy)
+        XCTAssertNil(h.organizer.message)
         XCTAssertTrue(h.organizer.recoveryIssues.isEmpty)
         let resolvedEntry = try await h.organizer.journal.entry(id: issue.id)
         XCTAssertEqual(resolvedEntry?.status, .failed)
@@ -181,5 +185,101 @@ final class OrganizerModelTests: XCTestCase {
         XCTAssertTrue(h.organizer.historyRecovered)
         let remaining = try await h.organizer.journal.entries()
         XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testPreviewWhileBusyKeepsPlanAndBusyState() async throws {
+        let h = try IsolatedHarness()
+        defer { h.cleanup() }
+
+        try Data("one".utf8).write(to: h.downloads.appendingPathComponent("one.pdf"))
+        await h.organizer.recoverAndStart(manager: h.manager)
+        h.organizer.pauseWatching()
+        await h.organizer.preview(h.downloads)
+        let planID = h.organizer.plan?.id
+        XCTAssertEqual(h.organizer.plan?.items.count, 1)
+        XCTAssertFalse(h.organizer.busy)
+
+        try Data("two".utf8).write(to: h.downloads.appendingPathComponent("two.pdf"))
+        h.organizer.busy = true
+        await h.organizer.preview(h.downloads)
+        XCTAssertEqual(h.organizer.plan?.id, planID)
+        XCTAssertEqual(h.organizer.plan?.items.count, 1)
+        XCTAssertTrue(h.organizer.busy, "Preview must not clear another operation's busy state")
+    }
+
+    func testApplyUndoAndWatchBlockedWhileHistoryUnrecovered() async throws {
+        let h = try IsolatedHarness()
+        defer { h.cleanup() }
+
+        let file = h.downloads.appendingPathComponent("blocked.pdf")
+        try Data("blocked".utf8).write(to: file)
+        XCTAssertFalse(h.organizer.historyRecovered)
+        h.organizer.plan = await h.organizer.planner.preview(in: h.downloads, waitForStability: false)
+
+        await h.organizer.apply([])
+        XCTAssertEqual(h.organizer.message, "Resolve the interrupted file operation before continuing.")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertFalse(h.organizer.busy)
+
+        await h.organizer.undoLast(manager: h.manager)
+        XCTAssertEqual(h.organizer.message, "Resolve the interrupted file operation before continuing.")
+        XCTAssertFalse(h.organizer.busy)
+
+        h.organizer.startAutomaticSorting(manager: h.manager)
+        XCTAssertTrue(h.organizer.message?.contains("Sorting is paused") == true)
+        XCTAssertFalse(h.organizer.isWatching)
+    }
+
+    func testDismissMessageClearsMessageAndRestoreAction() async throws {
+        let h = try IsolatedHarness()
+        defer { h.cleanup() }
+
+        try Data("dismiss".utf8).write(to: h.downloads.appendingPathComponent("dismiss.pdf"))
+        await h.organizer.recoverAndStart(manager: h.manager)
+        h.organizer.pauseWatching()
+        await h.organizer.preview(h.downloads)
+        await h.organizer.apply([])
+        XCTAssertTrue(h.organizer.showRestoreAction)
+        XCTAssertNotNil(h.organizer.message)
+
+        h.organizer.dismissMessage()
+        XCTAssertNil(h.organizer.message)
+        XCTAssertFalse(h.organizer.showRestoreAction)
+    }
+
+    func testLegacyUndoEntryFailsClosedWithPlainMessage() async throws {
+        let h = try IsolatedHarness()
+        defer { h.cleanup() }
+
+        let docs = h.downloads.appendingPathComponent("Documents")
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let movedFile = docs.appendingPathComponent("legacy.pdf")
+        try Data("legacy-data".utf8).write(to: movedFile)
+        let (fp, _) = try FileFingerprint.inspect(movedFile)
+        let id = UUID()
+        let batchID = UUID()
+        let source = h.downloads.appendingPathComponent("legacy.pdf")
+        let fpJSON = String(decoding: try JSONEncoder().encode(fp), as: UTF8.self)
+        let ts = "2026-12-01T10:00:00Z"
+        let lines = [
+            "{\"batchID\":\"\(batchID.uuidString)\",\"desiredFileName\":\"legacy.pdf\",\"fingerprint\":\(fpJSON),\"id\":\"\(id.uuidString)\",\"kind\":\"intent\",\"plannedDestinationDirectory\":\"\(docs.path)\",\"reason\":\"Legacy test\",\"sourcePath\":\"\(source.path)\",\"timestamp\":\"\(ts)\"}",
+            "{\"actualDestinationPath\":\"\(movedFile.path)\",\"id\":\"\(id.uuidString)\",\"kind\":\"done\",\"timestamp\":\"\(ts)\"}",
+        ].joined(separator: "\n") + "\n"
+        try Data(lines.utf8).write(to: h.organizer.journal.fileURL)
+
+        await h.organizer.recoverAndStart(manager: h.manager)
+        XCTAssertTrue(h.organizer.historyRecovered)
+        await h.organizer.refreshHistory()
+        let legacy = try XCTUnwrap(h.organizer.history.first { $0.id == id })
+        XCTAssertFalse(legacy.hasRecordedOriginalFolder)
+
+        await h.organizer.restore(legacy, manager: h.manager)
+        XCTAssertEqual(
+            h.organizer.message,
+            "This older undo entry does not record the original folder, so Holen cannot restore it safely. The file has not been moved."
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: movedFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertFalse(h.organizer.busy)
     }
 }

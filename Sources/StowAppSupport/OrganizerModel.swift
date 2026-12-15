@@ -219,6 +219,7 @@ public final class OrganizerModel {
             let pruned = await pruneJournal()
             historyRecovered = true
             recoveryIssues = []
+            message = nil
             startAutomaticSorting(manager: manager)
             if !pruned {
                 message = "Sorting has started, but Holen could not clean up old undo history. Your files are safe."
