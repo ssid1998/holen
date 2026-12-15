@@ -114,6 +114,30 @@ final class FS02_LocksAndCooldownTests: XCTestCase {
         XCTAssertEqual(defaults.stabilitySamples, 2)
     }
 
+    func testWaitingLockedPartialAndCooldownStatusCopyIsPlain() {
+        let cases: [(SafetyDecision, String)] = [
+            (.wait(.partialExtension), "Still downloading"),
+            (.wait(.partialSibling), "Still downloading"),
+            (.wait(.fileLocked), "Locked or in use"),
+            (.skip(.lockedFile), "Locked file — left untouched"),
+            (.wait(.openFileHandle(pids: [])), "Open in another app"),
+            (.wait(.unstableSizeOrTime), "Still changing"),
+            (.wait(.engineInFlight), "Download is finishing"),
+            (.restoredExcluded, "Restored earlier"),
+        ]
+        for (decision, fragment) in cases {
+            let text = SweepPlanner.describeDecision(decision)
+            XCTAssertTrue(text.contains(fragment), "\(text) should contain \(fragment)")
+            XCTAssertFalse(text.contains("Cooling down"), text)
+            XCTAssertFalse(text.contains("CLI/API"), text)
+        }
+
+        let evidenced = SweepPlanner.describeDecision(.wait(.coolingDown(remaining: 2.2, hasEvidence: true)))
+        XCTAssertEqual(evidenced, "Waiting a few seconds for the download to settle (about 3s left)")
+        let unevidenced = SweepPlanner.describeDecision(.wait(.coolingDown(remaining: 90.0, hasEvidence: false)))
+        XCTAssertEqual(unevidenced, "Waiting longer to be sure the download finished (about 90s left)")
+    }
+
     func testOpenFileHandleAndSubprocessFlockAreDetected() async throws {
         let sandbox = try TempSandbox()
         defer { sandbox.cleanup() }

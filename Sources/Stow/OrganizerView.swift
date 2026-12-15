@@ -61,7 +61,20 @@ struct TidyPreviewSheet: View {
                         Toggle(folder.lastPathComponent, isOn: Binding(get: { approved.contains(folder) }, set: { if $0 { approved.insert(folder) } else { approved.remove(folder) } }))
                     }
                 }
-                if !plan.skipped.isEmpty { Text("\(plan.skipped.count) files skipped or not ready.").font(.caption).foregroundStyle(.secondary) }
+                if !plan.skipped.isEmpty {
+                    Text("\(plan.skipped.count) file\(plan.skipped.count == 1 ? "" : "s") skipped or not ready yet:").font(.caption).foregroundStyle(.secondary)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(plan.skipped, id: \.sourceURL) { skipped in
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(skipped.sourceURL.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
+                                    Text(skipped.reason).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxHeight: 88)
+                }
             }
             HStack {
                 if excludedCount > 0 {

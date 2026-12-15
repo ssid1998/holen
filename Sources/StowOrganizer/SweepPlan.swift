@@ -614,34 +614,48 @@ public actor SweepPlanner {
         return children.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
-    private static func describeDecision(_ decision: SafetyDecision) -> String {
+    /// Plain, user-facing status for a gate decision. Kept jargon-free:
+    /// says what is happening and that the file was left alone.
+    static func describeDecision(_ decision: SafetyDecision) -> String {
         switch decision {
         case .ready:
-            return "Ready"
+            return "Ready to move"
         case .restoredExcluded:
-            return "Restored file excluded from auto-sort"
+            return "Restored earlier — Holen won't move it again automatically"
         case .skip(let reason):
             switch reason {
-            case .notDirectChild: return "Outside watched folder"
-            case .missing: return "File missing"
-            case .directoryOrBundle: return "Directory or bundle untouched"
-            case .hiddenDotfile: return "Hidden file ignored"
-            case .symlink: return "Symlink ignored"
-            case .finderAlias: return "Finder alias ignored"
-            case .emptyFile: return "Empty 0-byte file ignored"
-            case .lockedFile: return "Locked file ignored"
-            case .iCloudPlaceholder: return "iCloud placeholder ignored"
-            case .nonRegularFile: return "Not a regular file"
+            case .notDirectChild: return "Not directly in the watched folder"
+            case .missing: return "File is gone"
+            case .directoryOrBundle: return "Folder or app bundle — untouched"
+            case .hiddenDotfile: return "Hidden file — ignored"
+            case .symlink: return "Link to another file — ignored"
+            case .finderAlias: return "Finder shortcut — ignored"
+            case .emptyFile: return "Empty file — ignored"
+            case .lockedFile: return "Locked file — left untouched"
+            case .iCloudPlaceholder: return "Only an iCloud placeholder — not downloaded yet"
+            case .nonRegularFile: return "Not a regular file — ignored"
             }
         case .wait(let reason):
             switch reason {
-            case .partialExtension, .partialSibling: return "Active download"
-            case .engineInFlight: return "Download finalizing"
-            case .openFileHandle: return "File open in another process"
-            case .fileLocked: return "File locked"
-            case .unstableSizeOrTime: return "File size still changing"
-            case .coolingDown: return "Cooling down after write"
-            case .held: return "Held by CLI/API"
+            case .partialExtension:
+                return "Still downloading — a partial file is never moved"
+            case .partialSibling:
+                return "Still downloading — a temporary download file is beside it"
+            case .engineInFlight:
+                return "Download is finishing"
+            case .openFileHandle:
+                return "Open in another app — left untouched for now"
+            case .fileLocked:
+                return "Locked or in use — left untouched for now"
+            case .unstableSizeOrTime:
+                return "Still changing — Holen is waiting to see if it settles"
+            case .coolingDown(let remaining, let hasEvidence):
+                let seconds = max(1, Int(remaining.rounded(.up)))
+                return hasEvidence
+                    ? "Waiting a few seconds for the download to settle (about \(seconds)s left)"
+                    : "Waiting longer to be sure the download finished (about \(seconds)s left)"
+            case .held:
+                return "Paused by another Holen request — will be checked again later"
             }
         }
     }
