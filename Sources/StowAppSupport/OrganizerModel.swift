@@ -3,6 +3,14 @@ import MDMCore
 import Observation
 import StowOrganizer
 
+/// A main-window action requested from elsewhere (menu-bar popover, Settings)
+/// before the main window has mounted. Consumed deterministically by
+/// `MainView` on appear/change instead of a timed notification delay.
+public enum PendingMainAction: Equatable, Sendable {
+    case showTidy
+    case showOnboarding
+}
+
 @MainActor @Observable
 public final class OrganizerModel {
     public nonisolated static let watchDesktopKey = "watchDesktopFolder"
@@ -21,6 +29,17 @@ public final class OrganizerModel {
         message = nil
         showRestoreAction = false
     }
+    /// Set by MenuBarPopover/Settings before `openWindow(id: "main")`; the
+    /// latest request wins if several are made before MainView mounts.
+    public var pendingMainAction: PendingMainAction?
+    public func requestMainAction(_ action: PendingMainAction) {
+        pendingMainAction = action
+    }
+    @discardableResult
+    public func consumePendingMainAction() -> PendingMainAction? {
+        defer { pendingMainAction = nil }
+        return pendingMainAction
+    }
     public private(set) var showRestoreAction = false
     public var history: [UndoJournalEntry] = []
     public var recoveryIssues: [RecoveryIssue] = []
@@ -28,6 +47,11 @@ public final class OrganizerModel {
     public var watchDesktop = false
     public var onboardingComplete = false
     public var isWatching = false
+    /// Fired for each file the watcher sorts automatically — downloads that
+    /// bypassed Holen's capture (e.g. JS-triggered browser downloads) — so
+    /// the app can announce them like Holen-managed downloads instead of
+    /// sorting silently. Argument is the sorted destination URL.
+    @ObservationIgnored public var onAutoSorted: ((URL) -> Void)?
     public let supportDirectory: URL
     private let rulesURL: URL
     private let testRoot: URL?
@@ -107,6 +131,21 @@ public final class OrganizerModel {
         let result = try await dock.disable()
         if result == .leftUntouchedUserModified { message = "Your Dock stack was changed separately, so Holen left it untouched." }
         return false
+    }
+
+    /// Delete means delete: removes the downloads and moves their finished files
+    /// to Trash (never a permanent unlink), then drops any Recent Downloads link
+    /// to them so the file is not still reachable from the Dock recents stack.
+    public func deleteDownloads(_ ids: Set<UUID>, manager: DownloadManager) {
+        let destinations = manager.downloads.filter { ids.contains($0.id) }.map(\.destination)
+        manager.remove(ids, deleteFiles: true)
+        guard !destinations.isEmpty else { return }
+        let recent = recent
+        Task {
+            for url in destinations {
+                await recent.remove(originalURL: url)
+            }
+        }
     }
 
     public func recentEntries() async -> [RecentHardlinkEntry] { await recent.entries() }
@@ -293,6 +332,9 @@ public final class OrganizerModel {
         defer { scanInProgress = false }
         for root in watchedRoots(for: manager) {
             let results = await planner.autoSortNewFiles(in: root)
+            for moved in results.flatMap(\.moved) {
+                onAutoSorted?(moved.destinationURL)
+            }
             if let failure = results.flatMap(\.failures).first {
                 if failure.recoveryRequired {
                     await recoverAndStart(manager: manager)
@@ -321,14 +363,36 @@ public final class OrganizerModel {
         showRestoreAction = !result.moved.isEmpty
         let pruned = await pruneJournal()
         await refreshHistory()
-        let summary = "Moved \(result.moved.count) file\(result.moved.count == 1 ? "" : "s"). Skipped \(result.skippedGateOrChanged.count + result.skippedAwaitingFolderApproval.count). Failed \(result.failures.count)."
-            + (pruned ? "" : " Holen could not clean up old undo history.")
-        if let failure = result.failures.first {
-            message = "\(summary) \(failure.item.sourceURL.lastPathComponent): \(failure.errorDescription)"
-        } else {
-            message = summary
-        }
+        message = Self.applySummary(result: result, pruned: pruned)
         self.plan = nil
         busy = false
+    }
+
+    /// Apply result text with concrete skip reasons, so a preview that
+    /// promised N files never collapses into unexplained "Skipped N".
+    /// Long skip lists are capped at five entries plus a remainder count.
+    public static func applySummary(result: SweepApplyResult, pruned: Bool) -> String {
+        var details: [String] = []
+        for skipped in result.skippedGateOrChanged {
+            details.append("\(skipped.sourceURL.lastPathComponent) — \(skipped.reason)")
+        }
+        for item in result.skippedAwaitingFolderApproval {
+            details.append("\(item.sourceURL.lastPathComponent) — needs approval for \(item.destinationFolderName)")
+        }
+        for item in result.skippedExcluded {
+            details.append("\(item.sourceURL.lastPathComponent) — excluded in preview")
+        }
+        var text = "Moved \(result.moved.count) file\(result.moved.count == 1 ? "" : "s"). Skipped \(details.count). Failed \(result.failures.count)."
+        if !pruned { text += " Holen could not clean up old undo history." }
+        if !details.isEmpty {
+            let shown = Array(details.prefix(5))
+            text += " Skipped: " + shown.joined(separator: "; ")
+            if details.count > shown.count { text += "; and \(details.count - shown.count) more" }
+            text += "."
+        }
+        if let failure = result.failures.first {
+            text += " \(failure.item.sourceURL.lastPathComponent): \(failure.errorDescription)"
+        }
+        return text
     }
 }

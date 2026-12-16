@@ -18,12 +18,17 @@ struct TidyPreviewSheet: View {
 
     var body: some View {
         let items = organizer.plan?.items ?? []
-        let includedCount = organizer.plan?.includedItems.count ?? 0
-        let excludedCount = items.count - includedCount
+        let includedItems = organizer.plan?.includedItems ?? []
+        // Preview must not promise moves Apply will skip: an included item
+        // whose existing destination folder is not yet approved is only
+        // ready once its folder toggle below is on.
+        let readyCount = includedItems.filter { !$0.requiresFolderApproval || approved.contains($0.destinationDirectory) }.count
+        let awaitingApprovalCount = includedItems.count - readyCount
+        let excludedCount = items.count - includedItems.count
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Preview Tidy").font(Theme.sheetHeading)
-                Text("\(items.count) loose file\(items.count == 1 ? "" : "s") in \(activeRoot.lastPathComponent) ready to sort · Existing subfolders untouched")
+                Text("\(readyCount) loose file\(readyCount == 1 ? "" : "s") in \(activeRoot.lastPathComponent) ready to sort\(awaitingApprovalCount > 0 ? " · \(awaitingApprovalCount) waiting for folder approval below" : "") · Existing subfolders untouched")
                     .font(Theme.captionFont).foregroundStyle(.secondary)
             }
             if organizer.watchDesktop {
@@ -51,7 +56,7 @@ struct TidyPreviewSheet: View {
                                     .font(Theme.captionFont).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
-                            Text("→ \(item.destinationFolderName)").font(Theme.bodyFont).foregroundStyle(.secondary)
+                            Text("→ \(item.destinationFolderName)\(item.requiresFolderApproval && !approved.contains(item.destinationDirectory) ? " · needs folder approval" : "")").font(Theme.bodyFont).foregroundStyle(.secondary)
                         }
                     }.frame(minHeight: 180)
                 }
@@ -85,14 +90,14 @@ struct TidyPreviewSheet: View {
                 Button {
                     Task { await organizer.apply(approved); dismiss() }
                 } label: {
-                    Text("Tidy (\(includedCount))")
+                    Text("Tidy (\(readyCount))")
                         .fontWeight(.medium)
                         .foregroundStyle(Theme.textOnAccent(accent, scheme: scheme))
                         .padding(.horizontal, 12).padding(.vertical, 5)
                         .background(Theme.accent(accent, scheme: scheme), in: RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
-                .disabled(organizer.busy || includedCount == 0)
+                .disabled(organizer.busy || readyCount == 0)
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -144,6 +149,7 @@ struct OrganizerHistoryView: View {
                     Text("From: \(issue.sourcePath)").textSelection(.enabled)
                     Text("To: \(issue.destinationPath)").textSelection(.enabled)
                     Button("Resolve…") { resolving = issue }.disabled(organizer.busy)
+                        .accessibilityLabel("Resolve interrupted \(issue.isRestore ? "restore" : "move") for \(URL(fileURLWithPath: issue.sourcePath).lastPathComponent)")
                 }.font(.caption)
             }
             if organizer.history.isEmpty {
@@ -167,8 +173,10 @@ struct OrganizerHistoryView: View {
                         Spacer()
                         if entry.status == .completed, let url = entry.destinationURL {
                             Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                                .accessibilityLabel("Reveal \(url.lastPathComponent) in Finder")
                             if entry.hasRecordedOriginalFolder {
                                 Button("Restore") { Task { await organizer.restore(entry, manager: manager) } }
+                                    .accessibilityLabel("Restore \(url.lastPathComponent) to its original folder")
                             } else {
                                 Text("Older entry — can't restore safely")
                                     .font(Theme.captionFont).foregroundStyle(.secondary)

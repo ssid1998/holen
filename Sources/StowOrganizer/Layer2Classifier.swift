@@ -154,7 +154,11 @@ public actor Layer2Classifier {
             let controls = decoded.unicodeScalars.filter { CharacterSet.controlCharacters.contains($0) && ![9, 10, 13].contains($0.value) }.count
             guard controls == 0 else { return "" }
             content = decoded
-        } else if ext == "pdf", let doc = PDFDocument(url: file), let page = doc.page(at: 0) {
+        } else if ext == "pdf", let data = try? Data(contentsOf: file), let doc = PDFDocument(data: data), let page = doc.page(at: 0) {
+            // Read via in-memory data, never PDFDocument(url:): CoreGraphics
+            // keeps a file descriptor for URL-backed documents open in this
+            // process afterwards, which then makes SafetyGate treat the file
+            // as in-use and skip it at apply time (preview/apply mismatch).
             content = page.string ?? ""
         } else { return "" }
         var bytes = Data(content.utf8.prefix(2048))

@@ -281,6 +281,8 @@ public final class DownloadManager {
                     }
                     downloads[idx].status = .completed
                     downloads[idx].finishedAt = Date()
+                    downloads[idx].stripSensitiveHeaders()
+                    save()
                     removePartFiles(downloads[idx])
                     await onInFlightStateChanged?(output, false)
                     reservedOutputPaths.remove(canonical)
@@ -384,6 +386,7 @@ public final class DownloadManager {
                 removePartFiles(downloads[index])
                 downloads[index].status = .completed
                 downloads[index].finishedAt = Date()
+                downloads[index].stripSensitiveHeaders()
                 onFinished?(downloads[index])
             } catch {
                 try? FileManager.default.removeItem(at: output)
@@ -451,16 +454,32 @@ public final class DownloadManager {
     private func load() {
         guard let data = try? Data(contentsOf: stateFile),
               let saved = try? JSONDecoder().decode([Download].self, from: data) else { return }
+        var scrubbedAny = false
         downloads = saved.map { download in
             var download = download
             if download.status.isActive { download.status = .paused }
+            // Legacy completed records may still carry Cookie/Authorization
+            // from before stripping existed — scrub and re-save once.
+            // Paused/failed records keep headers so resume/retry still works.
+            if download.status == .completed {
+                let before = download
+                download.stripSensitiveHeaders()
+                if download != before { scrubbedAny = true }
+            }
             return download
         }
+        if scrubbedAny { save() }
     }
 
     public func save() {
         guard let data = try? JSONEncoder().encode(downloads) else { return }
         try? data.write(to: stateFile, options: .atomic)
+        // Active/paused downloads temporarily store credential headers here;
+        // keep the file owner-only regardless of umask.
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o600))],
+            ofItemAtPath: stateFile.path
+        )
     }
 
     public static func fileName(from url: URL) -> String {

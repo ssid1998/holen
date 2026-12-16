@@ -285,7 +285,7 @@ final class BrowserCookieTests: XCTestCase {
 
     func testYtDlpErrorsReadPlainly() {
         let tls = MediaError.extractionFailed("[generic] x: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate; please report this issue on https://github.com/yt-dlp/yt-dlp/issues")
-        XCTAssertEqual(tls.errorDescription, "This site's security certificate isn't trusted by macOS, so MDM won't download from it")
+        XCTAssertEqual(tls.errorDescription, "This site's security certificate isn't trusted by macOS, so Holen won't download from it")
         let other = MediaError.extractionFailed("[x] 1: Video unavailable; please report this issue on https://github.com/yt-dlp")
         XCTAssertEqual(other.errorDescription, "[x] 1: Video unavailable")
     }

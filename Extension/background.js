@@ -108,9 +108,17 @@ async function api(path, body, { requireAuth = true } = {}) {
   return data;
 }
 
+let contextMenuPingRetryUsed = false;
 async function ping() {
   const data = await api('/v1/ping');
   await chrome.storage.local.set({ mediaEnabled: Boolean(data.mediaEnabled) });
+  // One forced context-menu creation retry once the bridge answers: by
+  // then Search's shim relay to its native menu is certainly up, even if
+  // the synchronous startup create raced it and was quietly dropped.
+  if (!contextMenuPingRetryUsed) {
+    contextMenuPingRetryUsed = true;
+    createContextMenuItem(true);
+  }
   return data;
 }
 
@@ -144,6 +152,40 @@ async function download({ url, referrer, fileName, mime, tag }) {
   });
 }
 
+// WebKit browsers (Search/Safari) have no filename-determination hook for
+// navigation downloads, so the content script probes ambiguous file links:
+// only a real Content-Disposition: attachment means "download this".
+async function probeAttachment(url) {
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { Range: 'bytes=0-0' },
+      credentials: 'include',
+      redirect: 'follow',
+      signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(4000) : undefined,
+    });
+    const disposition = response.headers?.get?.('content-disposition') || '';
+    try { await response.body?.cancel?.(); } catch {}
+    return /attachment/i.test(disposition);
+  } catch {
+    return false;
+  }
+}
+
+async function captureFromClick(message, { requireAttachment = false } = {}) {
+  if (!isHTTP(message.url)) return { taken: false };
+  const { capture = true, authToken = '' } = await chrome.storage.local.get(['capture', 'authToken']);
+  if (!capture || !authToken) return { taken: false };
+  if (requireAttachment && !await probeAttachment(message.url)) return { taken: false };
+  await ping();
+  await download({
+    url: message.url,
+    referrer: message.referrer,
+    fileName: message.fileName,
+  });
+  return { taken: true };
+}
+
 const HEARTBEAT_ALARM = 'stow-heartbeat';
 let lastHeartbeatAt = 0;
 
@@ -173,6 +215,95 @@ chrome.runtime.onStartup?.addListener(() => {
   sendHeartbeat();
 });
 
+// "Download with Holen" in the page right-click menu. Chromium takes the
+// native Download items over via onDeterminingFilename below, but WebKit
+// browsers (Search/Safari) have no such hook for context-menu downloads, so
+// this item is the only route from a right-click to Holen there. Create it
+// synchronously at startup (WebKit may never fire onInstalled, and a worker
+// can be suspended before an async chain reaches create) and tolerate both
+// promise-style (Chrome) and sync-returning (WebKit) contextMenus APIs:
+// removeAll() returning undefined must never abort creation.
+const CONTEXT_MENU_IDS = new Set(['stow-download', 'stow-download-file', 'stow-download-file-link', 'stow-download-file-image']);
+let contextMenuCreated = false;
+
+// Chromium 159 quirk (live QA C-06): a single item with contexts
+// ['link','image'] + targetUrlPatterns showed for links but never for
+// images. Separate single-context items fix that in Chromium. Search's
+// native menu handles the combined item correctly (live-confirmed), and
+// separates would duplicate on linked images there, so Search/WebKit
+// keeps the one combined registration.
+function prefersCombinedContextMenu() {
+  if (globalThis.__searchShim || globalThis.__searchStorageGuard || globalThis.__searchKept) return true;
+  const ua = navigator.userAgent || '';
+  return /AppleWebKit/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|Arc|Dia|Brave/i.test(ua);
+}
+
+// Tell the content script whether the native "Download with Holen" item
+// is registered, so WebKit/Search pages keep the browser's own menu
+// (with our item inside it) instead of showing the replacement menu.
+function markContextMenuReady() {
+  contextMenuCreated = true;
+  try { Promise.resolve(chrome.storage.local.set({ contextMenuReady: true })).catch(() => {}); } catch {}
+}
+function markContextMenuNotReady() {
+  contextMenuCreated = false;
+  try { Promise.resolve(chrome.storage.local.set({ contextMenuReady: false })).catch(() => {}); } catch {}
+}
+
+function createMenuItem(props, onDone) {
+  try {
+    const created = chrome.contextMenus.create(props, () => { void chrome.runtime.lastError; onDone(); });
+    if (created === undefined) {
+      // Sync-returning WebKit/Search-shim create: no promise to confirm
+      // with, so count it done (the ping-time forced retry covers a
+      // silently dropped relay).
+      onDone();
+    } else {
+      Promise.resolve(created).then(
+        () => onDone(),
+        error => {
+          if (/already exists|duplicate/i.test(String(error?.message || error))) onDone();
+        },
+      );
+    }
+  } catch {}
+}
+
+function createContextMenuItem(force = false) {
+  if (contextMenuCreated && !force) return;
+  const menus = chrome.contextMenus;
+  if (!menus?.create) return;
+  const patterns = ['http://*/*', 'https://*/*'];
+  const results = [];
+  const done = () => {
+    results.push(true);
+    if (results.length >= (prefersCombinedContextMenu() ? 1 : 2)) markContextMenuReady();
+  };
+  if (prefersCombinedContextMenu()) {
+    createMenuItem({
+      id: 'stow-download-file',
+      title: 'Download with Holen',
+      contexts: ['link', 'image'],
+      targetUrlPatterns: patterns,
+    }, done);
+  } else {
+    createMenuItem({
+      id: 'stow-download-file-link',
+      title: 'Download with Holen',
+      contexts: ['link'],
+      targetUrlPatterns: patterns,
+    }, done);
+    createMenuItem({
+      id: 'stow-download-file-image',
+      title: 'Download with Holen',
+      contexts: ['image'],
+      targetUrlPatterns: patterns,
+    }, done);
+  }
+}
+
+createContextMenuItem();
+
 chrome.runtime.onInstalled.addListener(async () => {
   const { capture = true, mediaEnabled = false, sourceAppOverride = 'Auto' } =
     await chrome.storage.local.get(['capture', 'mediaEnabled', 'sourceAppOverride']);
@@ -180,15 +311,11 @@ chrome.runtime.onInstalled.addListener(async () => {
   await getInstanceID();
   scheduleHeartbeat();
   sendHeartbeat();
-  if (chrome.contextMenus?.removeAll && chrome.contextMenus?.create) {
-    await chrome.contextMenus.removeAll().catch(() => {});
-    chrome.contextMenus.create({
-      id: 'stow-download',
-      title: 'Download with Holen',
-      contexts: ['link'],
-      targetUrlPatterns: ['http://*/*', 'https://*/*'],
-    });
-  }
+  markContextMenuNotReady();
+  try {
+    await Promise.resolve(chrome.contextMenus?.removeAll?.()).catch(() => {});
+  } catch {}
+  createContextMenuItem(true);
 });
 
 scheduleHeartbeat();
@@ -211,18 +338,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       return api('/v1/media/download', { pageURL: message.pageURL, optionID: message.optionID, title: message.title });
     },
     download: () => download(message),
-    captureClick: async () => {
-      if (!isHTTP(message.url)) return { taken: false };
-      const { capture = true, authToken = '' } = await chrome.storage.local.get(['capture', 'authToken']);
-      if (!capture || !authToken) return { taken: false };
-      await ping();
-      await download({
-        url: message.url,
-        referrer: message.referrer,
-        fileName: message.fileName,
-      });
-      return { taken: true };
-    },
+    captureClick: () => captureFromClick(message),
+    captureProbe: () => captureFromClick(message, { requireAttachment: true }),
     open: () => chrome.tabs.create({ url: 'stow://open' }),
     sniffed: () => sniffedFor(sender.tab?.id),
   };
@@ -272,9 +389,18 @@ async function handOff(item) {
 }
 
 chrome.contextMenus?.onClicked?.addListener(async (info, tab) => {
-  if (info.menuItemId !== 'stow-download') return;
+  if (!CONTEXT_MENU_IDS.has(info.menuItemId)) return;
+  // A linked image carries both fields: the image itself is what Download
+  // Image would save, so it wins over the surrounding link.
+  const url = info.mediaType === 'image' && isHTTP(info.srcUrl) ? info.srcUrl : (info.linkUrl || info.srcUrl);
+  if (!isHTTP(url)) return;
+  let fileName;
   try {
-    await download({ url: info.linkUrl, referrer: info.pageUrl || tab?.url });
+    const raw = new URL(url).pathname.split('/').pop();
+    fileName = raw ? decodeURIComponent(raw) : undefined;
+  } catch {}
+  try {
+    await download({ url, referrer: info.pageUrl || tab?.url, fileName });
   } catch (error) {
     console.warn('Holen could not receive this link:', error.message);
     await chrome.action?.openPopup?.().catch(() => {});

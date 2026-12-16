@@ -60,9 +60,9 @@ public enum MediaError: LocalizedError {
         case .extractionFailed(let reason) where reason.contains("confirm you’re not a bot") || reason.contains("confirm you're not a bot"):
             "YouTube wants to confirm you're not a bot. Sign in to YouTube in your browser, then try again."
         case .extractionFailed(let reason) where reason.hasPrefix("Unsupported URL") || reason.contains("Unsupported URL:"):
-            "MDM can't find a downloadable video on this page"
+            "Holen can't find a downloadable video on this page"
         case .extractionFailed(let reason) where reason.contains("CERTIFICATE_VERIFY_FAILED"):
-            "This site's security certificate isn't trusted by macOS, so MDM won't download from it"
+            "This site's security certificate isn't trusted by macOS, so Holen won't download from it"
         case .extractionFailed(let reason):
             // yt-dlp appends a bug-report plea to many errors; it means nothing to MDM's user.
             reason.components(separatedBy: "; please report this issue")[0]

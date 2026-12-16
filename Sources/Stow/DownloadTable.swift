@@ -1,10 +1,12 @@
 import AppKit
 import MDMCore
+import StowAppSupport
 import SwiftUI
 
 struct DownloadTable: View {
     @Environment(DownloadManager.self) private var manager
     @Environment(Popups.self) private var popups
+    @Environment(OrganizerModel.self) private var organizer
     @Environment(\.colorScheme) private var scheme
     let downloads: [Download]
     @Binding var selection: Set<UUID>
@@ -69,7 +71,7 @@ struct DownloadTable: View {
                 }
             }
         }
-        .onDeleteCommand { manager.remove(selection, deleteFiles: false); selection = [] }
+        .onDeleteCommand { organizer.deleteDownloads(selection, manager: manager); selection = [] }
         .background(CapsuleSelection(selection: selection, rowCount: downloads.count, scheme: scheme))
     }
 
@@ -119,7 +121,7 @@ struct DownloadTable: View {
         Divider()
         Button("Remove from List") { manager.remove(ids, deleteFiles: false); selection.subtract(ids) }
         if items.contains(where: { $0.status == .completed }) {
-            Button("Move File to Trash", role: .destructive) { manager.remove(ids, deleteFiles: true); selection.subtract(ids) }
+            Button("Move File to Trash", role: .destructive) { organizer.deleteDownloads(ids, manager: manager); selection.subtract(ids) }
         }
     }
 }

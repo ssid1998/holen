@@ -42,7 +42,10 @@ struct DownloadInfoView: View {
                         Text("Save As")
                         HStack(spacing: 6) {
                             TextField("", text: savePath).textFieldStyle(.roundedBorder).disabled(draft.loading)
+                                .accessibilityLabel("Save location")
                             Button("…", action: chooseLocation).disabled(draft.loading)
+                                .accessibilityLabel("Choose download location")
+                                .help("Choose download location")
                         }
                     }.disabled(Trial.enabled)
                     GridRow {

@@ -55,6 +55,7 @@ struct MainView: View {
     @Environment(DownloadManager.self) private var manager
     @Environment(Popups.self) private var popups
     @Environment(OrganizerModel.self) private var organizer
+    @Environment(\.openSettings) private var openSettings
     @State private var sidebar: SidebarItem = .all
     @State private var confirmedFolders: [String] = []
     @State private var selection: Set<UUID> = []
@@ -80,11 +81,31 @@ struct MainView: View {
     }
     private var selected: [Download] { manager.downloads.filter { selection.contains($0.id) } }
 
+    private var welcomeShowing: Bool { welcomeOverride ?? (!onboardingComplete && !skipped) }
+
+    /// Deterministic pending-action consumption (replaces 0.3s timed
+    /// notifications): MenuBarPopover/Settings set
+    /// `organizer.pendingMainAction` before opening the main window, and
+    /// MainView consumes it on appear and whenever it changes. A Tidy
+    /// request made while onboarding is showing stays pending until
+    /// onboarding finishes, instead of being lost or bypassing setup.
+    private func consumePendingMainAction() {
+        guard let action = organizer.pendingMainAction else { return }
+        if action == .showTidy && welcomeShowing { return }
+        _ = organizer.consumePendingMainAction()
+        switch action {
+        case .showTidy: showingTidy = true
+        case .showOnboarding: welcomeOverride = true
+        }
+    }
+
     var body: some View {
+        Group {
         if welcomeOverride ?? (!onboardingComplete && !skipped) {
             OnboardingView(authStore: authStore) { tidy in
                 welcomeOverride = false
                 showingTidy = tidy
+                consumePendingMainAction()
             }
         } else {
             workspace
@@ -104,6 +125,10 @@ struct MainView: View {
                     welcomeOverride = true
                 }
         }
+        }
+        .onAppear { consumePendingMainAction() }
+        .onChange(of: organizer.pendingMainAction) { _, _ in consumePendingMainAction() }
+        .onChange(of: onboardingComplete) { _, _ in consumePendingMainAction() }
     }
 
     private var workspace: some View {
@@ -327,11 +352,14 @@ struct MainView: View {
             ToolButton("Resume", .resume, showsTitle: labels, enabled: selected.contains(where: \.status.canStart)) { selected.forEach { manager.resume($0.id) } }
             ToolButton("Pause", .pause, showsTitle: labels, enabled: selected.contains { $0.status.isActive || $0.status == .queued }) { selected.forEach { manager.pause($0.id) } }
             ToolButton("Stop All", .stop, showsTitle: labels, enabled: manager.downloads.contains { $0.status.isActive || $0.status == .queued }) { manager.pauseAll() }
-            ToolButton("Delete", .clearDone, showsTitle: labels, enabled: !selection.isEmpty) { manager.remove(selection, deleteFiles: false); selection = [] }
-            ToolButton("Clear", .delete, showsTitle: labels, enabled: manager.downloads.contains { $0.status == .completed }) { manager.remove(Set(manager.downloads.filter { $0.status == .completed }.map(\.id)), deleteFiles: false) }
+            ToolButton("Delete", .clearDone, showsTitle: labels, enabled: !selection.isEmpty, helpText: "Delete selected downloads and move their files to Trash") { organizer.deleteDownloads(selection, manager: manager); selection = [] }
+            ToolButton("Clear List", .delete, showsTitle: labels, enabled: manager.downloads.contains { $0.status == .completed }, helpText: "Remove completed downloads from this list only; their files stay where they are") { manager.remove(Set(manager.downloads.filter { $0.status == .completed }.map(\.id)), deleteFiles: false) }
             Spacer(minLength: 8)
             ToolbarSearchField(text: $search, accent: Theme.accent(accent, scheme: scheme))
-            SettingsLink {
+            Button {
+                NotificationCenter.default.post(name: .openSettingsRequested, object: nil)
+                openSettings()
+            } label: {
                 StowIcon(glyph: .settings, size: 16, lineWidth: 1.35)   // 2/24 stroke ratio of the Runeicons artwork
                     .foregroundStyle(Theme.textPrimary(scheme))
                     .frame(width: Theme.Metrics.toolbarControlHeight, height: Theme.Metrics.toolbarControlHeight)
@@ -409,16 +437,18 @@ private struct ToolButton: View {
     let showsTitle: Bool
     let enabled: Bool
     let accent: StowAccentOption?   // non-nil: the one primary action, filled with the accent colour
+    let helpText: String?
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
 
-    init(_ title: String, _ glyph: StowGlyph, showsTitle: Bool, enabled: Bool = true, accent: StowAccentOption? = nil, action: @escaping () -> Void) {
+    init(_ title: String, _ glyph: StowGlyph, showsTitle: Bool, enabled: Bool = true, accent: StowAccentOption? = nil, helpText: String? = nil, action: @escaping () -> Void) {
         self.accent = accent
         self.title = title
         self.glyph = glyph
         self.showsTitle = showsTitle
         self.enabled = enabled
+        self.helpText = helpText
         self.action = action
     }
 
@@ -445,8 +475,9 @@ private struct ToolButton: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .onHover { hovering = $0 }
-        .help(title)
+        .help(helpText ?? title)
         .accessibilityLabel(title)
+        .accessibilityHint(helpText ?? "")
     }
 }
 
@@ -521,6 +552,10 @@ private struct TrafficLightAligner: NSViewRepresentable {
             }
             let y = (height - close.frame.height) / 2 + (height / 2 - centreY)
             let spacing: CGFloat = 20
+            // Standard window buttons expose no VoiceOver labels by default.
+            close.setAccessibilityLabel("Close window")
+            mini.setAccessibilityLabel("Minimize window")
+            zoom.setAccessibilityLabel(window.isZoomed ? "Restore window size" : "Zoom window")
             for (index, button) in [close, mini, zoom].enumerated() {
                 let target = NSPoint(x: leading + CGFloat(index) * spacing, y: y)
                 if button.frame.origin != target { button.setFrameOrigin(target) }

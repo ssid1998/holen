@@ -11,7 +11,7 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var scheme
     let authStore: BridgeAuthStore
     @AppStorage(Popups.askBeforeDownloadKey) private var askBeforeDownload = true
-    @AppStorage(Popups.showProgressKey) private var showProgress = false
+    @AppStorage(Popups.showProgressKey) private var showProgress = true
     @AppStorage(Popups.showCompleteKey) private var showComplete = true
     @AppStorage(SecureDNSProxy.enabledKey) private var useSecureDNS = false
     @AppStorage(MediaResolver.enabledKey) private var mediaDownloadsEnabled = false
@@ -74,13 +74,15 @@ struct SettingsView: View {
                 Toggle("Also watch ~/Desktop", isOn: $watchDesktop)
                 #endif
                 Button("Run Setup…") {
+                    organizer.requestMainAction(.showOnboarding)
                     openWindow(id: "main")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NotificationCenter.default.post(name: .showOnboarding, object: nil) }
+                    NSApp.activate(ignoringOtherApps: true)
                 }
                 Text("Existing subfolders are untouched. Browser downloads wait 5 s after finishing; script writes wait 120 s.").font(.caption).foregroundStyle(.secondary)
                 Button("Tidy Downloads…") {
+                    organizer.requestMainAction(.showTidy)
                     openWindow(id: "main")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NotificationCenter.default.post(name: .showTidy, object: nil) }
+                    NSApp.activate(ignoringOtherApps: true)
                 }
                 #if STOW_BETA
                 Text("Drag sorted files from Recent Downloads in the menu bar. Your Dock stays unchanged.").font(.callout)
@@ -245,6 +247,8 @@ struct SettingsView: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.directoryURL = manager.downloadDirectory
+        panel.title = "Choose Downloads Folder"
+        NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
             do {

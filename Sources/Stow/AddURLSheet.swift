@@ -1,5 +1,6 @@
 import AppKit
 import MDMCore
+import StowAppSupport
 import SwiftUI
 
 /// Paste a link. Video pages get a quality picker, anything else downloads directly.
@@ -7,6 +8,8 @@ struct AddURLSheet: View {
     @Environment(DownloadManager.self) private var manager
     @Environment(Popups.self) private var popups
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openSettings) private var openSettings
+    @AppStorage(MediaResolver.enabledKey) private var mediaEnabled = false
     @State private var text = ""
     @State private var phase = Phase.editing
 
@@ -39,8 +42,19 @@ struct AddURLSheet: View {
                 .onSubmit(next)
             switch phase {
             case .editing:
-                Text(isVideoPage ? "Holen will look up the available qualities." : "Paste a file link or a video page.")
-                    .font(.callout).foregroundStyle(.secondary)
+                if AddURLMediaGuard.requiresMediaSettings(isVideoPage: isVideoPage, mediaEnabled: mediaEnabled) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Video downloads are turned off. Enable them in Settings \u{2192} Media to download from video pages.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Button("Open Settings\u{2026}") {
+                            NotificationCenter.default.post(name: .openSettingsRequested, object: nil)
+                            openSettings()
+                        }
+                    }
+                } else {
+                    Text(isVideoPage ? "Holen will look up the available qualities." : "Paste a file link or a video page.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             case .probing:
                 HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Finding qualities…") }
                     .font(.callout).foregroundStyle(.secondary)
@@ -60,7 +74,7 @@ struct AddURLSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("OK", action: next).keyboardShortcut(.defaultAction).disabled(url == nil || isProbing)
+                Button("OK", action: next).keyboardShortcut(.defaultAction).disabled(url == nil || isProbing || AddURLMediaGuard.requiresMediaSettings(isVideoPage: isVideoPage, mediaEnabled: mediaEnabled))
             }
         }
         .padding(20)
@@ -79,9 +93,18 @@ struct AddURLSheet: View {
             dismiss()
             return popups.confirm(.media(page: page, optionID: choice, title: nil))
         }
-        guard isVideoPage else {
+        // Media-OFF guard: never probe a video page (catalog/resolveExecutable
+        // would download and run yt-dlp) while Media is disabled. The editing
+        // phase already shows the explanation and Settings button.
+        switch AddURLMediaGuard.action(isVideoPage: isVideoPage, mediaEnabled: mediaEnabled) {
+        case .needsMediaEnabled:
+            phase = .editing
+            return
+        case .directDownload:
             dismiss()
             return popups.confirm(.direct(url: url, referrer: nil, fileName: nil, headers: [:]))
+        case .probeQualities:
+            break
         }
         phase = .probing
         Task {

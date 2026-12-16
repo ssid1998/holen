@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import PDFKit
 import XCTest
 @testable import StowOrganizer
 
@@ -1078,6 +1079,37 @@ final class FS06_SweepPlanTests: XCTestCase {
         XCTAssertEqual(approvedResult.moved.first?.sourceURL.lastPathComponent, "new-1.pdf", "\(approvedResult.failures)")
         XCTAssertEqual(approvedResult.skippedGateOrChanged.count, 1)
         XCTAssertEqual(try String(contentsOf: keepDoc, encoding: .utf8), "keep-me")
+    }
+
+    /// Regression (I-07): preview classification reads a text snippet from
+    /// each PDF. Opening it with PDFDocument(url:) left a CoreGraphics file
+    /// descriptor open in this process, so Apply's SafetyGate saw the file
+    /// as in-use and skipped every PDF even though Preview showed it ready.
+    /// Snippets must be read from in-memory data instead.
+    func testPreviewPDFSnippetDoesNotBlockApply() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1
+        ))
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        let mover = ExclusiveMover(journal: journal, safetyGate: gate)
+        let metadataStore = SourceMetadataStore()
+        let planner = SweepPlanner(safetyGate: gate, mover: mover, metadataStore: metadataStore)
+        await planner.setLayer2(Layer2Classifier(engine: RecordingAIEngine(answer: "Documents")))
+
+        let document = PDFDocument()
+        document.insert(PDFPage(), at: 0)
+        let pdfURL = sandbox.downloads.appendingPathComponent("report.pdf")
+        try XCTUnwrap(document.dataRepresentation()).write(to: pdfURL)
+
+        let plan = await planner.preview(in: sandbox.downloads, waitForStability: false)
+        XCTAssertEqual(plan.items.map(\.sourceURL.lastPathComponent), ["report.pdf"])
+        let result = await planner.apply(plan)
+        XCTAssertEqual(result.moved.count, 1, "PDF classified during preview must still move at apply: \(result.skippedGateOrChanged)")
+        XCTAssertTrue(result.skippedGateOrChanged.isEmpty)
+        XCTAssertTrue(result.failures.isEmpty)
     }
 }
 

@@ -146,7 +146,7 @@ public enum ExtensionAPI {
         defer { session.finishTasksAndInvalidate() }
         // bytes(for:) returns once headers arrive, so a server that ignores Range is not read to the end.
         guard let (bytes, response) = try? await session.bytes(for: request), let http = response as? HTTPURLResponse else {
-            return "Stow could not reach this URL"
+            return "Holen could not reach this URL"
         }
         bytes.task.cancel()
         guard (200..<300).contains(http.statusCode) else { return "Server returned HTTP \(http.statusCode)" }
