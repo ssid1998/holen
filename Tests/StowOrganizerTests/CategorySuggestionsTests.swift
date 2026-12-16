@@ -22,6 +22,12 @@ final class CategorySuggestionsTests: XCTestCase {
         let input = ["Documents", "documents", " Installers ", "IMAGES", "Compressed", "Video", "Music", "Work", "Samples"]
         XCTAssertEqual(CategorySuggestions.validated(input), ["Work", "Samples"])
         XCTAssertEqual(CategorySuggestions.validated(["Documents", "Compressed", "Installers", "Images", "Video", "Music"]), [])
+        // Onboarding confirmation validates starter-pack names (type titles
+        // included) without the five-name suggestion cap.
+        XCTAssertEqual(
+            CategorySuggestions.validated(["Documents", "Images", "Installers", "Archives", "Invoices", "Research", "Code"], limit: 7, allowTypeTitles: true),
+            ["Documents", "Images", "Installers", "Archives", "Invoices", "Research", "Code"]
+        )
     }
 
     func testSidebarFoldersFiltersVisibleTypeTitlesCapAndEmptyHeaderInTempRoot() async throws {

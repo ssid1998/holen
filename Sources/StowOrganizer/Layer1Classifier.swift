@@ -75,6 +75,10 @@ public struct Layer1Configuration: Codable, Equatable, Sendable {
     public var sourceAppFolders: [String: String]
     public var filenamePatterns: [FilenamePatternRule]
     public var extensionFolders: [String: String]
+    /// Whether Video/Audio count as always-on Tier 1 homes. Mirrors the
+    /// Media downloads preference; the organizer refreshes it from
+    /// preferences whenever it rebuilds this configuration.
+    public var mediaFoldersEnabled: Bool
 
     public init(
         userRules: [ClassificationRule] = [],
@@ -82,7 +86,8 @@ public struct Layer1Configuration: Codable, Equatable, Sendable {
         tagFolders: [String: String] = [:],
         sourceAppFolders: [String: String] = [:],
         filenamePatterns: [FilenamePatternRule] = Self.defaultFilenamePatterns,
-        extensionFolders: [String: String] = Self.defaultExtensionFolders
+        extensionFolders: [String: String] = Self.defaultExtensionFolders,
+        mediaFoldersEnabled: Bool = false
     ) {
         self.userRules = userRules
         self.domainFolders = domainFolders
@@ -90,6 +95,33 @@ public struct Layer1Configuration: Codable, Equatable, Sendable {
         self.sourceAppFolders = sourceAppFolders
         self.filenamePatterns = filenamePatterns
         self.extensionFolders = extensionFolders
+        self.mediaFoldersEnabled = mediaFoldersEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case userRules, domainFolders, tagFolders, sourceAppFolders, filenamePatterns, extensionFolders, mediaFoldersEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        userRules = try container.decodeIfPresent([ClassificationRule].self, forKey: .userRules) ?? []
+        domainFolders = try container.decodeIfPresent([String: String].self, forKey: .domainFolders) ?? Self.defaultDomainFolders
+        tagFolders = try container.decodeIfPresent([String: String].self, forKey: .tagFolders) ?? [:]
+        sourceAppFolders = try container.decodeIfPresent([String: String].self, forKey: .sourceAppFolders) ?? [:]
+        filenamePatterns = try container.decodeIfPresent([FilenamePatternRule].self, forKey: .filenamePatterns) ?? Self.defaultFilenamePatterns
+        extensionFolders = try container.decodeIfPresent([String: String].self, forKey: .extensionFolders) ?? Self.defaultExtensionFolders
+        mediaFoldersEnabled = try container.decodeIfPresent(Bool.self, forKey: .mediaFoldersEnabled) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(userRules, forKey: .userRules)
+        try container.encode(domainFolders, forKey: .domainFolders)
+        try container.encode(tagFolders, forKey: .tagFolders)
+        try container.encode(sourceAppFolders, forKey: .sourceAppFolders)
+        try container.encode(filenamePatterns, forKey: .filenamePatterns)
+        try container.encode(extensionFolders, forKey: .extensionFolders)
+        try container.encode(mediaFoldersEnabled, forKey: .mediaFoldersEnabled)
     }
 
     public static let `default` = Layer1Configuration()
@@ -106,7 +138,7 @@ public struct Layer1Configuration: Codable, Equatable, Sendable {
     public static let defaultFilenamePatterns: [FilenamePatternRule] = [
         FilenamePatternRule(
             label: "Invoice/Receipt",
-            pattern: "(?:^|[^a-z0-9])(invoice|receipt|rechnung|beleg)(?:[^a-z0-9]|$)",
+            pattern: "(?:^|[^a-z0-9])(invoice|receipt|bill|faktura|statement|rechnung|beleg)(?:[^a-z0-9]|$)",
             destinationFolder: "Invoices"
         ),
         FilenamePatternRule(
@@ -115,6 +147,20 @@ public struct Layer1Configuration: Codable, Equatable, Sendable {
             destinationFolder: "Screenshots"
         ),
     ]
+
+    /// Tier 1 by-type homes: always valid destinations for new arrivals,
+    /// even when the user only confirmed subject folders in onboarding.
+    public static let tier1BaseFolderNames = ["Documents", "Images", "Archives", "Installers"]
+    public static let tier1MediaFolderNames = ["Video", "Audio"]
+
+    public static func tier1FolderNames(mediaEnabled: Bool) -> [String] {
+        tier1BaseFolderNames + (mediaEnabled ? tier1MediaFolderNames : [])
+    }
+
+    /// Installer package endings. For these, the file ending is stronger
+    /// evidence than a source-site hint, so a release DMG downloaded from
+    /// github.com lands in Installers rather than Code.
+    public static let installerExtensions: Set<String> = ["dmg", "pkg", "mpkg"]
 
     public static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "svg", "tiff", "tif", "bmp", "ico", "raw", "dng"
@@ -137,6 +183,13 @@ public struct Layer1Configuration: Codable, Equatable, Sendable {
         }
         for ext in imageExtensions {
             map[ext.lowercased()] = "Images"
+        }
+        map["md"] = "Documents"
+        for ext in ["py", "swift", "js", "ts", "json", "ipynb"] {
+            map[ext] = "Code"
+        }
+        for ext in ["gguf", "safetensors", "onnx"] {
+            map[ext] = "Models"
         }
         return map
     }()
@@ -197,6 +250,19 @@ public enum Layer1Classifier {
                     source: .userRule(rule.id)
                 )
             }
+        }
+
+        // 1b. Installer packages: the file ending beats a weak source-site
+        // hint, so a DMG from github.com is an installer, not code.
+        if Layer1Configuration.installerExtensions.contains(fileExt),
+           let folderRaw = configuration.extensionFolders[fileExt],
+           let folder = sanitizeFolderName(folderRaw),
+           folder == "Installers" {
+            return ClassificationMatch(
+                destinationFolder: folder,
+                reason: "Extension .\(fileExt)",
+                source: .fileExtension(fileExt)
+            )
         }
 
         // 2. Source domain.

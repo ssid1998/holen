@@ -276,10 +276,25 @@ public actor SweepPlanner {
         }
         let sample = try CategorySample(root: root)
         let proposed = sample.names.isEmpty ? [] : await model?.discoverCategories(from: sample.names) ?? []
-        let suggestions = CategorySuggestions.validated(proposed)
+        let modelSuggestions = CategorySuggestions.validated(proposed)
+        let subjectSuggestions = modelSuggestions.isEmpty ? sample.fallback : modelSuggestions
+        // Zero-setup starter pack: Tier 1 by-type homes plus the default
+        // subject folders are always offered (pre-ticked in onboarding);
+        // model/fallback discoveries are merged after them. Models joins
+        // the pack only when the sample actually contains model files.
+        var suggestions = CategorySuggestions.starterCoreFolders
+        var seen = Set(suggestions.map(CategorySuggestions.normalizedKey))
+        func appendIfNew(_ name: String) {
+            guard seen.insert(CategorySuggestions.normalizedKey(name)).inserted else { return }
+            suggestions.append(name)
+        }
+        for subject in CategorySuggestions.starterSubjectFolders { appendIfNew(subject) }
+        if sample.hasModelFiles { appendIfNew("Models") }
+        for subject in subjectSuggestions { appendIfNew(subject) }
+        suggestions = Array(suggestions.prefix(CategorySuggestions.maximumStarterFolders))
         return CategoryReview(
-            suggestions: suggestions.isEmpty ? sample.fallback : suggestions,
-            usedModel: !suggestions.isEmpty,
+            suggestions: suggestions,
+            usedModel: !modelSuggestions.isEmpty,
             root: root,
             rootID: rootID,
             existingFolders: sample.existingFolders
@@ -290,7 +305,7 @@ public actor SweepPlanner {
     public func confirmCategories(_ choices: [String: String], from review: CategoryReview) async throws {
         let names = Array(choices.values)
         guard Set(choices.keys).isSubset(of: Set(review.suggestions)),
-              CategorySuggestions.validated(names).count == names.count,
+              CategorySuggestions.validated(names, limit: names.count, allowTypeTitles: true).count == names.count,
               names.allSatisfy({ Layer1Classifier.sanitizeFolderName($0) == $0 }),
               Self.baselineIdentity(of: review.root, type: S_IFDIR) == review.rootID,
               policyState.baselineRootIDs[review.root.path] == review.rootID else {
@@ -539,12 +554,21 @@ public actor SweepPlanner {
             let metadata = await metadataStore.captureFromDisk(url: url, persist: false)
             let rulesMatch = Layer1Classifier.classify(fileURL: url, metadata: metadata, configuration: configuration)
             let targets = policyState.categoryTargets[rootURL.resolvingSymlinksInPath().path]
+            let tier1Folders = Layer1Configuration.tier1FolderNames(mediaEnabled: configuration.mediaFoldersEnabled)
             let layer1: ClassificationMatch?
             if targets != nil, let match = rulesMatch, case .userRule = match.source {
                 // A custom rule is an explicit user choice independent of onboarding.
                 layer1 = match
             } else if let targets {
                 layer1 = rulesMatch.flatMap { match in
+                    // Tier 1 by-type homes stay active even when the user only
+                    // confirmed subject folders, so confirming Projects or
+                    // Invoices never strands PDFs/photos with no matching
+                    // rule. A renamed Tier 1 home in targets wins.
+                    if tier1Folders.contains(match.destinationFolder) {
+                        let folder = targets[match.destinationFolder] ?? match.destinationFolder
+                        return ClassificationMatch(destinationFolder: folder, reason: match.reason, source: match.source)
+                    }
                     guard let folder = targets[match.destinationFolder] ??
                         targets.values.first(where: { $0 == match.destinationFolder }) else { return nil }
                     return ClassificationMatch(destinationFolder: folder, reason: match.reason, source: match.source)
@@ -554,7 +578,13 @@ public actor SweepPlanner {
             }
             let folders: [String]
             if let targets {
-                folders = Array(targets.values)
+                // The AI may refine into confirmed subject folders or Tier 1
+                // homes (under their renamed names when the user chose them).
+                var allFolders = Array(targets.values)
+                for name in tier1Folders {
+                    allFolders.append(targets[name] ?? name)
+                }
+                folders = allFolders
             } else {
                 var defaults = Array(configuration.extensionFolders.values)
                 defaults.append(contentsOf: configuration.domainFolders.values)

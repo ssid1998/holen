@@ -176,6 +176,51 @@ final class OrganizerModelTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: destPath))
     }
 
+    func testWatchingRequestedBeforeRecoveryArmsWhenRecoveryFinishes() async throws {
+        let h = try IsolatedHarness()
+        defer { Task { @MainActor in h.cleanup() } }
+        // Fresh-install order: onboarding finishes while undo-history
+        // recovery is still in flight. The watching request must be
+        // recorded, not silently dropped, and arm deterministically as soon
+        // as recovery completes (organizer + torrent pickup both follow
+        // onWatchedRootsChanged).
+        h.organizer.onboardingComplete = false
+        var watchedRootEvents: [[String]] = []
+        h.organizer.onWatchedRootsChanged = { watchedRootEvents.append($0.map(\.path)) }
+        h.organizer.onboardingComplete = true
+        h.organizer.requestAutomaticSorting(manager: h.manager)
+        XCTAssertTrue(h.organizer.watchingRequested)
+        XCTAssertFalse(h.organizer.isWatching)
+        XCTAssertFalse(h.organizer.historyRecovered)
+
+        await h.organizer.recoverAndStart(manager: h.manager)
+        XCTAssertTrue(h.organizer.historyRecovered)
+        XCTAssertTrue(h.organizer.isWatching)
+        XCTAssertTrue(watchedRootEvents.contains([h.manager.downloadDirectory.path]))
+
+        // Pausing clears the recorded intent immediately.
+        h.organizer.pauseWatching()
+        XCTAssertFalse(h.organizer.watchingRequested)
+        XCTAssertFalse(h.organizer.isWatching)
+    }
+
+    func testWatchingArmsAfterOnboardingWhenRecoveryFinishedFirst() async throws {
+        let h = try IsolatedHarness()
+        defer { Task { @MainActor in h.cleanup() } }
+        // Opposite order: recovery completes before onboarding finishes.
+        // Watching must not arm during onboarding, then must arm on finish.
+        h.organizer.onboardingComplete = false
+        await h.organizer.recoverAndStart(manager: h.manager)
+        XCTAssertTrue(h.organizer.historyRecovered)
+        XCTAssertFalse(h.organizer.watchingRequested)
+        XCTAssertFalse(h.organizer.isWatching)
+
+        h.organizer.onboardingComplete = true
+        h.organizer.requestAutomaticSorting(manager: h.manager)
+        XCTAssertTrue(h.organizer.watchingRequested)
+        XCTAssertTrue(h.organizer.isWatching)
+    }
+
     func testRecoverAndStartPausedOnRecoveryIssueThenResolveRestoresWatching() async throws {
         let h = try IsolatedHarness()
         defer { Task { @MainActor in h.cleanup() } }

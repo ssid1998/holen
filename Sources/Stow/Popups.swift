@@ -13,6 +13,7 @@ final class Popups {
     /// their own suite, so standard defaults would read stale values there).
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private var windows: [String: NSWindow] = [:]
+    @ObservationIgnored private var resizeObserverTokens: [String: NSObjectProtocol] = [:]
 
     static let askBeforeDownloadKey = "showDownloadFileInfo"
     static let showProgressKey = "showProgressWindow"
@@ -100,7 +101,28 @@ final class Popups {
         }
         windows[key] = window
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.windows[key] = nil }
+            MainActor.assumeIsolated {
+                self?.windows[key] = nil
+                if let token = self?.resizeObserverTokens.removeValue(forKey: key) {
+                    NotificationCenter.default.removeObserver(token)
+                }
+            }
+        }
+        // The hosting controller sizes the window to its SwiftUI content
+        // after the first placement above, which shifts the window off
+        // centre. Re-centre on the target screen whenever the size settles.
+        // These pop-ups are not resizable, so this never fights the user.
+        let resizeToken = NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self, weak window] _ in
+            MainActor.assumeIsolated {
+                guard let self, let window else { return }
+                self.placeOnMainWindowScreen(window)
+            }
+        }
+        resizeObserverTokens[key] = resizeToken
+        Task { @MainActor [weak self, weak window] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard let self, let window, window.isVisible else { return }
+            self.placeOnMainWindowScreen(window)
         }
         focus(window)
     }
@@ -119,7 +141,12 @@ final class Popups {
             mainScreenFrame: NSScreen.main?.visibleFrame
         )
         if let target {
-            window.setFrame(WindowPlacement.centeredFrame(size: window.frame.size, in: target), display: true)
+            let frame = WindowPlacement.centeredFrame(size: window.frame.size, in: target)
+            // Skip no-op moves: the didResize observer re-enters here after
+            // every setFrame, and an unchanged origin means already centred.
+            if frame.origin != window.frame.origin {
+                window.setFrame(frame, display: true)
+            }
         } else {
             window.center()
         }

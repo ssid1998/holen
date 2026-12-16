@@ -6,6 +6,15 @@ import MDMCore
 public enum CategorySuggestions {
     public static let maximumCount = 5
 
+    /// Zero-setup starter pack always offered in onboarding: the Tier 1
+    /// by-type homes, pre-ticked so one Continue click works out of the box.
+    public static let starterCoreFolders = ["Documents", "Images", "Installers", "Archives"]
+    /// Subject folders always offered alongside the core pack; users can
+    /// uncheck or rename any of them.
+    public static let starterSubjectFolders = ["Invoices", "Research", "Code"]
+    /// Cap for the merged onboarding list (core + subjects + discoveries).
+    public static let maximumStarterFolders = 9
+
     static func normalizedKey(_ name: String) -> String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
             .precomposedStringWithCanonicalMapping
@@ -18,7 +27,7 @@ public enum CategorySuggestions {
             .map { normalizedKey($0.title) }
     )
 
-    public static func validated(_ suggestions: [String]) -> [String] {
+    public static func validated(_ suggestions: [String], limit: Int = maximumCount, allowTypeTitles: Bool = false) -> [String] {
         var result: [String] = []
         var seen = Set<String>()
         for raw in suggestions {
@@ -27,9 +36,9 @@ public enum CategorySuggestions {
                   name.utf8.count <= 200,
                   name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { continue }
             let key = normalizedKey(name)
-            guard !typeTitles.contains(key), seen.insert(key).inserted else { continue }
+            guard (allowTypeTitles || !typeTitles.contains(key)), seen.insert(key).inserted else { continue }
             result.append(name)
-            if result.count == maximumCount { break }
+            if result.count == limit { break }
         }
         return result
     }
@@ -61,6 +70,7 @@ public enum SidebarFolders {
 struct CategorySample {
     let names: [String]
     let fallback: [String]
+    let hasModelFiles: Bool
     let existingFolders: [String: ExclusiveMover.FolderIdentity]
 
     init(root: URL) throws {
@@ -94,6 +104,7 @@ struct CategorySample {
                 counts[folder, default: 0] += 1
             }
         }
+        hasModelFiles = (counts["Models"] ?? 0) > 0
         let ranked = counts.keys.sorted { (-(counts[$0] ?? 0), $0) < (-(counts[$1] ?? 0), $1) }
         fallback = CategorySuggestions.validated(ranked + ["Documents", "Images", "Installers", "Archives", "Video"])
     }

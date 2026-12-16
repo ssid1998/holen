@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import MDMCore
 import StowAppSupport
 import StowOrganizer
@@ -6,11 +7,12 @@ import SwiftUI
 
 struct OnboardingView: View {
     enum Step: Int, CaseIterable {
-        case access, categories, browser
+        case access, permissions, categories, browser
 
         var heading: String {
             switch self {
             case .access: "Welcome to Holen"
+            case .permissions: "Permissions"
             case .categories: "Pick your folders"
             case .browser: "Connect your browser"
             }
@@ -45,6 +47,8 @@ struct OnboardingView: View {
     @AppStorage("skippedSortingSetup") private var skipped = false
     @State private var connected = false
     @State private var skipSorting = false
+    @State private var downloadsAccessGranted = false
+    @State private var accessibilityTrusted = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -59,13 +63,14 @@ struct OnboardingView: View {
                             Capsule().fill(item.rawValue <= step.rawValue ? Color.primary : .secondary.opacity(0.25))
                                 .frame(width: 26, height: 4)
                         }
-                        Text("\(step.rawValue + 1) of 3").font(.callout).foregroundStyle(.secondary)
+                        Text("\(step.rawValue + 1) of \(Step.allCases.count)").font(.callout).foregroundStyle(.secondary)
                     }.accessibilityElement(children: .combine)
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
                             Text(step.heading).font(Theme.headingFont(size: 32)).accessibilityAddTraits(.isHeader)
                             switch step {
                             case .access: accessStep
+                            case .permissions: permissionsStep
                             case .categories: categoriesStep
                             case .browser: browserStep
                             }
@@ -87,7 +92,13 @@ struct OnboardingView: View {
                         } else {
                             Button("Back") {
                                 error = nil
-                                step = step == .browser && !skipSorting ? .categories : .access
+                                if step == .browser {
+                                    step = skipSorting ? .access : .categories
+                                } else if step == .categories {
+                                    step = .permissions
+                                } else {
+                                    step = .access
+                                }
                             }
                         }
                         Spacer()
@@ -107,6 +118,76 @@ struct OnboardingView: View {
         .onAppear {
             watchDesktop = watchDesktopPreference
             aiEnabled = aiEnabledPreference
+            accessibilityTrusted = AXIsProcessTrusted()
+        }
+    }
+
+    /// macOS allowances Holen needs to run at full capacity. Every row is
+    /// optional: Continue and Skip for now are always enabled, so nobody is
+    /// ever trapped here. Statuses refresh on appear and via Refresh;
+    /// Files & Folders is re-checked by trying the same baseline read the
+    /// access step uses, Accessibility uses the live AX trust check, and
+    /// Full Disk Access has no public status API, so it honestly shows
+    /// as optional instead of guessing.
+    private var permissionsStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Holen runs best with a few macOS permissions. Each one is optional — you can continue without any of them and add them later if a feature needs it.")
+                .font(.system(size: 16)).lineSpacing(3)
+            permissionRow(
+                icon: "folder",
+                title: "Files & Folders",
+                detail: "Lets Holen read and sort your Downloads folder.",
+                badge: downloadsAccessGranted ? "Allowed" : "Not set yet",
+                pane: "Privacy_FilesAndFolders"
+            )
+            permissionRow(
+                icon: "lock.shield",
+                title: "Full Disk Access",
+                detail: "Optional. Helps Holen find downloads in more places.",
+                badge: "Optional",
+                pane: "Privacy_AllFiles"
+            )
+            permissionRow(
+                icon: "accessibility",
+                title: "Accessibility",
+                detail: "Lets Holen help with keyboard shortcuts and windows.",
+                badge: accessibilityTrusted ? "Allowed" : "Not granted",
+                pane: "Privacy_Accessibility"
+            )
+            HStack {
+                Button("Skip for now") { scanCategories() }
+                Spacer()
+                Button("Refresh") { refreshPermissions() }
+            }
+        }
+        .onAppear { refreshPermissions() }
+    }
+
+    private func permissionRow(icon: String, title: String, detail: String, badge: String, pane: String) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: icon).frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 15, weight: .medium))
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text(badge).font(Theme.captionFont).foregroundStyle(.secondary)
+            Button("Open Settings") { openSettingsPane(pane) }
+        }
+    }
+
+    private func openSettingsPane(_ pane: String) {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func refreshPermissions() {
+        accessibilityTrusted = AXIsProcessTrusted()
+        guard !downloadsAccessGranted else { return }
+        Task {
+            if (try? await organizer.planner.enableNewArrivals(in: manager.downloadDirectory)) != nil {
+                downloadsAccessGranted = true
+            }
         }
     }
 
@@ -137,7 +218,7 @@ struct OnboardingView: View {
                     Text(review.usedModel
                          ? "Apple Intelligence suggested these folders from file and folder names."
                          : "These suggestions come from offline rules and the types of files already here.")
-                    Text("Choose up to five folders. Selected existing folders can receive new downloads.")
+                    Text("Selected folders are confirmed. Uncheck any you don’t want; you can change these later in Settings. Selected existing folders can receive new downloads.")
                         .font(.callout).foregroundStyle(.secondary)
                     ForEach($categories) { $category in
                         HStack {
@@ -179,6 +260,8 @@ struct OnboardingView: View {
         switch step {
         case .access:
             Button("Allow folder access", action: grantAccess)
+        case .permissions:
+            Button("Continue") { scanCategories() }
         case .categories:
             Button("Continue") {
                 error = nil
@@ -203,7 +286,9 @@ struct OnboardingView: View {
                     try await organizer.planner.enableNewArrivals(in: organizer.desktopDirectory)
                 }
                 skipSorting = false
-                await readCategories()
+                downloadsAccessGranted = true
+                accessibilityTrusted = AXIsProcessTrusted()
+                step = .permissions
             } catch {
                 self.error = "Holen couldn’t read or save access to the folder. Check Files & Folders access in System Settings and try again."
             }
@@ -237,7 +322,7 @@ struct OnboardingView: View {
         let choices = Dictionary(uniqueKeysWithValues: categories.filter(\.selected).map {
             ($0.id, $0.name.trimmingCharacters(in: .whitespacesAndNewlines))
         })
-        guard CategorySuggestions.validated(Array(choices.values)).count == choices.count else {
+        guard CategorySuggestions.validated(Array(choices.values), limit: choices.count, allowTypeTitles: true).count == choices.count else {
             error = "Use a different, valid folder name for every selected row."
             return
         }
@@ -260,7 +345,10 @@ struct OnboardingView: View {
         watchDesktopPreference = watchDesktop
         organizer.watchDesktop = watchDesktop
         organizer.onboardingComplete = true
-        if organizer.historyRecovered { organizer.startAutomaticSorting(manager: manager) }
+        // Record the watching request even if history recovery is still in
+        // flight; recoverAndStart arms watching as soon as recovery finishes,
+        // so finishing setup fast never silently skips watching this session.
+        organizer.requestAutomaticSorting(manager: manager)
         if configureDock && organizer.canOfferDockSetup {
             do { _ = try await organizer.setDockEnabled(true) }
             catch { organizer.message = "Holen couldn’t update the Dock. Recent Downloads is available in the menu bar." }

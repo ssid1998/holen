@@ -72,6 +72,21 @@ public final class OrganizerModel {
     private var watchedRootsKey: [String] = []
     private var scanInProgress = false
     public private(set) var historyRecovered = false
+    /// True once watching has been requested while onboarding is complete,
+    /// even if history recovery is still in flight. Cleared only by
+    /// `pauseWatching()`. This makes the first-session race deterministic:
+    /// whichever of onboarding/recovery finishes second arms watching,
+    /// instead of the request being silently dropped.
+    public private(set) var watchingRequested = false
+
+    /// Builds the planner configuration from the user's saved rules and the
+    /// current Media preference (Video/Audio Tier 1 homes follow it).
+    static func makeConfiguration(userRules: [ClassificationRule]) -> Layer1Configuration {
+        var config = Layer1Configuration.default
+        config.userRules = userRules
+        config.mediaFoldersEnabled = MediaResolver.isEnabled(defaults: .standard)
+        return config
+    }
 
     public var desktopDirectory: URL {
         if let testRoot {
@@ -110,8 +125,7 @@ public final class OrganizerModel {
         let mover = ExclusiveMover(journal: journal, safetyGate: safety, recentStore: recent)
         let rulesURL = support.appendingPathComponent("rules.json")
         let rules = (try? Data(contentsOf: rulesURL)).flatMap { try? JSONDecoder().decode([ClassificationRule].self, from: $0) } ?? []
-        var config = Layer1Configuration.default
-        config.userRules = rules
+        let config = Self.makeConfiguration(userRules: rules)
         self.rulesURL = rulesURL
         self.rules = rules
         let dock: DockStackManager
@@ -181,8 +195,7 @@ public final class OrganizerModel {
         do {
             try JSONEncoder().encode(updated).write(to: rulesURL, options: .atomic)
             rules = updated
-            var config = Layer1Configuration.default
-            config.userRules = updated
+            let config = Self.makeConfiguration(userRules: updated)
             await planner.setConfiguration(config)
         } catch { message = "Could not save rule: \(error.localizedDescription)" }
     }
@@ -191,8 +204,7 @@ public final class OrganizerModel {
         do {
             try JSONEncoder().encode(updated).write(to: rulesURL, options: .atomic)
             rules = updated
-            var config = Layer1Configuration.default
-            config.userRules = updated
+            let config = Self.makeConfiguration(userRules: updated)
             await planner.setConfiguration(config)
         } catch { message = "Could not save rules: \(error.localizedDescription)" }
     }
@@ -251,6 +263,9 @@ public final class OrganizerModel {
     }
 
     public func configureAI(enabled: Bool) async {
+        // Refresh the classifier configuration too, so the Media preference
+        // (Video/Audio Tier 1 homes) is picked up without a relaunch.
+        await planner.setConfiguration(Self.makeConfiguration(userRules: rules))
         await planner.setLayer2(Self.classifier(enabled: enabled), allowAutomatic: enabled)
     }
 
@@ -290,8 +305,17 @@ public final class OrganizerModel {
         }
     }
 
+    /// Records that automatic watching should be on and arms it as soon as
+    /// onboarding and history recovery allow. Safe to call in any order:
+    /// before recovery finishes it only records the intent, and
+    /// `recoverAndStart` arms watching when recovery completes.
+    public func requestAutomaticSorting(manager: DownloadManager) {
+        startAutomaticSorting(manager: manager)
+    }
+
     public func startAutomaticSorting(manager: DownloadManager) {
         guard onboardingComplete else { return }
+        watchingRequested = true
         guard historyRecovered else {
             message = "Sorting is paused because undo history has not been recovered. Check the original and destination folders, then choose Retry Recovery."
             return
@@ -323,6 +347,7 @@ public final class OrganizerModel {
     }
 
     public func pauseWatching() {
+        watchingRequested = false
         watcher?.stop()
         watcher = nil
         automaticTask?.cancel()
