@@ -10,6 +10,7 @@ public struct TorrentHelperRequest: Codable, Equatable, Sendable {
     public let stagingDirectory: String?
     public let destinationDirectory: String?
     public let deleteData: Bool?
+    public let startPaused: Bool?
 
     public init(
         requestID: String = UUID().uuidString,
@@ -19,7 +20,8 @@ public struct TorrentHelperRequest: Codable, Equatable, Sendable {
         taskID: String? = nil,
         stagingDirectory: String? = nil,
         destinationDirectory: String? = nil,
-        deleteData: Bool? = nil
+        deleteData: Bool? = nil,
+        startPaused: Bool? = nil
     ) {
         self.requestID = requestID
         self.command = command
@@ -29,6 +31,7 @@ public struct TorrentHelperRequest: Codable, Equatable, Sendable {
         self.stagingDirectory = stagingDirectory
         self.destinationDirectory = destinationDirectory
         self.deleteData = deleteData
+        self.startPaused = startPaused
     }
 }
 
@@ -128,7 +131,7 @@ public actor SubprocessTorrentEngine: TorrentEngine {
         """
     }
 
-    public func addMagnet(_ magnetURI: String, destinationDirectory: URL) async throws -> TorrentTask {
+    public func addMagnet(_ magnetURI: String, destinationDirectory: URL, startPaused: Bool) async throws -> TorrentTask {
         let validated: ValidatedMagnetLink
         do {
             validated = try TorrentValidator.validateMagnet(magnetURI)
@@ -145,7 +148,8 @@ public actor SubprocessTorrentEngine: TorrentEngine {
             magnetURI: validated.rawURI,
             taskID: taskID.uuidString,
             stagingDirectory: taskStaging.path,
-            destinationDirectory: destinationDirectory.path
+            destinationDirectory: destinationDirectory.path,
+            startPaused: startPaused
         )
         let response = try await sendRequest(request)
         guard let task = response.task else {
@@ -155,7 +159,7 @@ public actor SubprocessTorrentEngine: TorrentEngine {
         return task
     }
 
-    public func addTorrentFile(_ fileURL: URL, destinationDirectory: URL) async throws -> TorrentTask {
+    public func addTorrentFile(_ fileURL: URL, destinationDirectory: URL, startPaused: Bool) async throws -> TorrentTask {
         do {
             _ = try TorrentValidator.validateTorrentFile(at: fileURL)
         } catch let error as TorrentValidationError {
@@ -171,7 +175,8 @@ public actor SubprocessTorrentEngine: TorrentEngine {
             torrentFilePath: fileURL.path,
             taskID: taskID.uuidString,
             stagingDirectory: taskStaging.path,
-            destinationDirectory: destinationDirectory.path
+            destinationDirectory: destinationDirectory.path,
+            startPaused: startPaused
         )
         let response = try await sendRequest(request)
         guard let task = response.task else {

@@ -19,7 +19,7 @@ public actor MockTorrentEngine: TorrentEngine {
         continuation.finish()
     }
 
-    public func addMagnet(_ magnetURI: String, destinationDirectory: URL) async throws -> TorrentTask {
+    public func addMagnet(_ magnetURI: String, destinationDirectory: URL, startPaused: Bool) async throws -> TorrentTask {
         let validated: ValidatedMagnetLink
         do {
             validated = try TorrentValidator.validateMagnet(magnetURI)
@@ -43,7 +43,7 @@ public actor MockTorrentEngine: TorrentEngine {
             infoHash: validated.infoHash.hexString,
             name: displayName,
             source: .magnet(validated.rawURI),
-            state: .fetchingMetadata,
+            state: startPaused ? .paused : .fetchingMetadata,
             pieceProgress: .empty,
             totalBytes: validated.exactLength,
             stagingDirectory: taskStaging,
@@ -54,7 +54,7 @@ public actor MockTorrentEngine: TorrentEngine {
         return task
     }
 
-    public func addTorrentFile(_ fileURL: URL, destinationDirectory: URL) async throws -> TorrentTask {
+    public func addTorrentFile(_ fileURL: URL, destinationDirectory: URL, startPaused: Bool) async throws -> TorrentTask {
         let meta: ValidatedTorrentMetadata
         do {
             meta = try TorrentValidator.validateTorrentFile(at: fileURL)
@@ -71,7 +71,7 @@ public actor MockTorrentEngine: TorrentEngine {
             infoHash: nil,
             name: meta.name,
             source: .torrentFile(fileURL),
-            state: .downloading,
+            state: startPaused ? .paused : .downloading,
             pieceProgress: TorrentPieceProgress(totalPieces: meta.pieceCount, verifiedPieces: 0, pieceLength: meta.pieceLength),
             totalBytes: meta.totalLength,
             stagingDirectory: taskStaging,

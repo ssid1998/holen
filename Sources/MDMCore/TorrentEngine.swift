@@ -50,8 +50,8 @@ public enum TorrentStagingPaths {
 
 /// Zero-dependency core contract for an isolated BitTorrent engine backend (e.g., `libtorrent` helper process).
 public protocol TorrentEngine: Sendable {
-    func addMagnet(_ magnetURI: String, destinationDirectory: URL) async throws -> TorrentTask
-    func addTorrentFile(_ fileURL: URL, destinationDirectory: URL) async throws -> TorrentTask
+    func addMagnet(_ magnetURI: String, destinationDirectory: URL, startPaused: Bool) async throws -> TorrentTask
+    func addTorrentFile(_ fileURL: URL, destinationDirectory: URL, startPaused: Bool) async throws -> TorrentTask
     func pause(id: UUID) async throws
     func resume(id: UUID) async throws
     func remove(id: UUID, deleteData: Bool) async throws

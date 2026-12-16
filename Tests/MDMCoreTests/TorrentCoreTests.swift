@@ -254,7 +254,7 @@ final class TorrentCoreTests: XCTestCase {
 
         // Invalid magnet fails validation before touching the missing helper.
         do {
-            _ = try await engine.addMagnet("not-a-magnet", destinationDirectory: tempDir)
+            _ = try await engine.addMagnet("not-a-magnet", destinationDirectory: tempDir, startPaused: false)
             XCTFail("Expected validationFailed")
         } catch let error as TorrentEngineError {
             XCTAssertEqual(error, .validationFailed(.invalidMagnetScheme))
@@ -263,7 +263,7 @@ final class TorrentCoreTests: XCTestCase {
         // Valid magnet reports clean engineUnavailable error.
         let magnet = "magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))&dn=Demo.iso"
         do {
-            _ = try await engine.addMagnet(magnet, destinationDirectory: tempDir)
+            _ = try await engine.addMagnet(magnet, destinationDirectory: tempDir, startPaused: false)
             XCTFail("Expected engineUnavailable")
         } catch let error as TorrentEngineError {
             guard case .engineUnavailable(let message) = error else {
@@ -298,7 +298,7 @@ final class TorrentCoreTests: XCTestCase {
                     "infoHash": "a" * 40,
                     "name": "IPC-Ubuntu.iso",
                     "source": {"magnet": {"_0": req["magnetURI"]}},
-                    "state": "downloading",
+                    "state": "paused" if req.get("startPaused") else "downloading",
                     "pieceProgress": {"totalPieces": 8, "verifiedPieces": 2},
                     "totalBytes": 8000,
                     "downloadedBytes": 2000,
@@ -341,13 +341,21 @@ final class TorrentCoreTests: XCTestCase {
         defer { Task { await engine.stop() } }
 
         let magnet = "magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))&dn=IPC-Ubuntu.iso"
-        let added = try await engine.addMagnet(magnet, destinationDirectory: downloadsDir)
+        let added = try await engine.addMagnet(magnet, destinationDirectory: downloadsDir, startPaused: false)
         XCTAssertEqual(added.name, "IPC-Ubuntu.iso")
         XCTAssertEqual(added.state, .downloading)
         XCTAssertEqual(added.pieceProgress.verifiedPieces, 2)
 
         try await engine.pause(id: added.id)
         try await engine.resume(id: added.id)
+
+        // startPaused is forwarded to the helper and yields a paused task.
+        let pausedMagnet = "magnet:?xt=urn:btih:\(String(repeating: "b", count: 40))&dn=IPC-Paused.iso"
+        let pausedAdded = try await engine.addMagnet(pausedMagnet, destinationDirectory: downloadsDir, startPaused: true)
+        XCTAssertEqual(pausedAdded.state, .paused)
+        try await engine.resume(id: pausedAdded.id)
+        try await engine.remove(id: pausedAdded.id, deleteData: false)
+
         try await engine.remove(id: added.id, deleteData: false)
         await engine.stop()
     }
@@ -360,13 +368,13 @@ final class TorrentCoreTests: XCTestCase {
 
         let engine = MockTorrentEngine(stagingRoot: tempDir.appendingPathComponent("TorrentsStaging", isDirectory: true))
         let magnet = "magnet:?xt=urn:btih:\(String(repeating: "b", count: 40))&dn=MockPack.zip&xl=4096"
-        let task = try await engine.addMagnet(magnet, destinationDirectory: tempDir)
+        let task = try await engine.addMagnet(magnet, destinationDirectory: tempDir, startPaused: false)
         XCTAssertEqual(task.name, "MockPack.zip")
         XCTAssertEqual(task.state, .fetchingMetadata)
 
         // Duplicate info hash is rejected.
         do {
-            _ = try await engine.addMagnet(magnet, destinationDirectory: tempDir)
+            _ = try await engine.addMagnet(magnet, destinationDirectory: tempDir, startPaused: false)
             XCTFail("Expected duplicateInfoHash")
         } catch let error as TorrentEngineError {
             XCTAssertEqual(error, .duplicateInfoHash(String(repeating: "b", count: 40)))
@@ -384,6 +392,33 @@ final class TorrentCoreTests: XCTestCase {
         let remaining = await engine.currentTasks()
         XCTAssertTrue(remaining.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: task.stagingDirectory.path))
+    }
+
+    func testMockTorrentEngineTorrentFileCanStartPaused() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MockTorrentPaused-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let engine = MockTorrentEngine(stagingRoot: tempDir.appendingPathComponent("TorrentsStaging", isDirectory: true))
+        let fileURL = tempDir.appendingPathComponent("paused-release.torrent")
+        try makeSingleFileTorrent(
+            announce: "https://tracker.example.com/announce",
+            name: "paused.iso",
+            pieceLength: 16_384,
+            length: 32_768,
+            pieces: Data(repeating: 0x33, count: 40),
+            isPrivate: false
+        ).write(to: fileURL)
+
+        let task = try await engine.addTorrentFile(fileURL, destinationDirectory: tempDir, startPaused: true)
+        XCTAssertEqual(task.name, "paused.iso")
+        XCTAssertEqual(task.state, .paused)
+        XCTAssertEqual(task.pieceProgress.totalPieces, 2)
+
+        try await engine.resume(id: task.id)
+        let resumedTasks = await engine.currentTasks()
+        XCTAssertEqual(resumedTasks.first { $0.id == task.id }?.state, .downloading)
     }
 
     func testNamedFailureReasonsAndMissingHelperDiagnostics() async throws {

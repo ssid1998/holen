@@ -52,6 +52,10 @@ public final class OrganizerModel {
     /// the app can announce them like Holen-managed downloads instead of
     /// sorting silently. Argument is the sorted destination URL.
     @ObservationIgnored public var onAutoSorted: ((URL) -> Void)?
+    /// Fired whenever automatic watching starts or pauses, with the current
+    /// watched roots (`[]` when paused), so TorrentManager can mirror the
+    /// same folders for automatic `.torrent` pickup.
+    @ObservationIgnored public var onWatchedRootsChanged: (([URL]) -> Void)?
     public let supportDirectory: URL
     private let rulesURL: URL
     private let testRoot: URL?
@@ -307,6 +311,7 @@ public final class OrganizerModel {
             watcher.start()
         }
         isWatching = true
+        onWatchedRootsChanged?(roots)
         guard automaticTask == nil else { return }
         automaticTask = Task { [weak self, weak manager] in
             while !Task.isCancelled {
@@ -324,6 +329,7 @@ public final class OrganizerModel {
         automaticTask = nil
         watchedRootsKey = []
         isWatching = false
+        onWatchedRootsChanged?([])
     }
 
     private func scanAutomatically(manager: DownloadManager) async {

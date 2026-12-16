@@ -261,6 +261,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             organizer.watchDesktop = defaults.bool(forKey: OrganizerModel.watchDesktopKey)
             organizer.onboardingComplete = defaults.bool(forKey: OrganizerModel.onboardingKey)
             torrentManager.start()
+            organizer.onWatchedRootsChanged = { [torrentManager] roots in
+                torrentManager.setAutoImportRoots(roots)
+            }
             Task {
                 await organizer.configureAI(enabled: defaults.bool(forKey: OrganizerModel.aiSortingKey))
                 await organizer.recoverAndStart(manager: manager)

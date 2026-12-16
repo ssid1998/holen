@@ -254,6 +254,54 @@ final class TorrentStagingGuardTests: XCTestCase {
     }
 
     @MainActor
+    func testTorrentManagerAutoImportsNewTorrentFilesPausedAndBaselinesExisting() async throws {
+        let stagingRoot = support.appendingPathComponent("TorrentsStaging", isDirectory: true)
+        let engine = MockTorrentEngine(stagingRoot: stagingRoot)
+        let manager = TorrentManager(
+            engine: engine,
+            stagingRoot: stagingRoot,
+            defaultDestinationDirectory: downloads
+        )
+        manager.start()
+        defer { manager.stop() }
+
+        // A .torrent already sitting in Downloads when watching begins is
+        // baselined, not imported.
+        let existingURL = downloads.appendingPathComponent("existing.torrent")
+        try makeSingleFileTorrentData(name: "existing.iso").write(to: existingURL)
+        manager.setAutoImportRoots([downloads])
+        _ = await manager.importNewTorrentFiles()
+        XCTAssertTrue(manager.tasks.isEmpty)
+
+        // An incomplete/corrupt .torrent is ignored.
+        let partialURL = downloads.appendingPathComponent("partial.torrent")
+        try Data("d8:announce".utf8).write(to: partialURL)
+
+        // A newly finished .torrent is picked up automatically, paused.
+        let newURL = downloads.appendingPathComponent("new-release.torrent")
+        try makeSingleFileTorrentData(name: "new-release.iso").write(to: newURL)
+        _ = await manager.importNewTorrentFiles()
+        for _ in 0..<40 where manager.tasks.isEmpty {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(manager.tasks.count, 1)
+        XCTAssertEqual(manager.tasks.first?.name, "new-release.iso")
+        XCTAssertEqual(manager.tasks.first?.state, .paused)
+
+        // A second scan does not duplicate the import.
+        _ = await manager.importNewTorrentFiles()
+        XCTAssertEqual(manager.tasks.count, 1)
+
+        // The user can start it explicitly.
+        guard let taskID = manager.tasks.first?.id else { return XCTFail("Expected imported task") }
+        await manager.resume(id: taskID)
+        for _ in 0..<40 where manager.tasks.first?.state != .downloading {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(manager.tasks.first?.state, .downloading)
+    }
+
+    @MainActor
     func testTorrentManagerMapsMissingHelperAndHandoffFailureRetry() async throws {
         let stagingRoot = support.appendingPathComponent("TorrentsStaging", isDirectory: true)
         let missingEngine = SubprocessTorrentEngine(
@@ -282,7 +330,7 @@ final class TorrentStagingGuardTests: XCTestCase {
         let blockedDestination = root.appendingPathComponent("BlockedDestFile")
         try Data("not-a-directory".utf8).write(to: blockedDestination)
         let magnet = "magnet:?xt=urn:btih:\(String(repeating: "e", count: 40))&dn=Retry.iso"
-        let task = try await mockEngine.addMagnet(magnet, destinationDirectory: blockedDestination)
+        let task = try await mockEngine.addMagnet(magnet, destinationDirectory: blockedDestination, startPaused: false)
         try await mockEngine.simulateCompletion(id: task.id, payloadFileName: "Retry.iso", payloadData: Data("payload".utf8))
 
         for _ in 0..<20 where manager.tasks.first(where: { $0.id == task.id })?.state != .failed {
@@ -299,5 +347,17 @@ final class TorrentStagingGuardTests: XCTestCase {
         XCTAssertTrue(manager.handedOffTaskIDs.contains(task.id))
         XCTAssertEqual(manager.handedOffPaths[task.id]?.first?.lastPathComponent, "Retry.iso")
         XCTAssertTrue(FileManager.default.fileExists(atPath: blockedDestination.appendingPathComponent("Retry.iso").path))
+    }
+
+    private func makeSingleFileTorrentData(name: String) -> Data {
+        let announce = "https://tracker.example.com/announce"
+        var data = Data("d8:announce\(announce.utf8.count):\(announce)4:infod".utf8)
+        data.append(Data("6:lengthi32768e".utf8))
+        data.append(Data("4:name\(name.utf8.count):\(name)".utf8))
+        data.append(Data("12:piece lengthi16384e".utf8))
+        data.append(Data("6:pieces40:".utf8))
+        data.append(Data(repeating: 0x44, count: 40))
+        data.append(Data("ee".utf8))
+        return data
     }
 }

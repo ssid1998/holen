@@ -494,6 +494,7 @@ int main() {
         if (command == "add_magnet" || command == "add_torrent_file") {
             std::string staging = req.stringOr("stagingDirectory");
             std::string destination = req.stringOr("destinationDirectory");
+            bool startPaused = req.boolOr("startPaused", false);
             std::error_code fec;
             if (!staging.empty()) fs::create_directories(staging, fec);
 
@@ -533,7 +534,12 @@ int main() {
             }
 
             params.save_path = staging;
-            params.flags &= ~lt::torrent_flags::paused;
+            if (startPaused) {
+                params.flags |= lt::torrent_flags::paused;
+                params.flags &= ~lt::torrent_flags::auto_managed;
+            } else {
+                params.flags &= ~lt::torrent_flags::paused;
+            }
             Record rec;
             rec.id = taskID.empty() ? "task" : taskID;
             rec.sourceKind = sourceKind;
@@ -544,7 +550,7 @@ int main() {
             rec.infoHash = infoHash;
             rec.addedAt = std::time(nullptr);
             rec.handle = session.add_torrent(params);
-            if (rec.handle.is_valid()) rec.handle.resume();
+            if (!startPaused && rec.handle.is_valid()) rec.handle.resume();
             std::string snap = snapshotJson(rec);
             rec.lastSnapshot = snap;
             records.push_back(std::move(rec));
