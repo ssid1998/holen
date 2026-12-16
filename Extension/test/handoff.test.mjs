@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
 const BACKGROUND_PATH = process.env.STOW_BACKGROUND || new URL('../background.js', import.meta.url).pathname;
+const CONTENT_PATH = new URL('../content.js', import.meta.url).pathname;
 const backgroundSource = readFileSync(BACKGROUND_PATH, 'utf8');
+const contentSource = readFileSync(CONTENT_PATH, 'utf8');
 
 /**
  * Creates an isolated VM harness for Extension/background.js with mocked
@@ -13,17 +15,25 @@ const backgroundSource = readFileSync(BACKGROUND_PATH, 'utf8');
 function createExtensionHarness({
   initialStorage = { capture: true, authToken: 'test-token', mediaEnabled: false, sourceAppOverride: 'Auto' },
   userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+  userAgentData = undefined,
+  searchShim = false,
+  extensionURL = 'chrome-extension://mock-extension-id/',
   isBrave = false,
   cookies = [{ name: 'sid', value: 'abc123', domain: 'example.com', path: '/', secure: true }],
   storageGetError = null,
   cancelError = null,
   openPopupError = null,
   fetchHandler = null,
+  omitWebKitUnsupported = false,
+  contextRemoveAllSync = false,
 } = {}) {
   const localStore = new Map(Object.entries(initialStorage));
   const sessionStore = new Map();
+  const alarmListeners = [];
+  const createdAlarms = [];
   const listeners = {
     onInstalled: [],
+    onStartup: [],
     onMessage: [],
     onDeterminingFilename: [],
     contextMenuClicked: [],
@@ -32,6 +42,8 @@ function createExtensionHarness({
     tabRemoved: [],
   };
 
+  const contextMenuCreates = [];
+  const contextMenuCallbacks = [];
   const stowRequests = [];
   const browserDownloads = new Map(); // id -> { item, state: 'pending' | 'suggested' | 'cancelled' | 'erased' }
   const openPopupCalls = [];
@@ -41,8 +53,14 @@ function createExtensionHarness({
   const chrome = {
     runtime: {
       id: 'mock-extension-id',
+      getURL: (path = '') => `${extensionURL}${path}`,
       onInstalled: { addListener: fn => listeners.onInstalled.push(fn) },
+      onStartup: { addListener: fn => listeners.onStartup.push(fn) },
       onMessage: { addListener: fn => listeners.onMessage.push(fn) },
+    },
+    alarms: omitWebKitUnsupported ? undefined : {
+      create(name, info) { createdAlarms.push({ name, info }); },
+      onAlarm: { addListener: fn => alarmListeners.push(fn) },
     },
     storage: {
       local: {
@@ -65,7 +83,7 @@ function createExtensionHarness({
           for (const k of (Array.isArray(keys) ? keys : [keys])) localStore.delete(k);
         },
       },
-      session: {
+      session: omitWebKitUnsupported ? undefined : {
         async get(keys) {
           if (typeof keys === 'string') {
             return sessionStore.has(keys) ? { [keys]: sessionStore.get(keys) } : {};
@@ -85,11 +103,11 @@ function createExtensionHarness({
       },
     },
     contextMenus: {
-      async removeAll() {},
-      create() {},
+      removeAll: contextRemoveAllSync ? () => undefined : async () => {},
+      create(props, callback) { contextMenuCreates.push(props); if (callback) contextMenuCallbacks.push(callback); },
       onClicked: { addListener: fn => listeners.contextMenuClicked.push(fn) },
     },
-    downloads: {
+    downloads: omitWebKitUnsupported ? {} : {
       onDeterminingFilename: { addListener: fn => listeners.onDeterminingFilename.push(fn) },
       async cancel(id) {
         if (cancelError) throw cancelError;
@@ -120,7 +138,7 @@ function createExtensionHarness({
         if (openPopupError) throw openPopupError;
       },
     },
-    webRequest: {
+    webRequest: omitWebKitUnsupported ? undefined : {
       onHeadersReceived: { addListener: fn => listeners.webRequestHeaders.push(fn) },
     },
   };
@@ -146,8 +164,10 @@ function createExtensionHarness({
   const context = vm.createContext({
     chrome,
     fetch: defaultFetch,
+    __searchShim: searchShim,
     navigator: {
       userAgent,
+      userAgentData,
       brave: isBrave ? { isBrave: async () => true } : undefined,
     },
     URL,
@@ -163,6 +183,9 @@ function createExtensionHarness({
     String,
     Boolean,
     Number,
+    Date,
+    Math,
+    crypto: globalThis.crypto,
     setTimeout,
     clearTimeout,
   });
@@ -179,7 +202,7 @@ function createExtensionHarness({
 
     const suggest = () => {
       state.suggestCalls += 1;
-      state.state = 'suggested';
+      if (state.state === 'pending') state.state = 'suggested';
       settledResolve('suggested');
     };
 
@@ -215,17 +238,21 @@ function createExtensionHarness({
 
   return {
     localStore,
+    contextMenuCreates,
+    contextMenuCallbacks,
     stowRequests,
     browserDownloads,
     openPopupCalls,
     logs,
     listeners,
+    alarmListeners,
+    createdAlarms,
     triggerDownload,
     sendRuntimeMessage,
   };
 }
 
-test('Accepted handoff: forwards metadata, cancels and erases browser download without calling suggest', async () => {
+test('Accepted handoff: forwards metadata, cancels and erases browser download and completes filename decision', async () => {
   const h = createExtensionHarness();
   const state = await h.triggerDownload({
     id: 101,
@@ -236,7 +263,7 @@ test('Accepted handoff: forwards metadata, cancels and erases browser download w
     mime: 'application/zip',
   });
 
-  assert.equal(state.suggestCalls, 0, 'suggest() should not be called when Stow accepts');
+  assert.equal(state.suggestCalls, 1, 'suggest() must be called exactly once when Holen accepts');
   assert.equal(state.state, 'erased', 'Browser download should be cancelled and erased');
 
   const downloads = h.stowRequests.filter(r => r.path === '/v1/download');
@@ -444,6 +471,771 @@ test('Browser cancellation failure returns control to the browser', async () => 
   const h = createExtensionHarness({cancelError: new Error('Already completed')});
   const result = await h.triggerDownload({id: 1003, url: 'https://example.invalid/sample.txt'});
   assert.equal(result.suggestCalls, 1);
+});
+
+test('Search browser detection and sourceAppOverride work on handoff', async () => {
+  const hUA = createExtensionHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Search/1.0 Chrome/130.0.0.0 Safari/537.36',
+  });
+  await hUA.triggerDownload({ id: 1004, url: 'https://example.com/search.pdf', filename: 'search.pdf' });
+  const uaReq = hUA.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(uaReq.body.sourceApp, 'Search');
+
+  const hOverride = createExtensionHarness({
+    initialStorage: { capture: true, authToken: 'test-token', sourceAppOverride: 'Search' },
+  });
+  await hOverride.triggerDownload({ id: 1005, url: 'https://example.com/search2.pdf', filename: 'search2.pdf' });
+  const overrideReq = hOverride.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(overrideReq.body.sourceApp, 'Search');
+
+  // Search uses WebKit Safari UA with chrome-extension:// origin
+  const hWebKitSearch = createExtensionHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    extensionURL: 'chrome-extension://olpnlnlpgigifiifhfhncpdnndnpggkj/',
+  });
+  const clickRes = await hWebKitSearch.sendRuntimeMessage({
+    type: 'captureClick',
+    url: 'https://huggingface.co/mlx-community/Nanbeige4.3-3B-oQ8e/resolve/main/model.safetensors?download=true',
+    referrer: 'https://huggingface.co/mlx-community/Nanbeige4.3-3B-oQ8e/tree/main',
+    fileName: 'model.safetensors',
+  });
+  assert.equal(clickRes.ok, true);
+  assert.equal(clickRes.data.taken, true);
+  const clickReq = hWebKitSearch.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(clickReq.body.sourceApp, 'Search');
+  assert.equal(clickReq.body.fileName, 'model.safetensors');
+});
+
+test('content.js captures download link clicks in Search (WebKit) and falls back cleanly on rejection', async () => {
+  function runContentHarness({ userAgent, sendMessage }) {
+    const docListeners = new Map();
+    const sentMessages = [];
+    const fallbackClicks = [];
+    const documentElement = {};
+    const anchor = {
+      href: 'https://huggingface.co/mlx-community/Nanbeige4.3-3B-oQ8e/resolve/main/model.safetensors?download=true',
+      isConnected: true,
+      hasAttribute: name => name === 'download',
+      getAttribute: name => (name === 'download' ? '' : null),
+      closest: () => anchor,
+      click() {
+        const ev = {
+          button: 0,
+          defaultPrevented: false,
+          target: anchor,
+          preventDefault() { this.defaultPrevented = true; },
+        };
+        for (const fn of (docListeners.get('click') || [])) fn(ev);
+        if (!ev.defaultPrevented) fallbackClicks.push(anchor.href);
+      },
+    };
+    class Element {}
+    Object.setPrototypeOf(anchor, Element.prototype);
+
+    const context = vm.createContext({
+      Element,
+      URL,
+      location: { href: 'https://huggingface.co/mlx-community/Nanbeige4.3-3B-oQ8e/tree/main', assign() {} },
+      navigator: { userAgent },
+      document: {
+        documentElement,
+        addEventListener: (type, fn) => {
+          if (!docListeners.has(type)) docListeners.set(type, []);
+          docListeners.get(type).push(fn);
+        },
+        querySelectorAll: () => [],
+      },
+      addEventListener() {},
+      MutationObserver: class { observe() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      requestAnimationFrame: () => 0,
+      chrome: {
+        storage: {
+          local: { get: async () => ({ mediaEnabled: false, capture: true, authToken: 'tok' }) },
+          onChanged: { addListener() {} },
+        },
+        runtime: {
+          sendMessage: async msg => {
+            sentMessages.push(msg);
+            return sendMessage(msg);
+          },
+        },
+      },
+      Promise,
+      Set,
+      Map,
+      Object,
+      Boolean,
+      setTimeout,
+      clearTimeout,
+    });
+    vm.runInContext(contentSource, context, { filename: CONTENT_PATH });
+    return { docListeners, sentMessages, fallbackClicks, anchor };
+  }
+
+  // 1. Search (WebKit UA): prevents browser download and hands off via captureClick
+  const taken = runContentHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    sendMessage: async msg => (msg.type === 'captureClick' ? { ok: true, data: { taken: true } } : { ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  const evTaken = { button: 0, defaultPrevented: false, target: taken.anchor, preventDefault() { this.defaultPrevented = true; } };
+  for (const fn of (taken.docListeners.get('click') || [])) fn(evTaken);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(evTaken.defaultPrevented, true);
+  assert.equal(taken.sentMessages.some(m => m.type === 'captureClick' && m.fileName === 'model.safetensors'), true);
+  assert.equal(taken.fallbackClicks.length, 0);
+
+  // 2. Search fallback when Holen rejects: replays click without re-intercepting
+  const rejected = runContentHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    sendMessage: async msg => (msg.type === 'captureClick' ? { ok: false, code: 'api', error: 'Denied' } : { ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  const evRejected = { button: 0, defaultPrevented: false, target: rejected.anchor, preventDefault() { this.defaultPrevented = true; } };
+  for (const fn of (rejected.docListeners.get('click') || [])) fn(evRejected);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(rejected.fallbackClicks.length, 1);
+
+  // 3. Chrome UA: does not attach click interceptor (leaves downloads to onDeterminingFilename)
+  const chromeHarness = runContentHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+    sendMessage: async () => ({ ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(chromeHarness.docListeners.has('click'), false);
+
+  // 4. WebKit without Safari token (AppleWebKit only) still intercepts ?dl=1 and .whl links
+  const customWebKit = runContentHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+    sendMessage: async msg => (msg.type === 'captureClick' ? { ok: true, data: { taken: true } } : { ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  customWebKit.anchor.href = 'https://files.example.com/pkg/model-1.0-py3-none-any.whl?dl=1';
+  customWebKit.anchor.hasAttribute = () => false;
+  customWebKit.anchor.getAttribute = () => null;
+  const evWhl = { button: 0, defaultPrevented: false, target: customWebKit.anchor, preventDefault() { this.defaultPrevented = true; } };
+  for (const fn of (customWebKit.docListeners.get('click') || [])) fn(evWhl);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(evWhl.defaultPrevented, true);
+  assert.equal(customWebKit.sentMessages.some(m => m.type === 'captureClick' && m.fileName === 'model-1.0-py3-none-any.whl'), true);
+
+  // 5. JS widget with data-download-url but no anchor: captured when the URL is a file
+  const widgetHarness = runContentHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    sendMessage: async msg => (msg.type === 'captureClick' ? { ok: true, data: { taken: true } } : { ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  const widget = {
+    closest: () => null,
+    getAttribute: name => (name === 'data-download-url' ? 'https://cdn.example.com/vendor/app-arm64.dmg' : null),
+  };
+  const evWidget = { button: 0, defaultPrevented: false, target: widget, composedPath: () => [widget], preventDefault() { this.defaultPrevented = true; } };
+  for (const fn of (widgetHarness.docListeners.get('click') || [])) fn(evWidget);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(evWidget.defaultPrevented, true, 'data-URL widget file click prevented');
+  assert.equal(widgetHarness.sentMessages.some(m => m.type === 'captureClick' && m.url === 'https://cdn.example.com/vendor/app-arm64.dmg' && m.fileName === 'app-arm64.dmg'), true);
+
+  // 6. Widget carrying a page URL in data-url: left completely alone
+  const pageWidget = {
+    closest: () => null,
+    getAttribute: name => (name === 'data-url' ? 'https://example.com/pricing' : null),
+  };
+  const evPage = { button: 0, defaultPrevented: false, target: pageWidget, composedPath: () => [pageWidget], preventDefault() { this.defaultPrevented = true; } };
+  for (const fn of (widgetHarness.docListeners.get('click') || [])) fn(evPage);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(evPage.defaultPrevented, false, 'non-file data URL never hijacked');
+});
+
+test('captureProbe takes only Content-Disposition attachments and leaves inline files with the browser', async () => {
+  const probeHandler = disposition => async entry => {
+    if (entry.path === '/v1/ping') {
+      return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: false }; } };
+    }
+    if (entry.path === '/v1/download') {
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    }
+    return {
+      ok: true,
+      status: 206,
+      headers: { get: name => (name.toLowerCase() === 'content-disposition' ? disposition : null) },
+      body: { async cancel() {} },
+      async json() { return {}; },
+    };
+  };
+  const webKitSearch = {
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    extensionURL: 'chrome-extension://kkjpbbkiglbaioiocoocaffebdionlpm/',
+  };
+
+  // Attachment: probed, then handed to Holen like a captureClick download.
+  const hAttach = createExtensionHarness({
+    ...webKitSearch,
+    fetchHandler: probeHandler('attachment; filename="report.pdf"'),
+  });
+  const attachRes = await hAttach.sendRuntimeMessage({
+    type: 'captureProbe',
+    url: 'https://example.com/files/report.pdf',
+    referrer: 'https://example.com/files/',
+    fileName: 'report.pdf',
+  });
+  assert.equal(attachRes.ok, true);
+  assert.equal(attachRes.data.taken, true);
+  const attachReq = hAttach.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(attachReq.body.url, 'https://example.com/files/report.pdf');
+  assert.equal(attachReq.body.fileName, 'report.pdf');
+  assert.equal(attachReq.body.sourceApp, 'Search');
+  assert.equal(hAttach.stowRequests.some(r => r.path === '/files/report.pdf'), true, 'disposition probe fetched the file URL');
+
+  // Inline: browser keeps the download/view; Holen is never asked.
+  const hInline = createExtensionHarness({
+    ...webKitSearch,
+    fetchHandler: probeHandler('inline; filename="report.pdf"'),
+  });
+  const inlineRes = await hInline.sendRuntimeMessage({
+    type: 'captureProbe',
+    url: 'https://example.com/files/report.pdf',
+    referrer: 'https://example.com/files/',
+    fileName: 'report.pdf',
+  });
+  assert.equal(inlineRes.ok, true);
+  assert.equal(inlineRes.data.taken, false);
+  assert.equal(hInline.stowRequests.some(r => r.path === '/v1/download'), false);
+
+  // Probe failure (network error): fall back to the browser, never block it.
+  const hProbeFail = createExtensionHarness({
+    ...webKitSearch,
+    fetchHandler: async entry => {
+      if (entry.path === '/v1/ping') {
+        return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: false }; } };
+      }
+      throw new Error('network down');
+    },
+  });
+  const failRes = await hProbeFail.sendRuntimeMessage({
+    type: 'captureProbe',
+    url: 'https://example.com/files/report.pdf',
+    referrer: 'https://example.com/files/',
+    fileName: 'report.pdf',
+  });
+  assert.equal(failRes.ok, true);
+  assert.equal(failRes.data.taken, false);
+  assert.equal(hProbeFail.stowRequests.some(r => r.path === '/v1/download'), false);
+});
+
+test('content.js probes ambiguous file links in Search and replays inline clicks', async () => {
+  const safariUA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+  function runProbeContentHarness(sendMessage) {
+    const docListeners = new Map();
+    const sentMessages = [];
+    const fallbackClicks = [];
+    const documentElement = {};
+    const anchor = {
+      href: 'https://example.com/files/report.pdf',
+      isConnected: true,
+      hasAttribute: () => false,
+      getAttribute: () => null,
+      closest: () => anchor,
+      click() {
+        const ev = {
+          button: 0,
+          defaultPrevented: false,
+          target: anchor,
+          preventDefault() { this.defaultPrevented = true; },
+        };
+        for (const fn of (docListeners.get('click') || [])) fn(ev);
+        if (!ev.defaultPrevented) fallbackClicks.push(anchor.href);
+      },
+    };
+    class Element {}
+    Object.setPrototypeOf(anchor, Element.prototype);
+    const context = vm.createContext({
+      Element,
+      URL,
+      location: { href: 'https://example.com/files/', assign() {} },
+      navigator: { userAgent: safariUA },
+      document: {
+        documentElement,
+        addEventListener: (type, fn) => {
+          if (!docListeners.has(type)) docListeners.set(type, []);
+          docListeners.get(type).push(fn);
+        },
+        querySelectorAll: () => [],
+      },
+      addEventListener() {},
+      MutationObserver: class { observe() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      requestAnimationFrame: () => 0,
+      chrome: {
+        storage: {
+          local: { get: async () => ({ mediaEnabled: false, capture: true, authToken: 'tok' }) },
+          onChanged: { addListener() {} },
+        },
+        runtime: {
+          sendMessage: async msg => {
+            sentMessages.push(msg);
+            return sendMessage(msg);
+          },
+        },
+      },
+      Promise,
+      Set,
+      Map,
+      Object,
+      Boolean,
+      setTimeout,
+      clearTimeout,
+    });
+    vm.runInContext(contentSource, context, { filename: CONTENT_PATH });
+    return { docListeners, sentMessages, fallbackClicks, anchor };
+  }
+  async function clickAnchor(harness) {
+    await new Promise(r => setTimeout(r, 10));
+    const ev = { button: 0, defaultPrevented: false, target: harness.anchor, preventDefault() { this.defaultPrevented = true; } };
+    for (const fn of (harness.docListeners.get('click') || [])) fn(ev);
+    await new Promise(r => setTimeout(r, 10));
+    return ev;
+  }
+
+  // PDF link (no download hint): probed, taken by Holen, click not replayed.
+  const takenProbe = runProbeContentHarness(async msg =>
+    (msg.type === 'captureProbe' ? { ok: true, data: { taken: true } } : { ok: true, data: { mediaEnabled: false } }));
+  const evTaken = await clickAnchor(takenProbe);
+  assert.equal(evTaken.defaultPrevented, true);
+  assert.equal(takenProbe.sentMessages.some(m => m.type === 'captureProbe' && m.fileName === 'report.pdf'), true);
+  assert.equal(takenProbe.sentMessages.some(m => m.type === 'captureClick'), false);
+  assert.equal(takenProbe.fallbackClicks.length, 0);
+
+  // Inline verdict: click replayed so the browser can view the file.
+  const inlineProbe = runProbeContentHarness(async msg =>
+    (msg.type === 'captureProbe' ? { ok: true, data: { taken: false } } : { ok: true, data: { mediaEnabled: false } }));
+  const evInline = await clickAnchor(inlineProbe);
+  assert.equal(evInline.defaultPrevented, true);
+  assert.equal(inlineProbe.fallbackClicks.length, 1);
+
+  // Ordinary page link: never probed, never prevented.
+  const pageHarness = runProbeContentHarness(async () => ({ ok: true, data: { taken: true } }));
+  pageHarness.anchor.href = 'https://example.com/about/team';
+  const evPage = await clickAnchor(pageHarness);
+  assert.equal(evPage.defaultPrevented, false);
+  assert.equal(pageHarness.sentMessages.some(m => m.type === 'captureProbe'), false);
+  assert.equal(pageHarness.fallbackClicks.length, 0);
+});
+
+test('content.js shows a Holen context menu for download links and images in Search (WebKit)', async () => {
+  class FakeElement {
+    constructor(tag = 'div') {
+      this.tagName = String(tag).toUpperCase();
+      this.style = { setProperty() {} };
+      this.dataset = {};
+      this.children = [];
+      this._attrs = {};
+      this._listeners = {};
+      const classes = new Set();
+      this.classList = {
+        add: c => classes.add(c),
+        remove: c => classes.delete(c),
+        toggle: (c, force) => (force ? classes.add(c) : classes.delete(c)),
+        contains: c => classes.has(c),
+      };
+    }
+    setAttribute(k, v) { this._attrs[k] = String(v); }
+    getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; }
+    appendChild(kid) { this.children.push(kid); kid.parentNode = this; return kid; }
+    append(...kids) { kids.forEach(k => this.appendChild(k)); }
+    remove() { this.removed = true; }
+    addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
+    attachShadow() { this.shadowRoot = new FakeElement('shadow-root'); return this.shadowRoot; }
+    querySelectorAll() { return []; }
+    closest() { return null; }
+  }
+
+  function runContextHarness({ userAgent, sendMessage, getComputedStyle, contextMenuReady = false }) {
+    const docListeners = new Map();
+    const sentMessages = [];
+    const fallbackClicks = [];
+    const openedUrls = [];
+    const copiedTexts = [];
+    const documentElement = new FakeElement('html');
+    const body = new FakeElement('body');
+    const anchor = {
+      href: 'https://example.com/files/archive.zip',
+      isConnected: true,
+      hasAttribute: () => false,
+      getAttribute: () => null,
+      closest: () => anchor,
+      click() {
+        const ev = {
+          button: 0,
+          defaultPrevented: false,
+          target: anchor,
+          preventDefault() { this.defaultPrevented = true; },
+        };
+        for (const fn of (docListeners.get('click') || [])) fn(ev);
+        if (!ev.defaultPrevented) fallbackClicks.push(anchor.href);
+      },
+    };
+    class Element {}
+    Object.setPrototypeOf(anchor, Element.prototype);
+    const image = {
+      currentSrc: 'https://cdn.example.com/assets/photo%20cat.png?w=800',
+      src: 'https://cdn.example.com/assets/photo%20cat.png?w=800',
+      closest: sel => (sel === 'img' ? image : null),
+    };
+    Object.setPrototypeOf(image, Element.prototype);
+
+    const context = vm.createContext({
+      Element,
+      getComputedStyle,
+      URL,
+      innerWidth: 1024,
+      innerHeight: 768,
+      location: { href: 'https://example.com/files/', assign() {} },
+      navigator: {
+        userAgent,
+        clipboard: { writeText: async text => { copiedTexts.push(text); } },
+      },
+      window: { open: url => openedUrls.push(url) },
+      document: {
+        documentElement,
+        body,
+        createElement: tag => new FakeElement(tag),
+        addEventListener: (type, fn) => {
+          if (!docListeners.has(type)) docListeners.set(type, []);
+          docListeners.get(type).push(fn);
+        },
+        querySelectorAll: () => [],
+      },
+      addEventListener() {},
+      MutationObserver: class { observe() {} },
+      ResizeObserver: class { observe() {} disconnect() {} },
+      requestAnimationFrame: () => 0,
+      chrome: {
+        storage: {
+          local: { get: async () => ({ mediaEnabled: false, capture: true, authToken: 'tok', contextMenuReady }) },
+          onChanged: { addListener() {} },
+        },
+        runtime: {
+          sendMessage: async msg => {
+            sentMessages.push(msg);
+            return sendMessage(msg);
+          },
+        },
+      },
+      Promise,
+      Set,
+      Map,
+      Object,
+      Boolean,
+      setTimeout,
+      clearTimeout,
+    });
+    vm.runInContext(contentSource, context, { filename: CONTENT_PATH });
+    return { docListeners, sentMessages, fallbackClicks, openedUrls, copiedTexts, anchor, image, documentElement };
+  }
+
+  function contextMenuEvent(target, path) {
+    return {
+      target,
+      clientX: 40,
+      clientY: 60,
+      defaultPrevented: false,
+      stopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.stopped = true; },
+      composedPath() { return path || [target]; },
+    };
+  }
+  function fireContextMenu(harness, target, path) {
+    const ev = contextMenuEvent(target, path);
+    for (const fn of (harness.docListeners.get('contextmenu') || [])) fn(ev);
+    return ev;
+  }
+  function menuButtons(harness) {
+    const host = harness.documentElement.children[harness.documentElement.children.length - 1];
+    const menu = host.shadowRoot.children.find(c => c._attrs.role === 'menu');
+    return menu.children.filter(c => c.tagName === 'BUTTON');
+  }
+  function clickButton(button) {
+    for (const fn of (button._listeners.click || [])) fn({});
+  }
+
+  const safariUA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+  const harness = runContextHarness({
+    userAgent: safariUA,
+    sendMessage: async msg => (msg.type === 'captureClick' ? { ok: true, data: { taken: true } } : { ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+
+  // Download link: native menu replaced, first item sends the file to Holen.
+  const evLink = fireContextMenu(harness, harness.anchor);
+  assert.equal(evLink.defaultPrevented, true);
+  let buttons = menuButtons(harness);
+  assert.deepEqual(buttons.map(b => b.textContent), ['Download with Holen', 'Save with Browser…', 'Open Link in New Tab', 'Copy Link Address']);
+  clickButton(buttons[0]);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(harness.sentMessages.some(m => m.type === 'captureClick' && m.url === 'https://example.com/files/archive.zip' && m.fileName === 'archive.zip'), true);
+  assert.equal(harness.fallbackClicks.length, 0);
+
+  // "Save with Browser…" replays the native anchor download.
+  fireContextMenu(harness, harness.anchor);
+  buttons = menuButtons(harness);
+  clickButton(buttons[1]);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(harness.fallbackClicks.length, 1);
+
+  // Image: Holen item downloads the image itself.
+  const evImg = fireContextMenu(harness, harness.image);
+  assert.equal(evImg.defaultPrevented, true);
+  buttons = menuButtons(harness);
+  assert.deepEqual(buttons.map(b => b.textContent), ['Download with Holen', 'Save with Browser…', 'Open Image in New Window', 'Copy Image Address']);
+  clickButton(buttons[0]);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(harness.sentMessages.some(m => m.type === 'captureClick' && m.url === 'https://cdn.example.com/assets/photo%20cat.png?w=800' && m.fileName === 'photo cat.png'), true);
+
+  // Shadow-root image: event.target is retargeted to the host, so
+  // closest('img') from the target misses; the composed path still
+  // carries the real <img> and the Holen menu must win.
+  const shadowImg = { tagName: 'IMG', currentSrc: 'https://cdn.example.com/shadow/deep.png', src: 'https://cdn.example.com/shadow/deep.png' };
+  const shadowHost = { tagName: 'DIV', closest: () => null };
+  const evShadow = fireContextMenu(harness, shadowHost, [shadowImg, shadowHost]);
+  assert.equal(evShadow.defaultPrevented, true);
+  buttons = menuButtons(harness);
+  assert.deepEqual(buttons.map(b => b.textContent), ['Download with Holen', 'Save with Browser…', 'Open Image in New Window', 'Copy Image Address']);
+  clickButton(buttons[0]);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(harness.sentMessages.some(m => m.type === 'captureClick' && m.url === 'https://cdn.example.com/shadow/deep.png' && m.fileName === 'deep.png'), true);
+
+  // SVG <image>: no <img> element at all; the address lives on the SVG element.
+  const svgImage = {
+    tagName: 'image',
+    href: { baseVal: '' },
+    getAttribute: name => (name === 'href' ? 'https://cdn.example.com/vector/icon.svg' : null),
+    closest: sel => (sel === 'image' ? svgImage : null),
+  };
+  const evSvg = fireContextMenu(harness, svgImage, [svgImage]);
+  assert.equal(evSvg.defaultPrevented, true);
+  buttons = menuButtons(harness);
+  assert.deepEqual(buttons.map(b => b.textContent), ['Download with Holen', 'Save with Browser…', 'Open Image in New Window', 'Copy Image Address']);
+  clickButton(buttons[0]);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(harness.sentMessages.some(m => m.type === 'captureClick' && m.url === 'https://cdn.example.com/vector/icon.svg' && m.fileName === 'icon.svg'), true);
+
+  // Ordinary page link: native menu untouched.
+  harness.anchor.href = 'https://example.com/about/team';
+  const evPage = fireContextMenu(harness, harness.anchor);
+  assert.equal(evPage.defaultPrevented, false);
+
+  // CSS background image: no <img> and no link; the computed style
+  // carries the picture URL Search's native menu would download.
+  const bgHarness = runContextHarness({
+    userAgent: safariUA,
+    sendMessage: async msg => (msg.type === 'captureClick' ? { ok: true, data: { taken: true } } : { ok: true, data: { mediaEnabled: false } }),
+    getComputedStyle: () => ({ backgroundImage: 'url("https://cdn.example.com/bg/hero.jpg")' }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  const bgTarget = { tagName: 'DIV', closest: () => null };
+  const evBg = fireContextMenu(bgHarness, bgTarget, [bgTarget]);
+  assert.equal(evBg.defaultPrevented, true);
+  const bgButtons = menuButtons(bgHarness);
+  assert.deepEqual(bgButtons.map(b => b.textContent), ['Download with Holen', 'Save with Browser…', 'Open Image in New Window', 'Copy Image Address']);
+  clickButton(bgButtons[0]);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(bgHarness.sentMessages.some(m => m.type === 'captureClick' && m.url === 'https://cdn.example.com/bg/hero.jpg' && m.fileName === 'hero.jpg'), true);
+
+  // Chrome UA: no page-level context menu takeover (downloads hook covers it).
+  const chromeHarness = runContextHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+    sendMessage: async () => ({ ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(chromeHarness.docListeners.has('contextmenu'), false);
+
+  // Native item registered: the browser's own menu (which now carries
+  // "Download with Holen" from the background worker) is kept untouched
+  // for both images and download links — no replacement menu.
+  const nativeHarness = runContextHarness({
+    userAgent: safariUA,
+    contextMenuReady: true,
+    sendMessage: async () => ({ ok: true, data: { mediaEnabled: false } }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  const nativeChildren = nativeHarness.documentElement.children.length;
+  const evNativeImg = fireContextMenu(nativeHarness, nativeHarness.image);
+  assert.equal(evNativeImg.defaultPrevented, false, 'native menu kept for images when background item is registered');
+  const evNativeLink = fireContextMenu(nativeHarness, nativeHarness.anchor);
+  assert.equal(evNativeLink.defaultPrevented, false, 'native menu kept for download links when background item is registered');
+  assert.equal(nativeHarness.documentElement.children.length, nativeChildren, 'no custom menu shown');
+});
+
+test('Safari/WebKit background loads cleanly when Chrome-only APIs are omitted and tags safari-web-extension:// as Safari', async () => {
+  const hSafari = createExtensionHarness({
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    extensionURL: 'safari-web-extension://com.siddhanth.stow.extension/',
+    omitWebKitUnsupported: true,
+  });
+
+  const sniffed = await hSafari.sendRuntimeMessage({ type: 'sniffed' });
+  assert.equal(sniffed.ok, true);
+  assert.deepEqual(Array.from(sniffed.data), []);
+
+  const res = await hSafari.sendRuntimeMessage({
+    type: 'captureClick',
+    url: 'https://example.com/release.dmg',
+    referrer: 'https://example.com/',
+    fileName: 'release.dmg',
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.data.taken, true);
+  const req = hSafari.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(req.body.sourceApp, 'Safari');
+});
+
+test('Extension sends automatic browserName/instanceID on pair & ping (ignoring sourceAppOverride), supports heartbeat, and clears revoked token on 401', async () => {
+  let rejectNextPing = false;
+  const h = createExtensionHarness({
+    initialStorage: { capture: true, authToken: '', sourceAppOverride: 'Arc' },
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    fetchHandler: async entry => {
+      if (entry.path === '/v1/pair') {
+        return { ok: true, status: 200, async json() { return { token: 'tok-123', mediaEnabled: false }; } };
+      }
+      if (entry.path === '/v1/ping') {
+        if (rejectNextPing) return { ok: false, status: 401, async json() { return { error: 'Unauthorized' }; } };
+        return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: false }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    },
+  });
+
+  const pairRes = await h.sendRuntimeMessage({ type: 'pair', pairingCode: 'ABCD1234' });
+  assert.equal(pairRes.ok, true);
+  const pairReq = h.stowRequests.find(r => r.path === '/v1/pair');
+  assert.equal(pairReq.body.browserName, 'Chrome', 'detectBrowserIdentity must ignore sourceAppOverride');
+  assert.ok(pairReq.body.instanceID && pairReq.body.instanceID.length >= 8);
+  assert.equal(pairReq.headers['X-Stow-Browser'], 'Chrome');
+  assert.equal(pairReq.headers['X-Stow-Instance'], pairReq.body.instanceID);
+  assert.equal(h.localStore.get('instanceID'), pairReq.body.instanceID);
+
+  // Heartbeat alarm triggers ping with same stable instanceID
+  assert.equal(h.createdAlarms.some(a => a.name === 'stow-heartbeat'), true);
+  await h.alarmListeners[0]({ name: 'stow-heartbeat' });
+  const pingReq = h.stowRequests.find(r => r.path === '/v1/ping');
+  assert.equal(pingReq.headers['X-Stow-Browser'], 'Chrome');
+  assert.equal(pingReq.headers['X-Stow-Instance'], pairReq.body.instanceID);
+
+  // Revocation (401) clears stale authToken
+  rejectNextPing = true;
+  const revokedRes = await h.sendRuntimeMessage({ type: 'ping' });
+  assert.equal(revokedRes.ok, false);
+  assert.equal(revokedRes.code, 'unpaired');
+  assert.equal(h.localStore.has('authToken'), false);
+});
+
+test('Manifest defines bare arrow icons and action default_icon for all browsers without background rectangle SVG', () => {
+  const manifestPath = new URL('../manifest.json', import.meta.url);
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const sizes = ['16', '32', '48', '128'];
+  assert.deepEqual(Object.keys(manifest.icons), sizes);
+  assert.deepEqual(Object.keys(manifest.action.default_icon), sizes);
+
+  for (const size of sizes) {
+    assert.equal(manifest.icons[size], `icons/${size}.png`);
+    assert.equal(manifest.action.default_icon[size], `icons/${size}.png`);
+    const pngPath = new URL(`../${manifest.icons[size]}`, import.meta.url);
+    assert.equal(existsSync(pngPath), true, `Missing ${manifest.icons[size]}`);
+    const bytes = readFileSync(pngPath);
+    assert.deepEqual(Array.from(bytes.subarray(0, 4)), [0x89, 0x50, 0x4e, 0x47], `${manifest.icons[size]} must be a PNG`);
+    assert.ok(statSync(pngPath).size > 100);
+  }
+
+  const arrowSvg = readFileSync(new URL('../icons/holen-arrow-amber.svg', import.meta.url), 'utf8');
+  assert.equal(arrowSvg.includes('<rect'), false, 'Bare arrow SVG must not draw a surrounding rectangle');
+  assert.equal(existsSync(new URL('../icons/holen-logo-amber.svg', import.meta.url)), false);
+});
+
+test('Search browser is detected as Search even when search-shim spoofs Chrome UA and userAgentData', async () => {
+  const h = createExtensionHarness({
+    searchShim: true,
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36',
+    userAgentData: { brands: [{ brand: 'Chromium', version: '156' }, { brand: 'Google Chrome', version: '156' }] },
+    extensionURL: 'chrome-extension://olpnlnlpgigifiifhfhncpdnndnpggkj/',
+  });
+
+  const pingRes = await h.sendRuntimeMessage({ type: 'ping' });
+  assert.equal(pingRes.ok, true);
+  const pingReq = h.stowRequests.find(r => r.path === '/v1/ping');
+  assert.equal(pingReq.headers['X-Stow-Browser'], 'Search');
+
+  const dlState = await h.triggerDownload({
+    id: 701,
+    url: 'https://example.com/archive.zip',
+    filename: 'archive.zip',
+  });
+  assert.equal(dlState.state, 'erased');
+  const dlReq = h.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(dlReq.headers['X-Stow-Browser'], 'Search');
+  assert.equal(dlReq.body.sourceApp, 'Search');
+});
+
+test('Context menu items are created at startup (no onInstalled needed): separate link/image items in Chromium (C-06)', async () => {
+  const h = createExtensionHarness();
+  assert.equal(h.contextMenuCreates.length, 2, 'Chromium registers separate link and image items (combined item hid on images in Chrome 159)');
+  assert.equal(h.contextMenuCallbacks.length, 2, 'create callbacks passed so duplicate-ID lastError is silenced on worker wake');
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(h.localStore.get('contextMenuReady'), true, 'content script told the native item is registered');
+  const byId = Object.fromEntries(h.contextMenuCreates.map(item => [item.id, item]));
+  assert.equal(byId['stow-download-file-link'].title, 'Download with Holen');
+  assert.deepEqual(Array.from(byId['stow-download-file-link'].contexts), ['link']);
+  assert.deepEqual(Array.from(byId['stow-download-file-link'].targetUrlPatterns), ['http://*/*', 'https://*/*']);
+  assert.equal(byId['stow-download-file-image'].title, 'Download with Holen');
+  assert.deepEqual(Array.from(byId['stow-download-file-image'].contexts), ['image']);
+  assert.deepEqual(Array.from(byId['stow-download-file-image'].targetUrlPatterns), ['http://*/*', 'https://*/*']);
+});
+
+test('Search keeps the single combined context menu item (live-confirmed native menu path)', async () => {
+  const h = createExtensionHarness({ searchShim: true });
+  assert.equal(h.contextMenuCreates.length, 1, 'Search registers exactly one combined item');
+  const item = h.contextMenuCreates[0];
+  assert.equal(item.id, 'stow-download-file');
+  assert.equal(item.title, 'Download with Holen');
+  assert.deepEqual(Array.from(item.contexts), ['link', 'image']);
+});
+
+test('WebKit-style sync removeAll (returns undefined) does not abort menu creation on install', async () => {
+  const h = createExtensionHarness({ contextRemoveAllSync: true });
+  const before = h.contextMenuCreates.length;
+  await h.listeners.onInstalled[0]();
+  assert.equal(h.contextMenuCreates.length, before + 2, 'creation still attempted after sync removeAll (link + image items)');
+});
+
+test('Context menu image click downloads the image URL (srcUrl wins over linkUrl) with its file name', async () => {
+  const h = createExtensionHarness();
+  await h.listeners.contextMenuClicked[0](
+    {
+      menuItemId: 'stow-download-file-image',
+      mediaType: 'image',
+      srcUrl: 'https://example.com/assets/holen%20pic.png?width=800',
+      linkUrl: 'https://example.com/gallery/page',
+      pageUrl: 'https://example.com/gallery/',
+    },
+    { url: 'https://example.com/gallery/' },
+  );
+  const reqs = h.stowRequests.filter(r => r.path === '/v1/download');
+  assert.equal(reqs.length, 1);
+  assert.equal(reqs[0].body.url, 'https://example.com/assets/holen%20pic.png?width=800');
+  assert.equal(reqs[0].body.fileName, 'holen pic.png');
+  assert.equal(reqs[0].body.referrer, 'https://example.com/gallery/');
+
+  // Plain link click (no mediaType): linkUrl is used, as before.
+  const hLink = createExtensionHarness();
+  await hLink.listeners.contextMenuClicked[0](
+    { menuItemId: 'stow-download-file-link', linkUrl: 'https://example.com/files/report.pdf', pageUrl: 'https://example.com/' },
+    { url: 'https://example.com/' },
+  );
+  const linkReq = hLink.stowRequests.find(r => r.path === '/v1/download');
+  assert.equal(linkReq.body.url, 'https://example.com/files/report.pdf');
+  assert.equal(linkReq.body.fileName, 'report.pdf');
 });
 
 if (process.env.STOW_TEST_PORT) {

@@ -43,6 +43,16 @@ public struct Part: Codable, Equatable, Sendable {
         guard let totalBytes else { return false }
         return receivedBytes >= totalBytes && segments.allSatisfy(\.isDone)
     }
+
+    /// Headers that carry session credentials. They are needed while a
+    /// download is active, paused, or failed (resume/retry), but must
+    /// never persist on disk after completion. Referer/User-Agent are
+    /// kept: they are metadata, not secrets.
+    public static let sensitiveHeaderNames: Set<String> = ["cookie", "authorization", "proxy-authorization"]
+
+    public mutating func stripSensitiveHeaders() {
+        headers = headers.filter { !Self.sensitiveHeaderNames.contains($0.key.lowercased()) }
+    }
 }
 
 public enum Source: Codable, Equatable, Sendable {
@@ -115,6 +125,15 @@ public struct Download: Codable, Identifiable, Equatable, Sendable {
         self.addedAt = Date()
         self.sourceApp = sourceApp
         self.tag = tag
+    }
+
+    /// Drops credential-carrying headers (Cookie/Authorization) from every
+    /// part. Call on completion and when scrubbing legacy records on load;
+    /// never call while a download may still resume or retry.
+    public mutating func stripSensitiveHeaders() {
+        for i in parts.indices {
+            parts[i].stripSensitiveHeaders()
+        }
     }
 
     public var destination: URL { directory.appendingPathComponent(fileName) }

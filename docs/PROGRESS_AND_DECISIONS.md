@@ -11,7 +11,7 @@ Snapshot: 12 December 2026. This is a local development record, not a release ce
 | S2 | `5a7a4fd` adds deterministic Layer 1 classification, source metadata, sweep planning and recent-link pruning, alongside download-core fixes. | Committed locally; review findings remain open. |
 | S3 | `b7411a9` adds bridge authentication and pairing, `StowCLI`, and the Stow Chromium MV3 extension. | Committed locally; later authentication and extension changes are in progress. Live browser acceptance remains open. |
 | S4 | The current implementation adds or changes the organizer interface, theme, app branding, settings, preview/Undo, isolated beta packaging, Dock manager and tests. UI and safety work continue. | Incomplete; checkpointed locally. |
-| S5 | Layer 2 classifier and Apple, Ollama and BYOK integration code exist in the current implementation. AI suggestions are review-only in the current planner. | In progress; real-world accuracy and integration need further validation. |
+| S5 | First-run setup protects existing files and enables automatic AI sorting for new arrivals with Apple Intelligence if enabled and available. Otherwise, offline rules apply. | In progress; real-world accuracy and integration need further validation. |
 
 Before the Holen checkpoint, `main` was six commits ahead of the locally stored `origin/main` reference, with additional changes in the working tree. This comparison was not a fresh remote check. Internal target names, bundle ID, CLI, support folders and protocol identifiers still use `Stow`/`stow` pending a later migration.
 
@@ -34,7 +34,7 @@ Other review findings: restore from a symlinked watched root and detect a recrea
 - **Inspector mockup:** a full-width segmented bar with centered stats was explored in the shared design preview. The shared plan lists implementation as next work; the mockup should not be represented as already shipped or as a final design approval.
 - **Organizer baseline:** preview existing clutter, leave existing user-created subfolders alone unless specifically approved, skip active/incomplete downloads, allow Undo, and use deterministic offline Layer 1 by default. The plan records browser-evidence cooldown of 5 seconds and unevidenced script/agent cooldown of 120 seconds as working assumptions, subject to acceptance testing.
 - **Dock:** a native Recent Downloads stack is the intended direction, conditional on the DS-01 live drag-and-drop gate and clean restoration; use the app's Recent Popover as fallback if needed. No live Dock preference testing is authorized by this documentation task.
-- **AI:** opt-in on-device Foundation Models is the preferred first route; local Ollama or explicitly selected BYOK are alternatives. Never silently send data to a cloud fallback. Synthetic evaluations in the shared plan are exploratory, not proof of real-world accuracy.
+- Apple is the only AI sorter. See [sorting and file safety](../README.md) for user behavior.
 - **Distribution:** direct signed and notarized distribution and commercial launch are future work. Pricing, payment provider, updater and launch assets need final confirmation and implementation.
 
 ## Latest beta and verification record

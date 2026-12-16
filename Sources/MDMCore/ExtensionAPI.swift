@@ -93,7 +93,11 @@ public enum ExtensionAPI {
         var version = "1.0"
         var mediaEnabled: Bool
     }
-    struct PairRequest: Decodable { var pairingCode: String }
+    struct PairRequest: Decodable {
+        var pairingCode: String
+        var browserName: String?
+        var instanceID: String?
+    }
     struct PairResponse: Encodable { var token: String; var mediaEnabled: Bool }
     struct ProbeRequest: Decodable { var pageURL: URL; var cookies: [BrowserCookie]?; var referer: String? }
     struct ProbeResponse: Encodable { var title: String; var options: [MediaOption] }
@@ -142,7 +146,7 @@ public enum ExtensionAPI {
         defer { session.finishTasksAndInvalidate() }
         // bytes(for:) returns once headers arrive, so a server that ignores Range is not read to the end.
         guard let (bytes, response) = try? await session.bytes(for: request), let http = response as? HTTPURLResponse else {
-            return "Stow could not reach this URL"
+            return "Holen could not reach this URL"
         }
         bytes.task.cancel()
         guard (200..<300).contains(http.statusCode) else { return "Server returned HTTP \(http.statusCode)" }
@@ -199,7 +203,14 @@ public enum ExtensionAPI {
                         return .error("Pairing is not configured", status: 503)
                     }
                     let body = try JSONDecoder().decode(PairRequest.self, from: request.body)
-                    guard let token = authStore.exchangePairingCode(body.pairingCode) else {
+                    let browserName = body.browserName ?? request.headers["x-stow-browser"]
+                    let instanceID = body.instanceID ?? request.headers["x-stow-instance"]
+                    guard let token = authStore.exchangePairingCode(
+                        body.pairingCode,
+                        origin: request.headers["origin"],
+                        browserName: browserName,
+                        instanceID: instanceID
+                    ) else {
                         return .error("Invalid or expired pairing code", status: 403)
                     }
                     return .json(PairResponse(token: token, mediaEnabled: mediaEnabled()))

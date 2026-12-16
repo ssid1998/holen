@@ -1,0 +1,398 @@
+import AppKit
+import MDMCore
+import Observation
+import StowOrganizer
+
+/// A main-window action requested from elsewhere (menu-bar popover, Settings)
+/// before the main window has mounted. Consumed deterministically by
+/// `MainView` on appear/change instead of a timed notification delay.
+public enum PendingMainAction: Equatable, Sendable {
+    case showTidy
+    case showOnboarding
+}
+
+@MainActor @Observable
+public final class OrganizerModel {
+    public nonisolated static let watchDesktopKey = "watchDesktopFolder"
+    public nonisolated static let onboardingKey = "hasCompletedOnboarding"
+    public nonisolated static let aiSortingKey = "aiSortingEnabled"
+
+    public let planner: SweepPlanner
+    public let mover: ExclusiveMover
+    public let journal: UndoJournal
+    public let recent: RecentDownloadsHardlinkStore
+    public let dock: DockStackManager
+    public var plan: SweepPlan?
+    public var busy = false
+    public var message: String?
+    public func dismissMessage() {
+        message = nil
+        showRestoreAction = false
+    }
+    /// Set by MenuBarPopover/Settings before `openWindow(id: "main")`; the
+    /// latest request wins if several are made before MainView mounts.
+    public var pendingMainAction: PendingMainAction?
+    public func requestMainAction(_ action: PendingMainAction) {
+        pendingMainAction = action
+    }
+    @discardableResult
+    public func consumePendingMainAction() -> PendingMainAction? {
+        defer { pendingMainAction = nil }
+        return pendingMainAction
+    }
+    public private(set) var showRestoreAction = false
+    public var history: [UndoJournalEntry] = []
+    public var recoveryIssues: [RecoveryIssue] = []
+    public var rules: [ClassificationRule] = []
+    public var watchDesktop = false
+    public var onboardingComplete = false
+    public var isWatching = false
+    /// Fired for each file the watcher sorts automatically — downloads that
+    /// bypassed Holen's capture (e.g. JS-triggered browser downloads) — so
+    /// the app can announce them like Holen-managed downloads instead of
+    /// sorting silently. Argument is the sorted destination URL.
+    @ObservationIgnored public var onAutoSorted: ((URL) -> Void)?
+    public let supportDirectory: URL
+    private let rulesURL: URL
+    private let testRoot: URL?
+    public var isIsolated: Bool { testRoot != nil }
+    public var canOfferDockSetup: Bool {
+        #if STOW_BETA
+        false
+        #else
+        !isIsolated
+        #endif
+    }
+    private var automaticTask: Task<Void, Never>?
+    private var watcher: DirectoryWatcher?
+    private var watchedRootsKey: [String] = []
+    private var scanInProgress = false
+    public private(set) var historyRecovered = false
+
+    public var desktopDirectory: URL {
+        if let testRoot {
+            let desktop = testRoot.appendingPathComponent("Desktop", isDirectory: true)
+            try? FileManager.default.createDirectory(at: desktop, withIntermediateDirectories: true)
+            return desktop
+        }
+        return FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0]
+    }
+
+    public func watchedRoots(for manager: DownloadManager) -> [URL] {
+        var roots = [manager.downloadDirectory]
+        if watchDesktop {
+            let desktop = desktopDirectory
+            if desktop.standardizedFileURL.resolvingSymlinksInPath().path != manager.downloadDirectory.standardizedFileURL.resolvingSymlinksInPath().path {
+                roots.append(desktop)
+            }
+        }
+        return roots
+    }
+
+    public init(support: URL, safety: SafetyGate, metadata: SourceMetadataStore, manager: DownloadManager, testRoot: URL? = nil) {
+        self.testRoot = testRoot
+        self.supportDirectory = support
+        let journal = UndoJournal(fileURL: support.appendingPathComponent("undo.jsonl"))
+        let recent: RecentDownloadsHardlinkStore
+        if let testRoot {
+            let trash = testRoot.appendingPathComponent("TestTrash", isDirectory: true)
+            recent = RecentDownloadsHardlinkStore(recentDirectory: support.appendingPathComponent("Recent Downloads"), indexFileURL: support.appendingPathComponent("recent-index.json"), retireItem: { url in
+                try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent))
+            })
+        } else {
+            recent = RecentDownloadsHardlinkStore(recentDirectory: support.appendingPathComponent("Recent Downloads"), indexFileURL: support.appendingPathComponent("recent-index.json"))
+        }
+        let mover = ExclusiveMover(journal: journal, safetyGate: safety, recentStore: recent)
+        let rulesURL = support.appendingPathComponent("rules.json")
+        let rules = (try? Data(contentsOf: rulesURL)).flatMap { try? JSONDecoder().decode([ClassificationRule].self, from: $0) } ?? []
+        var config = Layer1Configuration.default
+        config.userRules = rules
+        self.rulesURL = rulesURL
+        self.rules = rules
+        let dock: DockStackManager
+        if let testRoot {
+            dock = DockStackManager(backend: PlistFileDockBackend(plistURL: testRoot.appendingPathComponent("test-dock.plist")), supportDirectory: support, downloadsDirectory: testRoot.appendingPathComponent("Downloads"), recentDirectory: support.appendingPathComponent("Recent Downloads"), restartDock: {})
+        } else {
+            dock = DockStackManager(supportDirectory: support, recentDirectory: support.appendingPathComponent("Recent Downloads"))
+        }
+        self.dock = dock
+        self.journal = journal
+        self.recent = recent
+        self.mover = mover
+        self.planner = SweepPlanner(safetyGate: safety, mover: mover, metadataStore: metadata, configuration: config, policyStateURL: support.appendingPathComponent("sort-policy.json"), onMoved: { result in
+            await MainActor.run { _ = manager.syncMovedDownload(from: result.sourceURL, to: result.destinationURL) }
+        })
+    }
+
+    public func dockEnabled() async -> Bool { await dock.currentState()?.isActive ?? false }
+    public func setDockEnabled(_ enabled: Bool) async throws -> Bool {
+        if enabled { _ = try await dock.enable(); return true }
+        let result = try await dock.disable()
+        if result == .leftUntouchedUserModified { message = "Your Dock stack was changed separately, so Holen left it untouched." }
+        return false
+    }
+
+    /// Delete means delete: removes the downloads and moves their finished files
+    /// to Trash (never a permanent unlink), then drops any Recent Downloads link
+    /// to them so the file is not still reachable from the Dock recents stack.
+    public func deleteDownloads(_ ids: Set<UUID>, manager: DownloadManager) {
+        let destinations = manager.downloads.filter { ids.contains($0.id) }.map(\.destination)
+        manager.remove(ids, deleteFiles: true)
+        guard !destinations.isEmpty else { return }
+        let recent = recent
+        Task {
+            for url in destinations {
+                await recent.remove(originalURL: url)
+            }
+        }
+    }
+
+    public func recentEntries() async -> [RecentHardlinkEntry] { await recent.entries() }
+    public func restoreRecent(_ item: RecentHardlinkEntry, manager: DownloadManager) async {
+        do {
+            let entries = try await journal.entries()
+            guard let match = entries.last(where: { $0.status == .completed && $0.actualDestinationPath == item.originalPath }) else {
+                message = "No restorable history was found for this file."
+                return
+            }
+            await restore(match, manager: manager)
+        } catch { message = "Could not load undo history: \(error.localizedDescription)" }
+    }
+
+    public func refreshHistory() async {
+        do { history = try await journal.entries().sorted { $0.timestamp > $1.timestamp } }
+        catch { message = "Could not load undo history: \(error.localizedDescription)" }
+    }
+    public func saveRule(extension fileExtension: String, folder: String) async {
+        let ext = fileExtension.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\n")).lowercased()
+        let name = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ext.isEmpty, ext.allSatisfy({ $0.isLetter || $0.isNumber }),
+              !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains(":") else {
+            message = "Enter a file extension and a single folder name."
+            return
+        }
+        var updated = rules
+        updated.append(ClassificationRule(name: ".\(ext)", destinationFolder: name, fileExtension: ext))
+        do {
+            try JSONEncoder().encode(updated).write(to: rulesURL, options: .atomic)
+            rules = updated
+            var config = Layer1Configuration.default
+            config.userRules = updated
+            await planner.setConfiguration(config)
+        } catch { message = "Could not save rule: \(error.localizedDescription)" }
+    }
+    public func deleteRule(_ id: UUID) async {
+        let updated = rules.filter { $0.id != id }
+        do {
+            try JSONEncoder().encode(updated).write(to: rulesURL, options: .atomic)
+            rules = updated
+            var config = Layer1Configuration.default
+            config.userRules = updated
+            await planner.setConfiguration(config)
+        } catch { message = "Could not save rules: \(error.localizedDescription)" }
+    }
+    public func restore(_ entry: UndoJournalEntry, manager: DownloadManager) async {
+        await restoreFile(id: entry.id, manager: manager)
+    }
+
+    public func undoLast(manager: DownloadManager) async {
+        await restoreFile(id: nil, manager: manager)
+    }
+
+    private func restoreFile(id: UUID?, manager: DownloadManager) async {
+        showRestoreAction = false
+        guard historyRecovered else { message = "Resolve the interrupted file operation before continuing."; return }
+        guard !busy, !scanInProgress else { message = "A file check is running. Please retry in a moment."; return }
+        busy = true
+        defer { busy = false }
+        do {
+            let target: UUID
+            if let id {
+                target = id
+            } else {
+                guard let latest = try await journal.entries().last(where: { $0.status == .completed }) else {
+                    message = "No moved files to restore."
+                    return
+                }
+                target = latest.id
+            }
+            let result = try await mover.restore(entryID: target)
+            _ = manager.syncMovedDownload(from: result.fromURL, to: result.restoredURL)
+            let pruned = await pruneJournal()
+            await refreshHistory()
+            message = "Restored \(result.restoredURL.lastPathComponent)."
+                + (pruned ? "" : " Holen could not clean up old undo history, but the file was restored.")
+        } catch let error as RestoreError where error == .originalFolderNotRecorded {
+            // Already a complete, plain explanation; show it without a prefix.
+            message = error.localizedDescription
+        } catch { message = "Could not restore file: \(error.localizedDescription)" }
+    }
+
+    /// Cleanup of settled undo history. Failure never undoes the completed
+    /// work, so callers surface it as a note instead of failing the operation.
+    /// Only called while `busy` is held, after journal entries are settled.
+    private func pruneJournal() async -> Bool {
+        do {
+            try await journal.prune()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public static func classifier(enabled: Bool) -> Layer2Classifier? {
+        guard enabled, AppleClassificationEngine.isAvailable else { return nil }
+        return Layer2Classifier(engine: AppleClassificationEngine())
+    }
+
+    public func configureAI(enabled: Bool) async {
+        await planner.setLayer2(Self.classifier(enabled: enabled), allowAutomatic: enabled)
+    }
+
+    public func recoverAndStart(manager: DownloadManager) async {
+        busy = true
+        defer { busy = false }
+        do {
+            _ = try await journal.reconcileUnfinished()
+            let pruned = await pruneJournal()
+            historyRecovered = true
+            recoveryIssues = []
+            message = nil
+            startAutomaticSorting(manager: manager)
+            if !pruned {
+                message = "Sorting has started, but Holen could not clean up old undo history. Your files are safe."
+            }
+        } catch {
+            historyRecovered = false
+            recoveryIssues = (try? await journal.recoveryIssues()) ?? []
+            await refreshHistory()
+            pauseWatching()
+            message = "Sorting is paused because undo history could not be recovered: \(error.localizedDescription)"
+        }
+    }
+
+    public func resolve(_ issue: RecoveryIssue, manager: DownloadManager) async {
+        guard !busy, !scanInProgress else { message = "A file check is running. Please retry in a moment."; return }
+        busy = true
+        do {
+            try await journal.resolveRecovery(issue)
+            busy = false
+            await recoverAndStart(manager: manager)
+            await refreshHistory()
+        } catch {
+            busy = false
+            message = "Could not record your decision: \(error.localizedDescription)"
+        }
+    }
+
+    public func startAutomaticSorting(manager: DownloadManager) {
+        guard onboardingComplete else { return }
+        guard historyRecovered else {
+            message = "Sorting is paused because undo history has not been recovered. Check the original and destination folders, then choose Retry Recovery."
+            return
+        }
+        let roots = watchedRoots(for: manager)
+        let keys = roots.map { $0.standardizedFileURL.resolvingSymlinksInPath().path }
+        if watchedRootsKey != keys || watcher == nil {
+            watcher?.stop()
+            watchedRootsKey = keys
+            let watcher = DirectoryWatcher(roots: roots) { [weak self, weak manager] _ in
+                Task { @MainActor in
+                    guard let self, let manager else { return }
+                    await self.scanAutomatically(manager: manager)
+                }
+            }
+            self.watcher = watcher
+            watcher.start()
+        }
+        isWatching = true
+        guard automaticTask == nil else { return }
+        automaticTask = Task { [weak self, weak manager] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard !Task.isCancelled, let self, let manager else { return }
+                await self.scanAutomatically(manager: manager)
+            }
+        }
+    }
+
+    public func pauseWatching() {
+        watcher?.stop()
+        watcher = nil
+        automaticTask?.cancel()
+        automaticTask = nil
+        watchedRootsKey = []
+        isWatching = false
+    }
+
+    private func scanAutomatically(manager: DownloadManager) async {
+        guard isWatching, !busy, !scanInProgress else { return }
+        scanInProgress = true
+        defer { scanInProgress = false }
+        for root in watchedRoots(for: manager) {
+            let results = await planner.autoSortNewFiles(in: root)
+            for moved in results.flatMap(\.moved) {
+                onAutoSorted?(moved.destinationURL)
+            }
+            if let failure = results.flatMap(\.failures).first {
+                if failure.recoveryRequired {
+                    await recoverAndStart(manager: manager)
+                    return
+                }
+                pauseWatching()
+                message = "Automatic sorting paused. \(failure.item.sourceURL.lastPathComponent): \(failure.errorDescription)"
+                return
+            }
+        }
+    }
+
+    public func preview(_ root: URL) async {
+        guard !busy else { return }
+        busy = true
+        plan = await planner.preview(in: root)
+        busy = false
+    }
+    public func include(_ id: UUID, _ value: Bool) { plan?.setIncluded(value, for: id) }
+    public func apply(_ approvals: Set<URL>) async {
+        guard historyRecovered else { message = "Resolve the interrupted file operation before continuing."; return }
+        guard !busy, !scanInProgress else { message = "A file check is running. Please retry in a moment."; return }
+        guard let plan else { return }
+        busy = true
+        let result = await planner.apply(plan, approvedExistingFolders: approvals)
+        showRestoreAction = !result.moved.isEmpty
+        let pruned = await pruneJournal()
+        await refreshHistory()
+        message = Self.applySummary(result: result, pruned: pruned)
+        self.plan = nil
+        busy = false
+    }
+
+    /// Apply result text with concrete skip reasons, so a preview that
+    /// promised N files never collapses into unexplained "Skipped N".
+    /// Long skip lists are capped at five entries plus a remainder count.
+    public static func applySummary(result: SweepApplyResult, pruned: Bool) -> String {
+        var details: [String] = []
+        for skipped in result.skippedGateOrChanged {
+            details.append("\(skipped.sourceURL.lastPathComponent) — \(skipped.reason)")
+        }
+        for item in result.skippedAwaitingFolderApproval {
+            details.append("\(item.sourceURL.lastPathComponent) — needs approval for \(item.destinationFolderName)")
+        }
+        for item in result.skippedExcluded {
+            details.append("\(item.sourceURL.lastPathComponent) — excluded in preview")
+        }
+        var text = "Moved \(result.moved.count) file\(result.moved.count == 1 ? "" : "s"). Skipped \(details.count). Failed \(result.failures.count)."
+        if !pruned { text += " Holen could not clean up old undo history." }
+        if !details.isEmpty {
+            let shown = Array(details.prefix(5))
+            text += " Skipped: " + shown.joined(separator: "; ")
+            if details.count > shown.count { text += "; and \(details.count - shown.count) more" }
+            text += "."
+        }
+        if let failure = result.failures.first {
+            text += " \(failure.item.sourceURL.lastPathComponent): \(failure.errorDescription)"
+        }
+        return text
+    }
+}

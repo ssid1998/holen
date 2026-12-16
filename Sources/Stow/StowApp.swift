@@ -1,5 +1,6 @@
 import AppKit
 import MDMCore
+import StowAppSupport
 import StowOrganizer
 import SwiftUI
 import UserNotifications
@@ -37,6 +38,38 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// Live appearance preference backed by the *same* defaults suite Settings
+/// writes to (`AppDelegate.defaults`). The App-level `@AppStorage` read
+/// `UserDefaults.standard`, which silently diverged in isolated test mode
+/// (Settings wrote the suite, the app read standard, windows stayed Dark).
+@MainActor @Observable
+final class AppearancePreference {
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var changeObserver: NSObjectProtocol?
+    private(set) var rawValue: String
+
+    var mode: AppearanceMode { AppearanceMode(rawValue: rawValue) ?? .system }
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+        self.rawValue = defaults.string(forKey: AppearanceMode.defaultsKey) ?? AppearanceMode.system.rawValue
+        changeObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: defaults, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+    }
+
+    deinit {
+        if let changeObserver { NotificationCenter.default.removeObserver(changeObserver) }
+    }
+
+    private func refresh() {
+        let value = defaults.string(forKey: AppearanceMode.defaultsKey) ?? AppearanceMode.system.rawValue
+        if value != rawValue { rawValue = value }
+    }
+}
+
 enum Trial {
     #if STOW_TRIAL
     static let enabled = true
@@ -54,7 +87,7 @@ enum Trial {
             ("Weekend itinerary.txt", "Saturday • Train at 09:00\nSunday • Museum at 11:00"),
             ("Expenses.csv", "Item,Amount\nTrain,42\nLunch,18"),
             ("Palette.json", "{\"accent\":\"amber\"}"),
-            ("Notes.md", "# Stow trial\nTry restoring this file after sorting.")
+            ("Notes.md", "# Holen trial\nTry restoring this file after sorting.")
         ] {
             let url = folder.appendingPathComponent(name)
             try body.write(to: url, atomically: true, encoding: .utf8)
@@ -67,30 +100,14 @@ enum Trial {
 @main
 struct StowApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
-    @AppStorage(AppearanceMode.defaultsKey) private var appearanceMode = AppearanceMode.system.rawValue
 
     private var preferredScheme: ColorScheme? {
-        (AppearanceMode(rawValue: appearanceMode) ?? .system).colorScheme
+        delegate.appearance.mode.colorScheme
     }
 
     var body: some Scene {
         Window(Trial.enabled ? "Holen Trial" : "Holen", id: "main") {
-            MainView()
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    if Trial.enabled {
-                        HStack {
-                            Text("Trial").bold()
-                            Text("Temporary files only. Each launch starts fresh.").foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Show Files") { NSWorkspace.shared.open(delegate.manager.downloadDirectory) }
-                            Button("Tidy Downloads…") { NotificationCenter.default.post(name: .showTidy, object: nil) }
-                #if STOW_BETA
-                Button("Show Inbox") { NSWorkspace.shared.open(delegate.manager.downloadDirectory) }
-                    .keyboardShortcut("i", modifiers: [.command, .shift])
-                #endif
-                        }.padding(12).background(.bar)
-                    }
-                }
+            MainView(authStore: delegate.authStore)
                 .environment(delegate.manager)
                 .environment(delegate.torrentManager)
                 .environment(delegate.popups)
@@ -102,6 +119,13 @@ struct StowApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 680)
         .commands {
+            // Holen is a menu-bar app: Cmd+Q closes the window and keeps Holen
+            // running in the background. The only full quit is "Quit Holen" in
+            // the menu-bar popover (plus system-level termination such as logout).
+            CommandGroup(replacing: .appTermination) {
+                Button("Close Window") { delegate.hideFromUser() }
+                    .keyboardShortcut("q", modifiers: .command)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Add URL…") { NotificationCenter.default.post(name: .showAddURL, object: nil) }
                     .keyboardShortcut("n")
@@ -110,9 +134,12 @@ struct StowApp: App {
             }
             // The window zooms to fill the screen under the menu bar; it never enters full screen.
             CommandGroup(replacing: .toolbar) {}
-            CommandGroup(replacing: .undoRedo) {
-                Button("Restore Last Moved File") { NotificationCenter.default.post(name: .undoLastMove, object: nil) }
-                    .keyboardShortcut("z")
+            // Standard Undo/Redo (Cmd+Z / Cmd+Shift+Z) stays with the text
+            // responder chain: Holen's file restore lives beside it on
+            // Cmd+Option+Z so editing a field never restores a file instead.
+            CommandGroup(after: .undoRedo) {
+                Button("Restore Last File") { NotificationCenter.default.post(name: .undoLastMove, object: nil) }
+                    .keyboardShortcut("z", modifiers: [.command, .option])
             }
         }
         MenuBarExtra {
@@ -138,7 +165,10 @@ struct StowApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let manager: DownloadManager
     let defaults: UserDefaults
+    let appearance: AppearancePreference
     let isolatedTest: Bool
+    private var seenSettingsWindowIDs: Set<ObjectIdentifier> = []
+    private var settingsPlacementPending = false
     let popups: Popups
     let authStore: BridgeAuthStore
     let safetyGate: SafetyGate
@@ -165,7 +195,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let downloads = testRoot.appendingPathComponent("Downloads")
             try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
             defaults.set(downloads.path, forKey: "downloadDirectory")
-            defaults.set(true, forKey: "hasSeenWelcome")
         } else { defaults = .standard }
         #if STOW_BETA
         do {
@@ -177,16 +206,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } catch { fatalError("Cannot create the beta inbox.") }
             defaults.set(inbox.path, forKey: "downloadDirectory")
-            if testRoot != nil { defaults.set(false, forKey: "hasSeenWelcome") }
             defaults.set(false, forKey: OrganizerModel.watchDesktopKey)
         }
         #endif
+        defaults.register(defaults: [OrganizerModel.aiSortingKey: true])
         self.defaults = defaults
+        self.appearance = MainActor.assumeIsolated { AppearancePreference(defaults: defaults) }
         self.isolatedTest = testRoot != nil
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         let manager = MainActor.assumeIsolated { DownloadManager(supportDirectory: support, defaults: defaults) }
         self.manager = manager
-        self.popups = MainActor.assumeIsolated { Popups(manager: manager) }
+        self.popups = MainActor.assumeIsolated { Popups(manager: manager, defaults: defaults) }
         self.authStore = BridgeAuthStore(supportDirectory: support)
         let safety = SafetyGate()
         self.safetyGate = safety
@@ -220,14 +250,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NotificationCenter.default.addObserver(self, selector: #selector(quitFullyRequested), name: .quitHolenFully, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(settingsWindowBecameKey(_:)), name: NSWindow.didBecomeKeyNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(settingsWindowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(settingsOpenRequested), name: .openSettingsRequested, object: nil)
         MainActor.assumeIsolated {
             Theme.registerBundledFonts()
             applyAccentIcon()
             defaults.addObserver(self, forKeyPath: StowAccentOption.defaultsKey, options: [.new], context: nil)
             organizer.watchDesktop = defaults.bool(forKey: OrganizerModel.watchDesktopKey)
+            organizer.onboardingComplete = defaults.bool(forKey: OrganizerModel.onboardingKey)
             torrentManager.start()
-            Task { await organizer.recoverAndStart(manager: manager) }
-            Task { await organizer.configureAI(enabled: defaults.bool(forKey: "aiSortingEnabled"), engine: defaults.string(forKey: "aiEngine") ?? "apple", ollamaModel: defaults.string(forKey: "aiOllamaModel") ?? "llama3.2", cloudEndpoint: defaults.string(forKey: "aiCloudEndpoint") ?? "", cloudModel: defaults.string(forKey: "aiCloudModel") ?? "", cloudSnippet: defaults.bool(forKey: "aiCloudSnippet")) }
+            Task {
+                await organizer.configureAI(enabled: defaults.bool(forKey: OrganizerModel.aiSortingKey))
+                await organizer.recoverAndStart(manager: manager)
+            }
         }
         let flightGate = safetyGate
         MainActor.assumeIsolated {
@@ -249,6 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let metadataStore = self.metadataStore
         let manager = self.manager
         let popups = self.popups
+        let popupDefaults = defaults
 
         let handler = ExtensionAPI.handler(
             for: manager,
@@ -288,13 +326,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ExtensionInstaller.syncBundledExtension()
         if MediaResolver.isEnabled {
             let media = manager.media
-            Task.detached(priority: .utility) { await media.prepare() }
+            Task.detached(priority: .utility) {
+                let installed = await media.isBinaryInstalled
+                let verified = UserDefaults.standard.string(forKey: MediaResolver.verifiedVersionKey) ?? ""
+                if !installed || verified.isEmpty {
+                    UserDefaults.standard.set(false, forKey: MediaResolver.enabledKey)
+                }
+            }
         }
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
         MainActor.assumeIsolated {
-            manager.onFinished = { [popups] download in
+            // Files the watcher sorts (browser downloads that bypassed
+            // capture, e.g. JS-triggered ones) get the same completion
+            // announcement as Holen-managed downloads.
+            organizer.onAutoSorted = { [popups, popupDefaults] url in
+                var download = Download(source: .direct(url, referrer: nil), fileName: url.lastPathComponent, directory: url.deletingLastPathComponent())
+                download.status = .completed
+                popups.finished(download)
+                guard Bundle.main.bundleIdentifier != nil, !popupDefaults.bool(forKey: Popups.showCompleteKey) else { return }
+                let content = UNMutableNotificationContent()
+                content.title = "Download complete"
+                content.body = download.fileName
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: download.id.uuidString, content: content, trigger: nil))
+            }
+            manager.onFinished = { [popups, popupDefaults] download in
                 Task {
                     await metadataStore.annotate(
                         url: download.destination,
@@ -304,7 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                 }
                 popups.finished(download)
-                guard Bundle.main.bundleIdentifier != nil, !UserDefaults.standard.bool(forKey: Popups.showCompleteKey) else { return }
+                guard Bundle.main.bundleIdentifier != nil, !popupDefaults.bool(forKey: Popups.showCompleteKey) else { return }
                 let content = UNMutableNotificationContent()
                 content.title = "Download complete"
                 content.body = download.fileName
@@ -313,7 +370,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Settings window placement (multi-display)
+
+    /// Toolbar/popover Settings opens post `.openSettingsRequested` first;
+    /// the next Settings key-window event then centers Settings on the
+    /// screen hosting the Holen main window. First-ever opens center too;
+    /// later plain focuses of an existing, user-moved Settings stay put.
+    @objc private func settingsOpenRequested() { settingsPlacementPending = true }
+
+    @objc private func settingsWindowBecameKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, Self.isSettingsWindow(window) else { return }
+        let id = ObjectIdentifier(window)
+        let isNew = !seenSettingsWindowIDs.contains(id)
+        seenSettingsWindowIDs.insert(id)
+        guard isNew || settingsPlacementPending else { return }
+        settingsPlacementPending = false
+        DispatchQueue.main.async { [weak self] in self?.centerSettingsWindow(window) }
+    }
+
+    @objc private func settingsWindowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        seenSettingsWindowIDs.remove(ObjectIdentifier(window))
+    }
+
+    private static func isSettingsWindow(_ window: NSWindow) -> Bool {
+        let titles: Set<String> = ["Settings", "General", "Appearance", "Sorting", "Browsers & CLI", "Media"]
+        if titles.contains(window.title) { return true }
+        if let identifier = window.identifier?.rawValue, identifier.localizedCaseInsensitiveContains("settings") { return true }
+        if let controller = window.contentViewController,
+           String(describing: type(of: controller)).contains("SettingsView") { return true }
+        return false
+    }
+
+    private func centerSettingsWindow(_ window: NSWindow) {
+        let mainTitle = Trial.enabled ? "Holen Trial" : "Holen"
+        let candidates = NSApp.windows.filter { $0.title == mainTitle && $0 !== window }
+        let reference = candidates.first(where: \.isKeyWindow) ?? candidates.first(where: \.isVisible) ?? candidates.first
+        guard let screen = reference?.screen ?? NSScreen.main else { return }
+        window.setFrame(WindowPlacement.centeredFrame(size: window.frame.size, in: screen.visibleFrame), display: true)
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Cmd+Q ("Close Window" in the app menu) hides every window and puts Holen
+    /// in the background; the bridge, watcher and downloads keep running and the
+    /// menu-bar item shows Holen is alive.
+    func hideFromUser() {
+        MainActor.assumeIsolated { NSApp.hide(nil) }
+    }
+
+    /// The one explicit quit, from the menu-bar popover.
+    @objc private func quitFullyRequested() {
+        MainActor.assumeIsolated { NSApp.terminate(nil) }
+    }
+
+    /// Reopening Holen (for example from Finder while it runs in the background)
+    /// fronts the main window instead of launching a second copy.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if flag { return true }
+        MainActor.assumeIsolated {
+            NSApp.activate(ignoringOtherApps: true)
+            let title = Trial.enabled ? "Holen Trial" : "Holen"
+            if let window = NSApp.windows.first(where: { $0.title == title }) {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        return false
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         server?.stop()
@@ -327,8 +450,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 extension Notification.Name {
     static let showAddURL = Notification.Name("StowShowAddURL")
     static let showTidy = Notification.Name("StowShowTidy")
+    static let showOnboarding = Notification.Name("StowShowOnboarding")
     static let undoLastMove = Notification.Name("StowUndoLastMove")
+    static let openSettingsRequested = Notification.Name("StowOpenSettings")
     static let toggleWatching = Notification.Name("StowToggleWatching")
+    static let quitHolenFully = Notification.Name("StowQuitHolenFully")
 }
 
 enum ExtensionInstaller {
@@ -338,12 +464,18 @@ enum ExtensionInstaller {
     }
 
     /// Browsers load unpacked extensions by path, so keep a stable copy outside the app bundle.
+    /// Search keeps its own load-time copy of the extension, so refresh that copy too.
+    static var searchExtensionsURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Search").appendingPathComponent("Extensions")
+    }
+
     static func syncBundledExtension() {
         guard let bundled = Bundle.main.url(forResource: "Extension", withExtension: nil) else { return }
-        let fm = FileManager.default
-        try? fm.createDirectory(at: installedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // Preserve any existing extension folder and user changes inside it.
-        guard !fm.fileExists(atPath: installedURL.path) else { return }
-        try? fm.copyItem(at: bundled, to: installedURL)
+        do {
+            try BundledExtension.sync(from: bundled, to: installedURL, searchExtensionsRoot: searchExtensionsURL)
+        } catch {
+            NSLog("Holen: could not refresh the browser extension: \(error.localizedDescription)")
+        }
     }
 }

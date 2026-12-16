@@ -1,5 +1,11 @@
 #!/bin/sh
-# Builds dist/Stow.app (universal, inside-out signed) and dist/Stow.zip.
+# Holen v1 packaging (frozen): version 1.0.0, build 1 unless HOLEN_VERSION/HOLEN_BUILD are set explicitly.
+# Builds Holen.app (universal) and Holen.zip (legacy Stow.zip name is retired).
+# Default signing is local ad-hoc for internal testing only. Public distribution
+# requires HOLEN_SIGN_IDENTITY="Developer ID Application: ..." plus notarization,
+# stapling and clean-install checks (see scripts/package-dmg.sh); never publish ad-hoc builds.
+# The torrent helper (holen-torrentd) is built from torrent-helper/ when Homebrew's
+# libtorrent-rasterbar + cmake are present, or taken from STOW_TORRENT_HELPER / Helpers/.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -9,31 +15,50 @@ if [ "${STOW_BETA:-0}" = 1 ]; then
   set -- -Xswiftc -DSTOW_BETA
 fi
 if [ "${STOW_TRIAL:-0}" = 1 ]; then set -- -Xswiftc -DSTOW_TRIAL; fi
-swift build -c release --arch arm64 --arch x86_64 "$@"
-BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+ARCH_FLAGS="--arch arm64 --arch x86_64"
+swift build -c release $ARCH_FLAGS "$@"
+BIN_DIR="$(swift build -c release $ARCH_FLAGS --show-bin-path)"
 BIN="$BIN_DIR/Stow"
 CLI_BIN="$BIN_DIR/StowCLI"
 
-VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')"
-VERSION="${VERSION:-1.0}"
+# Frozen v1 default; upstream git tags (e.g. v1.5.0) must not leak into Holen packaging.
+VERSION="${HOLEN_VERSION:-1.0.0}"
+BUILD_NUMBER="${HOLEN_BUILD:-1}"
+printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+){1,2}$' || exit 1
+printf '%s\n' "$BUILD_NUMBER" | grep -Eq '^[1-9][0-9]*$' || exit 1
 OUTPUT_DIR="${STOW_OUTPUT_DIRECTORY:-dist/build-$(date +%Y%m%d-%H%M%S)}"
 if [ -e "$OUTPUT_DIR" ]; then
   echo "Refusing to overwrite existing output directory: $OUTPUT_DIR" >&2
   exit 1
 fi
 mkdir -p "$OUTPUT_DIR"
-APP="$OUTPUT_DIR/Stow.app"
+APP="$OUTPUT_DIR/Holen.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Frameworks" "$APP/Contents/Resources" "$APP/Contents/Resources/Fonts"
 cp "$BIN" "$APP/Contents/MacOS/Stow"
 cp "$CLI_BIN" "$APP/Contents/Helpers/stow"
 
-# Bundle optional prebuilt external helpers (e.g., libtorrent holen-torrentd / llama-cli) when present.
+# Torrent helper: prebuilt override, repo-root Helpers/ copy, or build from torrent-helper/ source.
 if [ -n "${STOW_TORRENT_HELPER:-}" ] && [ -f "$STOW_TORRENT_HELPER" ]; then
   cp "$STOW_TORRENT_HELPER" "$APP/Contents/Helpers/holen-torrentd"
   chmod 755 "$APP/Contents/Helpers/holen-torrentd"
 elif [ -f Helpers/holen-torrentd ]; then
   cp Helpers/holen-torrentd "$APP/Contents/Helpers/holen-torrentd"
   chmod 755 "$APP/Contents/Helpers/holen-torrentd"
+elif [ -f torrent-helper/CMakeLists.txt ] && command -v cmake >/dev/null 2>&1; then
+  TORRENT_BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/holen-torrent-build.XXXXXX")"
+  if cmake -S torrent-helper -B "$TORRENT_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release >/dev/null && cmake --build "$TORRENT_BUILD_DIR" --target holen-torrentd >/dev/null; then
+    cp "$TORRENT_BUILD_DIR/holen-torrentd" "$APP/Contents/Helpers/holen-torrentd"
+    chmod 755 "$APP/Contents/Helpers/holen-torrentd"
+  else
+    echo "Warning: torrent helper build failed; Torrents will show helper-unavailable." >&2
+  fi
+  rm -rf "$TORRENT_BUILD_DIR"
+else
+  echo "Warning: no torrent helper available; Torrents will show helper-unavailable." >&2
+fi
+# Bundle the helper's non-system libraries into Contents/Frameworks with @loader_path rewrites.
+if [ -f "$APP/Contents/Helpers/holen-torrentd" ]; then
+  python3 scripts/bundle-helper-libs.py "$APP"
 fi
 
 if [ -n "${STOW_LLAMA_HELPER:-}" ] && [ -f "$STOW_LLAMA_HELPER" ]; then
@@ -59,7 +84,6 @@ fi
 if [ -d "$BIN_DIR/Stow_Stow.bundle" ]; then
   cp -R "$BIN_DIR/Stow_Stow.bundle" "$APP/Contents/Resources/"
 fi
-
 swift scripts/make-icon.swift "$OUTPUT_DIR/AppIcon.iconset"
 iconutil -c icns "$OUTPUT_DIR/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 # Keep the intermediate iconset in this new build directory for inspection.
@@ -81,8 +105,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSFileQuarantineEnabled</key><true/>
@@ -99,10 +124,10 @@ PLIST
 
 if [ "${STOW_TRIAL:-0}" = 1 ]; then
   plutil -replace CFBundleIdentifier -string com.siddhanth.stow.trial "$APP/Contents/Info.plist"
-  plutil -replace CFBundleDisplayName -string "Stow Trial" "$APP/Contents/Info.plist"
+  plutil -replace CFBundleDisplayName -string "Holen Trial" "$APP/Contents/Info.plist"
   plutil -remove CFBundleURLTypes "$APP/Contents/Info.plist"
-  mv "$APP" "$OUTPUT_DIR/Stow Trial.app"
-  APP="$OUTPUT_DIR/Stow Trial.app"
+  mv "$APP" "$OUTPUT_DIR/Holen Trial.app"
+  APP="$OUTPUT_DIR/Holen Trial.app"
 fi
 if [ "${STOW_BETA:-0}" = 1 ]; then
   plutil -replace CFBundleIdentifier -string com.siddhanth.stow.beta "$APP/Contents/Info.plist"
@@ -111,21 +136,26 @@ if [ "${STOW_BETA:-0}" = 1 ]; then
   mv "$APP" "$OUTPUT_DIR/Holen Beta.app"
   APP="$OUTPUT_DIR/Holen Beta.app"
 fi
-
-# Verify universal Mach-O slices for bundled executables and helpers.
+# Verify bundled Mach-O files. The main binary must be universal; the torrent helper
+# may be arm64-only (Homebrew libtorrent is Apple-silicon only). Nothing may keep
+# linking Homebrew or other local paths after library bundling.
 verify_universal_binary() {
   bin_path="$1"
   archs="$(lipo -archs "$bin_path" 2>/dev/null || true)"
-  case " $archs " in
-    *" arm64 "*" x86_64 "*|*" x86_64 "*" arm64 "*) ;;
-    *)
-      echo "Expected universal (arm64 + x86_64) binary at $bin_path, got: ${archs:-non-Mach-O}" >&2
-      exit 1
-      ;;
-  esac
+  has_arm64=0
+  has_x86_64=0
+  for arch in $archs; do
+    case "$arch" in
+      arm64) has_arm64=1 ;;
+      x86_64) has_x86_64=1 ;;
+    esac
+  done
+  if [ "$has_arm64" != 1 ] || [ "$has_x86_64" != 1 ]; then
+    echo "Expected universal (arm64 + x86_64) binary at $bin_path, got: ${archs:-non-Mach-O}" >&2
+    exit 1
+  fi
 }
 
-# Verify no Mach-O binary or dylib links against local Homebrew, /usr/local, or /Users paths.
 verify_no_local_dylib_leaks() {
   bin_path="$1"
   leaks="$(otool -L "$bin_path" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew/|/usr/local/|/Users/)' || true)"
@@ -138,48 +168,46 @@ verify_no_local_dylib_leaks() {
 
 verify_universal_binary "$APP/Contents/MacOS/Stow"
 verify_no_local_dylib_leaks "$APP/Contents/MacOS/Stow"
-
 for helper in "$APP/Contents/Helpers/"*; do
   [ -f "$helper" ] || continue
-  verify_universal_binary "$helper"
   verify_no_local_dylib_leaks "$helper"
+  case "$helper" in
+    */holen-torrentd) ;;
+    *) verify_universal_binary "$helper" ;;
+  esac
 done
-
 for dylib in "$APP/Contents/Frameworks/"*.dylib; do
   [ -f "$dylib" ] || continue
-  verify_universal_binary "$dylib"
   verify_no_local_dylib_leaks "$dylib"
 done
-
-# Remove Contents/Frameworks if no dynamic libraries were bundled.
 rmdir "$APP/Contents/Frameworks" 2>/dev/null || true
 
-# Inside-out code signing (avoids deprecated --deep and prepares for Developer ID notarization).
-SIGN_IDENTITY="${STOW_CODESIGN_IDENTITY:--}"
+# Inside-out signing (no deprecated --deep for signing): frameworks, helpers, main binary, then the app.
+if [ -n "${HOLEN_SIGN_IDENTITY:-}" ]; then
+  [ "$APP" = "$OUTPUT_DIR/Holen.app" ] && [ -n "${HOLEN_VERSION:-}" ] && [ -n "${HOLEN_BUILD:-}" ] || exit 1
+  case "$HOLEN_SIGN_IDENTITY" in
+    "Developer ID Application: "*) ;;
+    *) echo "Use a Developer ID Application identity." >&2; exit 1 ;;
+  esac
+  SIGN_FLAGS="--options runtime --timestamp --sign $HOLEN_SIGN_IDENTITY"
+else
+  SIGN_FLAGS="--sign -"
+fi
 sign_target() {
-  target_path="$1"
-  if [ "$SIGN_IDENTITY" = "-" ]; then
-    codesign --force --sign - "$target_path"
-  else
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$target_path"
-  fi
+  codesign --force $SIGN_FLAGS "$1"
 }
-
 if [ -d "$APP/Contents/Frameworks" ]; then
   for dylib in "$APP/Contents/Frameworks/"*.dylib; do
     [ -f "$dylib" ] || continue
     sign_target "$dylib"
   done
 fi
-
 for helper in "$APP/Contents/Helpers/"*; do
   [ -f "$helper" ] || continue
   sign_target "$helper"
 done
-
 sign_target "$APP/Contents/MacOS/Stow"
 sign_target "$APP"
-codesign --verify --strict --verbose=2 "$APP"
-
-ditto -c -k --keepParent "$APP" "$OUTPUT_DIR/Stow.zip"
+codesign --verify --deep --strict "$APP"
+ditto -c -k --keepParent "$APP" "$OUTPUT_DIR/Holen.zip"
 echo "Built $APP"

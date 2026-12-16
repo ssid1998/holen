@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import PDFKit
 import XCTest
 @testable import StowOrganizer
 
@@ -112,6 +113,30 @@ final class FS02_LocksAndCooldownTests: XCTestCase {
         XCTAssertEqual(defaults.noEvidenceCooldown, 120.0)
         XCTAssertEqual(defaults.stabilityInterval, 1.5)
         XCTAssertEqual(defaults.stabilitySamples, 2)
+    }
+
+    func testWaitingLockedPartialAndCooldownStatusCopyIsPlain() {
+        let cases: [(SafetyDecision, String)] = [
+            (.wait(.partialExtension), "Still downloading"),
+            (.wait(.partialSibling), "Still downloading"),
+            (.wait(.fileLocked), "Locked or in use"),
+            (.skip(.lockedFile), "Locked file — left untouched"),
+            (.wait(.openFileHandle(pids: [])), "Open in another app"),
+            (.wait(.unstableSizeOrTime), "Still changing"),
+            (.wait(.engineInFlight), "Download is finishing"),
+            (.restoredExcluded, "Restored earlier"),
+        ]
+        for (decision, fragment) in cases {
+            let text = SweepPlanner.describeDecision(decision)
+            XCTAssertTrue(text.contains(fragment), "\(text) should contain \(fragment)")
+            XCTAssertFalse(text.contains("Cooling down"), text)
+            XCTAssertFalse(text.contains("CLI/API"), text)
+        }
+
+        let evidenced = SweepPlanner.describeDecision(.wait(.coolingDown(remaining: 2.2, hasEvidence: true)))
+        XCTAssertEqual(evidenced, "Waiting a few seconds for the download to settle (about 3s left)")
+        let unevidenced = SweepPlanner.describeDecision(.wait(.coolingDown(remaining: 90.0, hasEvidence: false)))
+        XCTAssertEqual(unevidenced, "Waiting longer to be sure the download finished (about 90s left)")
     }
 
     func testOpenFileHandleAndSubprocessFlockAreDetected() async throws {
@@ -1055,6 +1080,37 @@ final class FS06_SweepPlanTests: XCTestCase {
         XCTAssertEqual(approvedResult.skippedGateOrChanged.count, 1)
         XCTAssertEqual(try String(contentsOf: keepDoc, encoding: .utf8), "keep-me")
     }
+
+    /// Regression (I-07): preview classification reads a text snippet from
+    /// each PDF. Opening it with PDFDocument(url:) left a CoreGraphics file
+    /// descriptor open in this process, so Apply's SafetyGate saw the file
+    /// as in-use and skipped every PDF even though Preview showed it ready.
+    /// Snippets must be read from in-memory data instead.
+    func testPreviewPDFSnippetDoesNotBlockApply() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1
+        ))
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        let mover = ExclusiveMover(journal: journal, safetyGate: gate)
+        let metadataStore = SourceMetadataStore()
+        let planner = SweepPlanner(safetyGate: gate, mover: mover, metadataStore: metadataStore)
+        await planner.setLayer2(Layer2Classifier(engine: RecordingAIEngine(answer: "Documents")))
+
+        let document = PDFDocument()
+        document.insert(PDFPage(), at: 0)
+        let pdfURL = sandbox.downloads.appendingPathComponent("report.pdf")
+        try XCTUnwrap(document.dataRepresentation()).write(to: pdfURL)
+
+        let plan = await planner.preview(in: sandbox.downloads, waitForStability: false)
+        XCTAssertEqual(plan.items.map(\.sourceURL.lastPathComponent), ["report.pdf"])
+        let result = await planner.apply(plan)
+        XCTAssertEqual(result.moved.count, 1, "PDF classified during preview must still move at apply: \(result.skippedGateOrChanged)")
+        XCTAssertTrue(result.skippedGateOrChanged.isEmpty)
+        XCTAssertTrue(result.failures.isEmpty)
+    }
 }
 
 private actor RecordingAIEngine: AIClassificationEngine {
@@ -1153,30 +1209,6 @@ extension Layer2PrivacyTests {
 }
 
 extension Layer2PrivacyTests {
-    func testBYOKFaultsAndEndpointValidation() async throws {
-        let sandbox = try TempSandbox()
-        defer { sandbox.cleanup() }
-        let file = try sandbox.writeFile(name: "private.txt", contents: "never send this")
-        let httpFailure = BYOKClassificationEngine(endpoint: "https://example.invalid/v1/chat/completions", model: "test", keyProvider: { "test-key" }, transport: { request in
-            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
-            XCTAssertFalse(body.contains("never send this"))
-            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
-        })
-        let classifier = Layer2Classifier(engine: httpFailure)
-        let result = await classifier.classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
-        XCTAssertNil(result)
-        let malformed = BYOKClassificationEngine(endpoint: "https://example.invalid/v1/chat/completions", model: "test", keyProvider: { "test-key" }, transport: { request in
-            (Data("not json".utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-        })
-        let badJSON = await Layer2Classifier(engine: malformed).classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
-        XCTAssertNil(badJSON)
-        let insecure = BYOKClassificationEngine(endpoint: "http://example.invalid", model: "test", keyProvider: { "test-key" }, transport: { _ in XCTFail("Insecure endpoint must not be contacted"); throw AIClassificationError.unavailable })
-        let noHTTP = await Layer2Classifier(engine: insecure).classify(fileURL: file, metadata: nil, layer1: nil, folders: ["Documents"])
-        XCTAssertNil(noHTTP)
-    }
-}
-
-extension Layer2PrivacyTests {
     func testLiveAppleModelWithSyntheticInput() async throws {
         guard ProcessInfo.processInfo.environment["STOW_LIVE_AI"] == "1" else { throw XCTSkip("Live AI check is opt-in") }
         let input = AIClassificationInput(filename: "invoice-2026.pdf", sourceURL: nil, sourceApp: nil, size: 10, snippet: "Synthetic sample invoice.", folders: ["Documents", "Images", "Invoices"])
@@ -1200,8 +1232,8 @@ extension Layer2PrivacyTests {
             ("Documents", ["meeting-notes", "business-letter", "project-proposal", "minutes", "memo", "work-report", "agenda", "policy-document", "office-letter", "presentation-notes"])
         ]
         let folders = examples.map(\.0)
-        let model = ProcessInfo.processInfo.environment["STOW_EVAL_MODEL"] ?? "apple"
-        let engine: any AIClassificationEngine = model == "apple" ? AppleClassificationEngine() : OllamaClassificationEngine(model: model)
+        let model = "apple"
+        let engine = AppleClassificationEngine()
         var correct = 0
         var total = 0
         let start = Date()
@@ -1329,5 +1361,134 @@ extension Layer2PrivacyTests {
         XCTAssertNil(later)
         let count = await engine.callCount()
         XCTAssertEqual(count, 1)
+    }
+}
+
+final class OnboardingSortTests: XCTestCase {
+    private actor CountingEngine: AIClassificationEngine {
+        private var calls = 0
+        func chooseFolder(for input: AIClassificationInput) async throws -> String {
+            calls += 1
+            return "Papers"
+        }
+        func count() -> Int { calls }
+    }
+
+    private func planner(for sandbox: TempSandbox) -> SweepPlanner {
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1
+        ))
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        return SweepPlanner(safetyGate: gate, mover: ExclusiveMover(journal: journal, safetyGate: gate),
+                            metadataStore: SourceMetadataStore(),
+                            policyStateURL: sandbox.support.appendingPathComponent("sort-policy.json"))
+    }
+
+    func testPreviewOnlyAIIsNotCalledForAutomaticSorting() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let planner = planner(for: sandbox)
+        try FileManager.default.createDirectory(at: sandbox.downloads.appendingPathComponent("Papers"), withIntermediateDirectories: false)
+        _ = try sandbox.writeFile(name: "old.pdf")
+        try await planner.enableNewArrivals(in: sandbox.downloads)
+        let review = try await planner.discoverCategories(in: sandbox.downloads)
+        let suggested = try XCTUnwrap(review.suggestions.first)
+        try await planner.confirmCategories([suggested: "Papers"], from: review)
+        let engine = CountingEngine()
+        await planner.setLayer2(Layer2Classifier(engine: engine), allowAutomatic: false)
+        let fresh = try sandbox.writeFile(name: "recent-paper.pdf")
+        _ = await planner.planAutoSortItem(at: fresh, in: sandbox.downloads, waitForStability: false)
+        let automaticCalls = await engine.count()
+        XCTAssertEqual(automaticCalls, 0)
+        _ = await planner.preview(in: sandbox.downloads, waitForStability: false)
+        let previewCalls = await engine.count()
+        XCTAssertEqual(previewCalls, 2) // Preview includes both the existing and new PDF.
+    }
+
+    func testOnboardingProtectsBaselineAcrossRestartAndSortsNewDownloadsUsingAI() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let old = try sandbox.writeFile(name: "old.pdf")
+        let folder = sandbox.downloads.appendingPathComponent("Papers")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let first = planner(for: sandbox)
+        try await first.enableNewArrivals(in: sandbox.downloads)
+
+        let classifier = Layer2Classifier(engine: OnboardingModelFixture())
+        let review = try await first.discoverCategories(in: sandbox.downloads, using: classifier)
+        XCTAssertTrue(review.usedModel)
+        XCTAssertEqual(review.suggestions, ["Research"])
+        XCTAssertTrue(review.isExistingFolder("Papers"))
+        try await first.confirmCategories(["Research": "Papers"], from: review)
+        let confirmed = await first.confirmedFolderNames(in: sandbox.downloads)
+        XCTAssertEqual(confirmed, ["Papers"])
+        let unrelated = await first.confirmedFolderNames(in: sandbox.support)
+        XCTAssertEqual(unrelated, [])
+
+        let renamed = sandbox.downloads.appendingPathComponent("renamed-existing.pdf")
+        try FileManager.default.moveItem(at: old, to: renamed)
+        let fresh = try sandbox.writeFile(name: "recent-paper.pdf")
+        let restarted = planner(for: sandbox)
+        try await restarted.enableNewArrivals(in: sandbox.downloads)
+        await restarted.setLayer2(classifier, allowAutomatic: true)
+
+        let restoredFolders = await restarted.confirmedFolderNames(in: sandbox.downloads)
+        XCTAssertEqual(restoredFolders, ["Papers"])
+        let policy = await restarted.currentPolicyState()
+        XCTAssertFalse(policy.hasCompletedFirstPreviewSweep)
+        let results = await restarted.autoSortNewFiles(in: sandbox.downloads)
+        let moves = results.flatMap(\.moved)
+        XCTAssertEqual(moves.count, 1)
+        let moved = try XCTUnwrap(moves.first)
+        let entries = try await restarted.mover.journal.entries()
+        XCTAssertEqual(entries.first(where: { $0.id == moved.entryID })?.reason, "AI suggestion")
+        XCTAssertEqual(moved.destinationURL.resolvingSymlinksInPath(), folder.appendingPathComponent(fresh.lastPathComponent).resolvingSymlinksInPath())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: renamed.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fresh.path))
+    }
+
+    func testCategoryReviewRejectsReplacedFolderAndBaselineRejectsRecreatedRoot() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let organizer = planner(for: sandbox)
+        let documents = sandbox.downloads.appendingPathComponent("Documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
+        try await organizer.enableNewArrivals(in: sandbox.downloads)
+        let review = try await organizer.discoverCategories(in: sandbox.downloads)
+        XCTAssertFalse(review.usedModel)
+        XCTAssertTrue(review.isExistingFolder("Documents"))
+
+        let previousFolder = sandbox.downloads.appendingPathComponent("Original Documents")
+        try FileManager.default.moveItem(at: documents, to: previousFolder)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: false)
+        do {
+            try await organizer.confirmCategories(["Documents": "Documents"], from: review)
+            XCTFail("Replacement folder was approved with the original folder’s review")
+        } catch {
+            let approved = await organizer.mover.isExistingFolderApproved(documents)
+            XCTAssertFalse(approved)
+        }
+
+        try FileManager.default.moveItem(at: sandbox.downloads, to: sandbox.root.appendingPathComponent("Old Downloads"))
+        let inRecreatedRoot = try sandbox.writeFile(name: "valuable.pdf")
+        let results = await organizer.autoSortNewFiles(in: sandbox.downloads)
+        XCTAssertTrue(results.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inRecreatedRoot.path))
+    }
+}
+
+private struct OnboardingModelFixture: AIClassificationEngine, LocalCategoryDiscovery {
+    let includeSnippet = false
+
+    func suggestCategories(from names: [String]) async throws -> [String] {
+        XCTAssertTrue(names.contains("File: old.pdf"))
+        XCTAssertTrue(names.contains("Folder: Papers"))
+        return ["../unsafe", "Research", "research"]
+    }
+
+    func chooseFolder(for input: AIClassificationInput) async throws -> String {
+        XCTAssertEqual(input.filename, "recent-paper.pdf")
+        XCTAssertEqual(input.folders, ["Papers"])
+        return "Papers"
     }
 }

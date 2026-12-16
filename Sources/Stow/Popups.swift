@@ -1,5 +1,6 @@
 import AppKit
 import MDMCore
+import StowAppSupport
 import SwiftUI
 
 /// IDM's three pop-ups: "Download File Info" before a download, a progress window while it runs,
@@ -8,20 +9,24 @@ import SwiftUI
 @MainActor @Observable
 final class Popups {
     @ObservationIgnored let manager: DownloadManager
+    /// Same defaults suite as Settings/MainView (isolated test instances use
+    /// their own suite, so standard defaults would read stale values there).
+    @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private var windows: [String: NSWindow] = [:]
 
     static let askBeforeDownloadKey = "showDownloadFileInfo"
     static let showProgressKey = "showProgressWindow"
     static let showCompleteKey = "showDownloadComplete"
 
-    init(manager: DownloadManager) {
+    init(manager: DownloadManager, defaults: UserDefaults = .standard) {
         self.manager = manager
-        UserDefaults.standard.register(defaults: [Self.askBeforeDownloadKey: true, Self.showProgressKey: false, Self.showCompleteKey: true])
+        self.defaults = defaults
+        defaults.register(defaults: [Self.askBeforeDownloadKey: true, Self.showProgressKey: true, Self.showCompleteKey: true])
     }
 
     func confirm(_ request: IncomingDownload) {
         let draft = DownloadDraft(request: request, directory: manager.downloadDirectory)
-        guard UserDefaults.standard.bool(forKey: Self.askBeforeDownloadKey) else {
+        guard defaults.bool(forKey: Self.askBeforeDownloadKey) else {
             Task { await draft.load(using: manager); start(draft, now: true) }
             return
         }
@@ -49,13 +54,15 @@ final class Popups {
             download = manager.addMedia(page: page, optionID: optionID, fileName: draft.fileName,
                                         directory: draft.directory, note: note, start: now)
         }
-        if now, UserDefaults.standard.bool(forKey: Self.showProgressKey) { showProgress(download.id) }
+        if now, defaults.bool(forKey: Self.showProgressKey) { showProgress(download.id) }
     }
 
     func showProgress(_ id: UUID) {
         let key = "progress-\(id.uuidString)"
         if let window = windows[key] { return focus(window) }
-        present(key: key, title: "Holen", resizable: false) {
+        // Floating like the other pop-ups: Holen runs in the menu bar, so a normal
+        // window opened from a browser download would sit behind the browser.
+        present(key: key, title: "Holen", resizable: false, floating: true) {
             DownloadProgressView(id: id) { [weak self] title in
                 self?.windows[key]?.title = title
             } close: { [weak self] in
@@ -67,7 +74,7 @@ final class Popups {
 
     func finished(_ download: Download) {
         close("progress-\(download.id.uuidString)")
-        guard UserDefaults.standard.bool(forKey: Self.showCompleteKey) else { return }
+        guard defaults.bool(forKey: Self.showCompleteKey) else { return }
         let key = "complete-\(download.id.uuidString)"
         present(key: key, title: "Download complete", resizable: false, floating: true) {
             DownloadCompleteView(download: download) { [weak self] in self?.close(key) }
@@ -77,7 +84,7 @@ final class Popups {
     /// Dialogs that need an answer float above other apps: macOS no longer lets a background app
     /// bring itself to the front, so a normal window would open behind the browser.
     private func present(key: String, title: String, resizable: Bool, floating: Bool = false, @ViewBuilder content: () -> some View) {
-        let mode = AppearanceMode(rawValue: UserDefaults.standard.string(forKey: AppearanceMode.defaultsKey) ?? "") ?? .system
+        let mode = AppearanceMode(rawValue: defaults.string(forKey: AppearanceMode.defaultsKey) ?? "") ?? .system
         let host = NSHostingController(rootView: content().preferredColorScheme(mode.colorScheme))
         host.sizingOptions = .preferredContentSize
         let window = NSWindow(contentViewController: host)
@@ -85,7 +92,7 @@ final class Popups {
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.isReleasedWhenClosed = false
         window.appearance = mode.nsAppearance
-        window.center()
+        placeOnMainWindowScreen(window)
         if floating {
             // Above every normal window, on whichever desktop is showing, including over full-screen apps.
             window.level = .modalPanel
@@ -98,8 +105,28 @@ final class Popups {
         focus(window)
     }
 
+    /// Center on the screen hosting Holen's visible/key main window (for
+    /// example the iPad), else the screen under the mouse, else the main
+    /// screen. `window.center()` would always use the primary display.
+    private func placeOnMainWindowScreen(_ window: NSWindow) {
+        let mainTitles: Set<String> = Trial.enabled ? ["Holen Trial"] : ["Holen", "Holen Trial"]
+        let candidates = NSApp.windows.filter { mainTitles.contains($0.title) && $0.isVisible && $0 !== window }
+        let reference = candidates.first(where: \.isKeyWindow) ?? candidates.first
+        let target = WindowPlacement.targetScreenFrame(
+            mainWindowFrame: reference?.frame,
+            screenFrames: NSScreen.screens.map(\.visibleFrame),
+            mouseLocation: NSEvent.mouseLocation,
+            mainScreenFrame: NSScreen.main?.visibleFrame
+        )
+        if let target {
+            window.setFrame(WindowPlacement.centeredFrame(size: window.frame.size, in: target), display: true)
+        } else {
+            window.center()
+        }
+    }
+
     private func focus(_ window: NSWindow) {
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
     }

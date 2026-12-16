@@ -285,7 +285,7 @@ final class BrowserCookieTests: XCTestCase {
 
     func testYtDlpErrorsReadPlainly() {
         let tls = MediaError.extractionFailed("[generic] x: Unable to download webpage: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate; please report this issue on https://github.com/yt-dlp/yt-dlp/issues")
-        XCTAssertEqual(tls.errorDescription, "This site's security certificate isn't trusted by macOS, so MDM won't download from it")
+        XCTAssertEqual(tls.errorDescription, "This site's security certificate isn't trusted by macOS, so Holen won't download from it")
         let other = MediaError.extractionFailed("[x] 1: Video unavailable; please report this issue on https://github.com/yt-dlp")
         XCTAssertEqual(other.errorDescription, "[x] 1: Video unavailable")
     }
@@ -335,6 +335,7 @@ final class ChangedFileTests: XCTestCase {
 final class LocalServerTests: XCTestCase {
     private func request(
         method: String = "GET",
+        path: String = "/v1/ping",
         host: String?,
         origin: String? = nil,
         client: String? = "extension"
@@ -343,20 +344,36 @@ final class LocalServerTests: XCTestCase {
         headers["host"] = host
         headers["origin"] = origin
         headers[LocalServer.clientHeaderName] = client
-        return LocalServer.Request(method: method, path: "/v1/ping", headers: headers, body: Data())
+        return LocalServer.Request(method: method, path: path, headers: headers, body: Data())
     }
 
     func testOnlyPinnedExtensionOrCLIOnLoopbackIsTrusted() {
         let port = LocalServer.port
         let pinnedOrigin = "chrome-extension://\(LocalServer.defaultPinnedExtensionID)"
+        let searchOrigin = "chrome-extension://olpnlnlpgigifiifhfhncpdnndnpggkj"
+        let safariOrigin = "safari-web-extension://A1B2C3D4-E5F6-7890-ABCD-EF1234567890"
         XCTAssertTrue(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: pinnedOrigin)))
         XCTAssertTrue(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)")))
         XCTAssertTrue(LocalServer.isTrusted(request(host: "localhost:\(port)", client: "cli")))
         XCTAssertFalse(LocalServer.isTrusted(request(method: "OPTIONS", host: "127.0.0.1:\(port)", origin: pinnedOrigin)), "CORS preflight refused")
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "OPTIONS", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: searchOrigin)), "CORS preflight refused on /v1/pair")
         XCTAssertFalse(LocalServer.isTrusted(request(host: "evil.example:\(port)", origin: pinnedOrigin)), "DNS rebinding")
         XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: "https://evil.example")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: "https://evil.example")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: "http://127.0.0.1:\(port)")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: "file://")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: "null")))
         XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: "chrome-extension://otherextensionid")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: "chrome-extension://otherextensionid")))
+        XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: searchOrigin)), "Unpaired extension rejected on /v1/ping")
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/download", host: "127.0.0.1:\(port)", origin: searchOrigin)), "Unpaired extension rejected on /v1/download")
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/media/probe", host: "127.0.0.1:\(port)", origin: searchOrigin)))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/files/annotate", host: "127.0.0.1:\(port)", origin: searchOrigin)))
+        XCTAssertTrue(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: searchOrigin)))
+        XCTAssertTrue(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "localhost:\(port)", origin: safariOrigin)))
+        XCTAssertTrue(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: searchOrigin), pairedOrigins: [searchOrigin]))
         XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", origin: pinnedOrigin, client: "cli")))
+        XCTAssertFalse(LocalServer.isTrusted(request(method: "POST", path: "/v1/pair", host: "127.0.0.1:\(port)", origin: searchOrigin, client: "cli")))
         XCTAssertFalse(LocalServer.isTrusted(request(host: "127.0.0.1:\(port)", client: nil)))
     }
 
@@ -441,6 +458,183 @@ final class MediaSecurityTests: XCTestCase {
         // SHA-256 of "hello-stow"
         let expected = "7a4f7883efdb89c72f4b8c3f41a2b0d8c0f00000000000000000000000000000"
         XCTAssertThrowsError(try MediaResolver.verifySHA256(fileURL: tmp, expectedHex: expected))
+    }
+
+    func testPrepareReportsReadySecurityBlockAndFailureHonesty() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("media-prepare-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let makeFakeBinary: MediaResolver.BinaryInstaller = { directory in
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let bin = directory.appendingPathComponent("yt-dlp_macos")
+            try Data("#!/bin/sh\necho 2026.12.12\n".utf8).write(to: bin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+        }
+
+        // 1. Not set up initially before any install (when no system yt-dlp is present)
+        let unconfigured = MediaResolver(
+            supportDirectory: root.appendingPathComponent("empty"),
+            systemBinaryProvider: { nil }
+        )
+        let initialStatus = await unconfigured.verifyInstalledBinary()
+        XCTAssertEqual(initialStatus, .notSetUp)
+
+        // 2. Ready when install & version verification succeed
+        let readyResolver = MediaResolver(
+            supportDirectory: root.appendingPathComponent("ready"),
+            installer: makeFakeBinary,
+            processRunner: { _, _, _ in
+                MediaResolver.ProcessResult(status: 0, stdout: Data("2026.12.12\n".utf8))
+            },
+            systemBinaryProvider: { nil }
+        )
+        let readyStatus = await readyResolver.prepare()
+        XCTAssertEqual(readyStatus, .ready(version: "2026.12.12"))
+        XCTAssertTrue(readyStatus.isReady)
+
+        // 3. Gatekeeper / system security block (SIGKILL or binary moved to Bin)
+        let blockedResolver = MediaResolver(
+            supportDirectory: root.appendingPathComponent("blocked"),
+            installer: makeFakeBinary,
+            processRunner: { executable, _, _ in
+                try? FileManager.default.removeItem(at: executable)
+                return MediaResolver.ProcessResult(status: 9, terminationReason: .uncaughtSignal)
+            },
+            systemBinaryProvider: { nil }
+        )
+        let blockedStatus = await blockedResolver.prepare()
+        XCTAssertEqual(blockedStatus, .blockedBySystemSecurity)
+        XCTAssertFalse(blockedStatus.isReady)
+        XCTAssertEqual(
+            blockedStatus.userMessage,
+            "macOS couldn’t verify the media helper. Video and audio downloads aren’t available yet."
+        )
+
+        // 4. Download or checksum failure reports distinct failure (retryable)
+        let failingResolver = MediaResolver(
+            supportDirectory: root.appendingPathComponent("failed"),
+            installer: { _ in throw MediaError.ytDlpUnavailable("yt-dlp checksum verification failed") },
+            processRunner: { _, _, _ in MediaResolver.ProcessResult(status: 0) },
+            systemBinaryProvider: { nil }
+        )
+        let failedStatus = await failingResolver.prepare()
+        XCTAssertEqual(failedStatus, .failed("Could not set up yt-dlp: yt-dlp checksum verification failed"))
+        XCTAssertFalse(failedStatus.isReady)
+
+        // 5. Privacy & Security prompt guidance covers yt-dlp_macos, Python, and Homebrew advice
+        XCTAssertFalse(MediaSecurityPrompt.privacySecuritySettingsURLs.isEmpty)
+        XCTAssertTrue(MediaSecurityPrompt.privacySecuritySettingsURLs.allSatisfy { $0.scheme == "x-apple.systempreferences" })
+        let keptInstructions = MediaSecurityPrompt.instructions(binaryPresent: true)
+        XCTAssertTrue(keptInstructions.contains("Privacy & Security"))
+        XCTAssertTrue(keptInstructions.contains("Open Anyway"))
+        XCTAssertTrue(keptInstructions.contains("yt-dlp_macos"))
+        XCTAssertTrue(keptInstructions.contains("Python"))
+        XCTAssertTrue(keptInstructions.contains("brew install yt-dlp"))
+        XCTAssertEqual(MediaSecurityPrompt.retryButtonTitle(binaryPresent: true), "Check Again")
+
+        let trashedInstructions = MediaSecurityPrompt.instructions(binaryPresent: false)
+        XCTAssertTrue(trashedInstructions.contains("Privacy & Security"))
+        XCTAssertTrue(trashedInstructions.contains("Bin"))
+        XCTAssertTrue(trashedInstructions.contains("Python"))
+        XCTAssertTrue(trashedInstructions.contains("brew install yt-dlp"))
+        XCTAssertEqual(MediaSecurityPrompt.retryButtonTitle(binaryPresent: false), "Try Again")
+    }
+
+    func testSystemBinaryPreferredWithoutDownloadAndFallsBackWhenBroken() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("media-system-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let systemBinary = root.appendingPathComponent("brew-yt-dlp")
+        try Data("#!/bin/sh\necho 2026.03.17\n".utf8).write(to: systemBinary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: systemBinary.path)
+
+        let sampleInfoJSON = Data(#"{"title":"Clip","formats":[{"format_id":"http-360","url":"https://x.test/a.mp4","protocol":"https","ext":"mp4","height":360}]}"#.utf8)
+
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var installerCalls = 0
+            var ranExecutables: [URL] = []
+            func recordInstall() { lock.withLock { installerCalls += 1 } }
+            func recordRun(_ url: URL) { lock.withLock { ranExecutables.append(url) } }
+        }
+
+        // 1. Verified system binary skips installer download and is used by catalog() and streamJob()
+        let okRecorder = Recorder()
+        let preferredResolver = MediaResolver(
+            supportDirectory: root.appendingPathComponent("preferred"),
+            installer: { _ in okRecorder.recordInstall() },
+            processRunner: { executable, arguments, _ in
+                okRecorder.recordRun(executable)
+                if arguments.first == "--version" {
+                    return MediaResolver.ProcessResult(status: 0, stdout: Data("2026.03.17\n".utf8))
+                }
+                return MediaResolver.ProcessResult(status: 0, stdout: sampleInfoJSON)
+            },
+            systemBinaryProvider: { systemBinary }
+        )
+
+        let prepared = await preferredResolver.prepare()
+        XCTAssertEqual(prepared, .ready(version: "2026.03.17"))
+        XCTAssertEqual(okRecorder.installerCalls, 0)
+        let isInstalled = await preferredResolver.isBinaryInstalled
+        let hasFallback = await preferredResolver.hasInstalledFallbackBinary
+        XCTAssertTrue(isInstalled)
+        XCTAssertFalse(hasFallback)
+
+        let pageURL = URL(string: "https://example.com/watch?v=1")!
+        let catalog = try await preferredResolver.catalog(for: pageURL)
+        XCTAssertEqual(catalog.info.title, "Clip")
+        let streamJob = try await preferredResolver.streamJob(
+            page: pageURL,
+            format: "http-360",
+            outputBase: root.appendingPathComponent("out"),
+            speedLimit: nil
+        ) { _ in }
+        XCTAssertEqual(streamJob.executableURL, systemBinary)
+        XCTAssertEqual(okRecorder.ranExecutables, [systemBinary, systemBinary])
+        XCTAssertEqual(okRecorder.installerCalls, 0)
+
+        // 2. Broken system binary falls back cleanly to downloaded yt-dlp_macos
+        let fallbackRecorder = Recorder()
+        let fallbackSupport = root.appendingPathComponent("fallback")
+        let expectedFallbackBinary = fallbackSupport.appendingPathComponent("bin/yt-dlp/yt-dlp_macos")
+        let fallbackResolver = MediaResolver(
+            supportDirectory: fallbackSupport,
+            installer: { directory in
+                fallbackRecorder.recordInstall()
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let bin = directory.appendingPathComponent("yt-dlp_macos")
+                try Data("#!/bin/sh\necho 2026.12.12\n".utf8).write(to: bin)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+            },
+            processRunner: { executable, arguments, _ in
+                fallbackRecorder.recordRun(executable)
+                if executable == systemBinary {
+                    return MediaResolver.ProcessResult(status: 1, stderr: "broken system yt-dlp")
+                }
+                if arguments.first == "--version" {
+                    return MediaResolver.ProcessResult(status: 0, stdout: Data("2026.12.12\n".utf8))
+                }
+                return MediaResolver.ProcessResult(status: 0, stdout: sampleInfoJSON)
+            },
+            systemBinaryProvider: { systemBinary }
+        )
+
+        let fallbackStatus = await fallbackResolver.prepare()
+        XCTAssertEqual(fallbackStatus, .ready(version: "2026.12.12"))
+        XCTAssertEqual(fallbackRecorder.installerCalls, 1)
+
+        _ = try await fallbackResolver.catalog(for: pageURL)
+        let fallbackJob = try await fallbackResolver.streamJob(
+            page: pageURL,
+            format: "http-360",
+            outputBase: root.appendingPathComponent("out2"),
+            speedLimit: nil
+        ) { _ in }
+        XCTAssertEqual(fallbackJob.executableURL, expectedFallbackBinary)
+        XCTAssertTrue(fallbackRecorder.ranExecutables.contains(expectedFallbackBinary))
     }
 }
 
@@ -770,6 +964,14 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
         )
         XCTAssertEqual(replayStatus, 403)
 
+        XCTAssertFalse(f.authStore.hasRecentExtensionPing)
+        let (cliPingStatus, _) = try await sendHTTP(
+            method: "GET", port: f.port, path: "/v1/ping",
+            headers: ["X-Stow-Client": "cli", "Authorization": "Bearer \(f.authStore.currentAPIToken())"]
+        )
+        XCTAssertEqual(cliPingStatus, 200)
+        XCTAssertFalse(f.authStore.hasRecentExtensionPing)
+
         // 4. Paired token accesses /v1/ping -> 200; media endpoints gated -> 403 when Media is OFF.
         let (pingStatus, pingJSON) = try await sendHTTP(
             method: "GET",
@@ -778,6 +980,7 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
             headers: ["X-Stow-Client": "extension", "Authorization": "Bearer \(extToken)"]
         )
         XCTAssertEqual(pingStatus, 200)
+        XCTAssertTrue(f.authStore.hasRecentExtensionPing)
         XCTAssertEqual(pingJSON["app"] as? String, "Stow")
         XCTAssertEqual(pingJSON["mediaEnabled"] as? Bool, false)
 
@@ -799,6 +1002,179 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
             body: ["pageURL": "https://example.com/video", "optionID": "18"]
         )
         XCTAssertEqual(mediaDLStatus, 403)
+    }
+
+    @MainActor
+    func testNonPinnedSearchAndSafariExtensionsPairPersistAndBruteForceRotates() async throws {
+        let f = try await makeFixture()
+        defer {
+            f.server.stop()
+            UserDefaults.standard.removePersistentDomain(forName: f.suiteName)
+            try? FileManager.default.removeItem(at: f.tempRoot)
+        }
+
+        let searchOrigin = "chrome-extension://olpnlnlpgigifiifhfhncpdnndnpggkj"
+        let safariOriginUpper = "safari-web-extension://A1B2C3D4-E5F6-7890-ABCD-EF1234567890"
+        let safariOriginLower = "safari-web-extension://a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        let strayValidOrigin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        // 1. Unpaired non-pinned extension origin is rejected on normal routes.
+        let (unpairedPing, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin, "Authorization": "Bearer fake"]
+        )
+        XCTAssertEqual(unpairedPing, 403)
+
+        // 2. Web origins, invalid extension IDs, OPTIONS, and CLI with Origin remain blocked on /v1/pair.
+        let initialCode = f.authStore.currentPairingCode()
+        for badOrigin in ["https://evil.example", "http://127.0.0.1:\(f.port)", "file://", "null", "chrome-extension://otherextensionid"] {
+            let (status, _) = try await sendHTTP(
+                method: "POST",
+                port: f.port,
+                path: "/v1/pair",
+                headers: ["X-Stow-Client": "extension", "Origin": badOrigin],
+                body: ["pairingCode": initialCode]
+            )
+            XCTAssertEqual(status, 403, "Expected 403 for origin \(badOrigin)")
+        }
+
+        let (optionsStatus, _) = try await sendHTTP(
+            method: "OPTIONS",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin]
+        )
+        XCTAssertEqual(optionsStatus, 403)
+
+        let (cliOriginStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "cli", "Origin": searchOrigin],
+            body: ["pairingCode": initialCode]
+        )
+        XCTAssertEqual(cliOriginStatus, 403)
+
+        // 3. Brute-force guard: 4 wrong attempts keep code; 5th rotates activePairingCode.
+        for attempt in 1...4 {
+            let (badStatus, _) = try await sendHTTP(
+                method: "POST",
+                port: f.port,
+                path: "/v1/pair",
+                headers: ["X-Stow-Client": "extension", "Origin": searchOrigin],
+                body: ["pairingCode": "WRONG\(attempt)00"]
+            )
+            XCTAssertEqual(badStatus, 403)
+            XCTAssertEqual(f.authStore.currentPairingCode(), initialCode)
+        }
+        let (fifthBadStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin],
+            body: ["pairingCode": "WRONG500"]
+        )
+        XCTAssertEqual(fifthBadStatus, 403)
+        let rotatedCode = f.authStore.currentPairingCode()
+        XCTAssertNotEqual(rotatedCode, initialCode)
+
+        // Old code no longer works after rotation.
+        let (staleStatus, _) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin],
+            body: ["pairingCode": initialCode]
+        )
+        XCTAssertEqual(staleStatus, 403)
+
+        // 4. Search extension pairs with valid code, persists 0600 extension-origins.json, and passes /v1/ping.
+        let (searchPairStatus, searchPairJSON) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin],
+            body: ["pairingCode": rotatedCode]
+        )
+        XCTAssertEqual(searchPairStatus, 200)
+        let searchToken = try XCTUnwrap(searchPairJSON["token"] as? String)
+        XCTAssertTrue(f.authStore.isTrustedExtensionOrigin(searchOrigin))
+
+        var st = Darwin.stat()
+        XCTAssertEqual(stat(f.authStore.extensionOriginsURL.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        let (searchPingStatus, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin, "Authorization": "Bearer \(searchToken)"]
+        )
+        XCTAssertEqual(searchPingStatus, 200)
+
+        // Stray unpaired extension origin is still rejected even with a valid token.
+        let (strayPingStatus, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": strayValidOrigin, "Authorization": "Bearer \(searchToken)"]
+        )
+        XCTAssertEqual(strayPingStatus, 403)
+
+        // 5. Safari Web Extension pairs and normalizes uppercase UUID host.
+        let safariCode = f.authStore.currentPairingCode()
+        let (safariPairStatus, safariPairJSON) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": safariOriginUpper],
+            body: ["pairingCode": safariCode]
+        )
+        XCTAssertEqual(safariPairStatus, 200)
+        let safariToken = try XCTUnwrap(safariPairJSON["token"] as? String)
+        XCTAssertTrue(f.authStore.isTrustedExtensionOrigin(safariOriginLower))
+
+        let (safariPingStatus, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": safariOriginLower, "Authorization": "Bearer \(safariToken)"]
+        )
+        XCTAssertEqual(safariPingStatus, 200)
+
+        // 6. Persistence across BridgeAuthStore reload + new LocalServer instance.
+        f.server.stop()
+        let reloadedAuth = BridgeAuthStore(supportDirectory: f.support)
+        XCTAssertTrue(reloadedAuth.isTrustedExtensionOrigin(searchOrigin))
+        XCTAssertTrue(reloadedAuth.isTrustedExtensionOrigin(safariOriginUpper))
+        let reloadedHandler = ExtensionAPI.handler(
+            for: f.manager,
+            authStore: reloadedAuth,
+            watchedRoots: { [f.downloads] },
+            mediaEnabled: { false },
+            onRequest: { _ in }
+        )
+        let reloadedServer = LocalServer(port: 0, authStore: reloadedAuth, handler: reloadedHandler)
+        let reloadedPort = try await reloadedServer.startAndWait()
+        defer { reloadedServer.stop() }
+
+        let (persistedSearchPing, _) = try await sendHTTP(
+            method: "GET",
+            port: reloadedPort,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin, "Authorization": "Bearer \(searchToken)"]
+        )
+        XCTAssertEqual(persistedSearchPing, 200)
+
+        let (persistedSafariPing, _) = try await sendHTTP(
+            method: "GET",
+            port: reloadedPort,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": safariOriginUpper, "Authorization": "Bearer \(safariToken)"]
+        )
+        XCTAssertEqual(persistedSafariPing, 200)
     }
 
     @MainActor
@@ -980,5 +1356,210 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
             }
             XCTAssertEqual(status, 403)
         }
+    }
+
+    func testPerBrowserDiscoveryDeduplicatesAndIgnoresNonBrowsers() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("browser-discovery-\(UUID().uuidString)")
+        let dirA = root.appendingPathComponent("AppsA")
+        let dirB = root.appendingPathComponent("AppsB")
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func makeApp(_ name: String, bundleID: String, in dir: URL) throws {
+            let contents = dir.appendingPathComponent("\(name).app/Contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            let plist: [String: Any] = ["CFBundleIdentifier": bundleID, "CFBundleName": name]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+        }
+
+        try makeApp("Google Chrome", bundleID: "com.google.Chrome", in: dirA)
+        try makeApp("Search", bundleID: "com.officecommun.search", in: dirA)
+        try makeApp("Safari", bundleID: "com.apple.Safari", in: dirA)
+        try makeApp("Obsidian", bundleID: "md.obsidian", in: dirA)
+        try makeApp("Google Chrome Duplicate", bundleID: "com.google.Chrome", in: dirB)
+
+        let discovered = BrowserCatalog.discoverInstalledBrowsers(searchDirectories: [dirA, dirB])
+        XCTAssertEqual(discovered.map(\.id), [
+            "com.google.Chrome",
+            "com.officecommun.search",
+            "com.apple.Safari",
+        ])
+        XCTAssertEqual(discovered.first?.appURL.lastPathComponent, "Google Chrome.app")
+    }
+
+    @MainActor
+    func testPerBrowserConnectionsBackfillAndIndividualRevocation() async throws {
+        let f = try await makeFixture()
+        defer {
+            f.server.stop()
+            UserDefaults.standard.removePersistentDomain(forName: f.suiteName)
+            try? FileManager.default.removeItem(at: f.tempRoot)
+        }
+
+        let chromeOrigin = "chrome-extension://\(LocalServer.defaultPinnedExtensionID)"
+        let searchOrigin = "chrome-extension://olpnlnlpgigifiifhfhncpdnndnpggkj"
+        let now = Date()
+
+        // Installed synthetic browser catalog
+        let installed = [
+            InstalledBrowser(
+                browser: BrowserCatalog.supportedBrowsers.first { $0.id == "com.google.Chrome" }!,
+                appURL: URL(fileURLWithPath: "/Applications/Google Chrome.app")
+            ),
+            InstalledBrowser(
+                browser: BrowserCatalog.supportedBrowsers.first { $0.id == "com.officecommun.search" }!,
+                appURL: URL(fileURLWithPath: "/Applications/Search.app")
+            ),
+            InstalledBrowser(
+                browser: BrowserCatalog.supportedBrowsers.first { $0.id == "com.brave.Browser" }!,
+                appURL: URL(fileURLWithPath: "/Applications/Brave Browser.app")
+            ),
+            InstalledBrowser(
+                browser: BrowserCatalog.supportedBrowsers.first { $0.id == "com.apple.Safari" }!,
+                appURL: URL(fileURLWithPath: "/Applications/Safari.app")
+            ),
+        ]
+
+        // 1. Pair two distinct Chrome profiles and Search via /v1/pair
+        let (_, chromePair1) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": chromeOrigin],
+            body: ["pairingCode": f.authStore.currentPairingCode(), "browserName": "Chrome", "instanceID": "chrome-prof-1"]
+        )
+        let chromeToken1 = try XCTUnwrap(chromePair1["token"] as? String)
+
+        let (_, chromePair2) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": chromeOrigin],
+            body: ["pairingCode": f.authStore.currentPairingCode(), "browserName": "Chrome", "instanceID": "chrome-prof-2"]
+        )
+        let chromeToken2 = try XCTUnwrap(chromePair2["token"] as? String)
+
+        let (_, searchPair) = try await sendHTTP(
+            method: "POST",
+            port: f.port,
+            path: "/v1/pair",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin],
+            body: ["pairingCode": f.authStore.currentPairingCode(), "browserName": "Search", "instanceID": "search-prof-1"]
+        )
+        let searchToken = try XCTUnwrap(searchPair["token"] as? String)
+
+        var st = Darwin.stat()
+        XCTAssertEqual(stat(f.authStore.extensionConnectionsURL.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        let rowsNow = BrowserCatalog.resolveRows(installedBrowsers: installed, connections: f.authStore.allConnections(), now: now)
+        XCTAssertEqual(rowsNow.first { $0.id == "com.google.Chrome" }?.state, .connected(activeCount: 2, totalCount: 2))
+        XCTAssertEqual(rowsNow.first { $0.id == "com.officecommun.search" }?.state, .connected(activeCount: 1, totalCount: 1))
+        XCTAssertEqual(rowsNow.first { $0.id == "com.brave.Browser" }?.state, .notConnected)
+        XCTAssertEqual(rowsNow.first { $0.id == "com.apple.Safari" }?.state, .setupUnavailable)
+
+        // Past active window -> Paired · Not active (never lost)
+        let rowsLater = BrowserCatalog.resolveRows(
+            installedBrowsers: installed,
+            connections: f.authStore.allConnections(),
+            now: now.addingTimeInterval(BrowserCatalog.activeConnectionWindow + 15)
+        )
+        XCTAssertEqual(rowsLater.first { $0.id == "com.google.Chrome" }?.state, .pairedInactive(totalCount: 2))
+
+        // 2. Revoke only Chrome profile 1 -> Chrome profile 2 and Search stay connected (200), profile 1 returns 401
+        let chromeConn1 = try XCTUnwrap(f.authStore.allConnections().first { $0.instanceID == "chrome-prof-1" })
+        XCTAssertTrue(f.authStore.disconnectConnection(id: chromeConn1.id))
+
+        let (c1Status, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": chromeOrigin, "Authorization": "Bearer \(chromeToken1)"]
+        )
+        XCTAssertEqual(c1Status, 401)
+
+        let (c2Status, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": chromeOrigin, "Authorization": "Bearer \(chromeToken2)"]
+        )
+        XCTAssertEqual(c2Status, 200)
+
+        // 3. Revoke Search -> removes Search origin too (returns 403 Forbidden instead of passing origin check)
+        let searchConn = try XCTUnwrap(f.authStore.allConnections().first { $0.instanceID == "search-prof-1" })
+        XCTAssertTrue(f.authStore.disconnectConnection(id: searchConn.id))
+        let (searchAfterDisconnect, _) = try await sendHTTP(
+            method: "GET",
+            port: f.port,
+            path: "/v1/ping",
+            headers: ["X-Stow-Client": "extension", "Origin": searchOrigin, "Authorization": "Bearer \(searchToken)"]
+        )
+        XCTAssertEqual(searchAfterDisconnect, 403)
+
+        // 4. Legacy token without extension-connections.json shows as "Other browser connection", then backfills on /v1/ping
+        let legacySupport = f.tempRoot.appendingPathComponent("legacy-support")
+        try FileManager.default.createDirectory(at: legacySupport, withIntermediateDirectories: true)
+        let legacyToken = "legacy-hex-token-001"
+        try JSONEncoder().encode([legacyToken]).write(to: legacySupport.appendingPathComponent("extension-tokens.json"))
+        let legacyAuth = BridgeAuthStore(supportDirectory: legacySupport)
+        let legacyRowsBefore = BrowserCatalog.resolveRows(installedBrowsers: installed, connections: legacyAuth.allConnections())
+        let otherRow = try XCTUnwrap(legacyRowsBefore.first { $0.isOtherConnectionRow })
+        XCTAssertEqual(otherRow.title, "Other browser connection")
+        XCTAssertEqual(otherRow.state, .pairedInactive(totalCount: 1))
+
+        legacyAuth.recordExtensionActivity(
+            token: legacyToken,
+            origin: searchOrigin,
+            browserName: "Search",
+            instanceID: "search-upgraded",
+            now: now
+        )
+        let legacyRowsAfter = BrowserCatalog.resolveRows(installedBrowsers: installed, connections: legacyAuth.allConnections(), now: now)
+        XCTAssertFalse(legacyRowsAfter.contains { $0.isOtherConnectionRow })
+        XCTAssertEqual(legacyRowsAfter.first { $0.id == "com.officecommun.search" }?.state, .connected(activeCount: 1, totalCount: 1))
+    }
+
+    func testPairingCodeCooldownLifecycleAndCodeValidity() throws {
+        var cooldown = PairingCodeCooldown()
+        XCTAssertEqual(cooldown.durationSeconds, 30)
+        XCTAssertEqual(cooldown.remainingSeconds, 30)
+        XCTAssertFalse(cooldown.isEnabled)
+        XCTAssertEqual(cooldown.buttonLabel, "Generate again in 30s")
+
+        cooldown.tick()
+        XCTAssertEqual(cooldown.remainingSeconds, 29)
+        XCTAssertFalse(cooldown.isEnabled)
+        XCTAssertEqual(cooldown.buttonLabel, "Generate again in 29s")
+
+        for _ in 0..<29 {
+            cooldown.tick()
+        }
+        XCTAssertEqual(cooldown.remainingSeconds, 0)
+        XCTAssertTrue(cooldown.isEnabled)
+        XCTAssertEqual(cooldown.buttonLabel, "Generate again")
+
+        // Extra ticks never drop below zero.
+        cooldown.tick()
+        XCTAssertEqual(cooldown.remainingSeconds, 0)
+        XCTAssertTrue(cooldown.isEnabled)
+
+        // Reset restores the 30-second cooldown.
+        cooldown.reset()
+        XCTAssertEqual(cooldown.remainingSeconds, 30)
+        XCTAssertFalse(cooldown.isEnabled)
+        XCTAssertEqual(cooldown.buttonLabel, "Generate again in 30s")
+
+        // Pairing code stays valid until paired or explicitly rotated.
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("pairing-cooldown-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let authStore = BridgeAuthStore(supportDirectory: tempDir)
+        let originalCode = authStore.currentPairingCode()
+        XCTAssertEqual(authStore.currentPairingCode(), originalCode)
+        let rotatedCode = authStore.rotatePairingCode()
+        XCTAssertNotEqual(rotatedCode, originalCode)
+        XCTAssertEqual(authStore.currentPairingCode(), rotatedCode)
     }
 }

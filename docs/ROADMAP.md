@@ -21,7 +21,6 @@ This is a working plan, not a commitment that every proposal will ship. Safety g
 
 - Native Safari Web Extension after signing prerequisites and browser verification.
 - Torrent support, deferred from v1, with no built-in torrent search in the working baseline. Assess dependencies, safety and UX before selecting an implementation.
-- A downloadable compact open MLX model as a contingency for on-device classification where appropriate; evaluate accuracy, hardware, privacy and resource use first.
 - Expand the existing custom-rules work into a clearer rules builder and folder templates, including per-domain or per-project routing. Existing UI/code should not be mistaken for a finished v1.1 feature.
 
 ## v1.2 and beyond: ideas for evaluation

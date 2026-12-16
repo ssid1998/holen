@@ -51,8 +51,8 @@ final class AIHoldoutTests: XCTestCase {
             ("presentation-outline", "Introduction, background, key points and conclusion.", "Documents"),
             ("meeting-agenda", "Welcome, updates, discussion, closing.", "Documents")
         ]
-        let model = ProcessInfo.processInfo.environment["STOW_EVAL_MODEL"] ?? "apple"
-        let engine: any AIClassificationEngine = model == "apple" ? AppleClassificationEngine() : OllamaClassificationEngine(model: model)
+        let model = "apple"
+        let engine = AppleClassificationEngine()
         let folders = ["Code", "Documents", "Images", "Invoices", "Research"]
         var correct = 0
         var missing = 0

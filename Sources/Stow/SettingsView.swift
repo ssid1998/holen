@@ -1,5 +1,6 @@
 import AppKit
 import MDMCore
+import StowAppSupport
 import StowOrganizer
 import SwiftUI
 
@@ -10,28 +11,21 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var scheme
     let authStore: BridgeAuthStore
     @AppStorage(Popups.askBeforeDownloadKey) private var askBeforeDownload = true
-    @AppStorage(Popups.showProgressKey) private var showProgress = false
+    @AppStorage(Popups.showProgressKey) private var showProgress = true
     @AppStorage(Popups.showCompleteKey) private var showComplete = true
     @AppStorage(SecureDNSProxy.enabledKey) private var useSecureDNS = false
     @AppStorage(MediaResolver.enabledKey) private var mediaDownloadsEnabled = false
+    @AppStorage(MediaResolver.verifiedVersionKey) private var mediaVerifiedVersion = ""
     @AppStorage(AppearanceMode.defaultsKey) private var appearanceMode = AppearanceMode.system.rawValue
     @AppStorage(StowAccentOption.defaultsKey) private var accentOption = StowAccentOption.amber.rawValue
     @AppStorage(OrganizerModel.watchDesktopKey) private var watchDesktop = false
-    @AppStorage("aiSortingEnabled") private var aiEnabled = false
-    @AppStorage("aiEngine") private var aiEngine = AIEngineChoice.apple.rawValue
-    @AppStorage("aiOllamaModel") private var ollamaModel = "llama3.2"
-    @AppStorage("aiCloudEndpoint") private var cloudEndpoint = ""
-    @AppStorage("aiCloudModel") private var cloudModel = ""
-    @AppStorage("aiCloudSnippet") private var cloudSnippet = false
-    @State private var apiKey = ""
-    @State private var keyMessage = ""
-    @State private var aiStatusMessage = ""
-    @State private var detectedOllamaModels: [String] = []
-    @State private var checkingAI = false
-    @State private var pairingCode = ""
+    @AppStorage(OrganizerModel.aiSortingKey) private var aiEnabled = true
     @State private var dockEnabled = false
     @State private var dockBusy = false
     @State private var dockMessage = ""
+    @State private var mediaStatus: MediaSetupStatus = .notSetUp
+    @State private var mediaBusy = false
+    @State private var mediaBinaryPresent = false
 
     var body: some View {
         TabView {
@@ -42,20 +36,24 @@ struct SettingsView: View {
             media.disabled(organizer.isIsolated).tabItem { Label("Media", systemImage: "play.rectangle") }
         }
         .frame(width: 620, height: 520)
-        .onChange(of: aiEnabled) { _, _ in updateAI(); aiStatusMessage = "" }
-        .onChange(of: aiEngine) { _, _ in updateAI(); aiStatusMessage = ""; refreshOllamaModelsIfNeeded() }
-        .onChange(of: ollamaModel) { _, _ in updateAI() }
-        .onChange(of: cloudEndpoint) { _, _ in updateAI() }
-        .onChange(of: cloudModel) { _, _ in updateAI() }
-        .onChange(of: cloudSnippet) { _, _ in updateAI() }
+        .onChange(of: aiEnabled) { _, enabled in
+            Task { await organizer.configureAI(enabled: enabled) }
+        }
         .onChange(of: watchDesktop) { _, enabled in
-            organizer.watchDesktop = enabled
-            if organizer.isWatching { organizer.startAutomaticSorting(manager: manager) }
+            Task {
+                if enabled {
+                    do { try await organizer.planner.enableNewArrivals(in: organizer.desktopDirectory) }
+                    catch {
+                        watchDesktop = false
+                        organizer.message = "Holen couldn’t read Desktop. Check Files & Folders access in System Settings."
+                        return
+                    }
+                }
+                organizer.watchDesktop = watchDesktop
+                if organizer.isWatching { organizer.startAutomaticSorting(manager: manager) }
+            }
         }
         .onChange(of: useSecureDNS) { _, enabled in if enabled { try? SecureDNSProxy.shared.ensureStarted() } }
-        .onChange(of: mediaDownloadsEnabled) { _, enabled in
-            if enabled { let media = manager.media; Task.detached(priority: .utility) { await media.prepare() } }
-        }
     }
 
     private var general: some View {
@@ -75,10 +73,16 @@ struct SettingsView: View {
                 #if !STOW_BETA
                 Toggle("Also watch ~/Desktop", isOn: $watchDesktop)
                 #endif
+                Button("Run Setup…") {
+                    organizer.requestMainAction(.showOnboarding)
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
                 Text("Existing subfolders are untouched. Browser downloads wait 5 s after finishing; script writes wait 120 s.").font(.caption).foregroundStyle(.secondary)
                 Button("Tidy Downloads…") {
+                    organizer.requestMainAction(.showTidy)
                     openWindow(id: "main")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NotificationCenter.default.post(name: .showTidy, object: nil) }
+                    NSApp.activate(ignoringOtherApps: true)
                 }
                 #if STOW_BETA
                 Text("Drag sorted files from Recent Downloads in the menu bar. Your Dock stays unchanged.").font(.callout)
@@ -142,75 +146,17 @@ struct SettingsView: View {
     private var sorting: some View {
         Form {
             Section("Smart sorting") {
-                Toggle("Suggest AI categories in preview", isOn: $aiEnabled)
-                Text("AI suggestions are reviewed before files move. Automatic sorting uses offline rules.").font(.callout).foregroundStyle(.secondary)
-                if aiEnabled {
-                    Picker("Engine", selection: $aiEngine) {
-                        Text("Apple on-device").tag(AIEngineChoice.apple.rawValue)
-                        Text("Ollama on this Mac").tag(AIEngineChoice.ollama.rawValue)
-                        if !organizer.isIsolated { Text("Your cloud provider").tag(AIEngineChoice.byok.rawValue) }
-                    }
-                    if aiEngine == AIEngineChoice.ollama.rawValue {
-                        TextField("Ollama model", text: $ollamaModel)
-                        if !detectedOllamaModels.isEmpty {
-                            Picker("Installed models", selection: $ollamaModel) {
-                                ForEach(detectedOllamaModels, id: \.self) { model in
-                                    Text(model).tag(model)
-                                }
-                            }
-                        }
-                    }
-                    if aiEngine == AIEngineChoice.byok.rawValue {
-                        Text("File names and source details will be sent to your selected provider.").foregroundStyle(.secondary)
-                        TextField("HTTPS chat-completions endpoint", text: $cloudEndpoint)
-                        TextField("Model name", text: $cloudModel)
-                        HStack {
-                            SecureField("API key", text: $apiKey)
-                            Button("Save Key") {
-                                do { try AIKeychain.save(apiKey); apiKey = ""; keyMessage = "Saved in Keychain." }
-                                catch { keyMessage = "Could not save the key." }
-                            }
-                        }
-                        if !keyMessage.isEmpty { Text(keyMessage).font(.caption) }
-                        Toggle("Also send a short text preview", isOn: $cloudSnippet)
-                    } else {
-                        Text("Uses the file name, source details and a short text preview. Processing stays on this Mac.").font(.callout).foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Button(checkingAI ? "Checking…" : "Check Availability") {
-                            checkingAI = true
-                            Task {
-                                if aiEngine == AIEngineChoice.ollama.rawValue {
-                                    detectedOllamaModels = await organizer.installedOllamaModels()
-                                }
-                                aiStatusMessage = await organizer.checkAIAvailability(
-                                    engine: aiEngine,
-                                    ollamaModel: ollamaModel,
-                                    cloudEndpoint: cloudEndpoint,
-                                    cloudModel: cloudModel
-                                )
-                                checkingAI = false
-                            }
-                        }.disabled(checkingAI)
-                        if !aiStatusMessage.isEmpty {
-                            Text(aiStatusMessage).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
+                SortingChoice(enabled: $aiEnabled)
+                Text("Preview Tidy lets you choose which existing files to move.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
-        }.formStyle(.grouped).onAppear { refreshOllamaModelsIfNeeded() }
+        }.formStyle(.grouped)
     }
 
     private var browsers: some View {
         Form {
             Section("Browser extension") {
-                Text("Load the bundled extension in Chrome, Brave, Arc or Dia using the browser's extension settings.").font(.callout)
-                HStack {
-                    Button("Show Extension Folder") { NSWorkspace.shared.activateFileViewerSelecting([ExtensionInstaller.installedURL]) }
-                    Button("Copy Path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(ExtensionInstaller.installedURL.path, forType: .string) }
-                }
-                LabeledContent("Pairing code", value: pairingCode)
-                Button("New pairing code") { pairingCode = authStore.rotatePairingCode() }
+                if !organizer.isIsolated { BrowserSetupView(authStore: authStore) }
             }
             Section("Command line") {
                 Text("Use the bundled stow helper to start downloads or annotate and hold files.").font(.callout)
@@ -223,21 +169,77 @@ struct SettingsView: View {
                 Toggle("Use secure DNS (Cloudflare 1.1.1.1)", isOn: $useSecureDNS)
                 Text("Off by default. When enabled, DNS lookups use Cloudflare.").font(.callout).foregroundStyle(.secondary)
             }
-        }.formStyle(.grouped).onAppear { pairingCode = authStore.currentPairingCode() }
+        }.formStyle(.grouped)
     }
 
     private var media: some View {
         Form {
-            Toggle("Enable video/audio downloads (yt-dlp)", isOn: $mediaDownloadsEnabled)
-            Text("Off by default. Turning this on downloads and verifies yt-dlp.").font(.callout).foregroundStyle(.secondary)
-        }.formStyle(.grouped)
+            Toggle("Enable video and audio downloads", isOn: Binding(
+                get: { mediaDownloadsEnabled },
+                set: { enabled in
+                    if enabled {
+                        Task { await enableAndVerifyMedia() }
+                    } else {
+                        mediaDownloadsEnabled = false
+                        mediaVerifiedVersion = ""
+                        mediaStatus = .notSetUp
+                        mediaBinaryPresent = false
+                    }
+                }
+            ))
+            .disabled(mediaBusy)
+
+            Text("Off by default. Turning this on prepares and verifies the media helper (using an existing yt-dlp if installed).")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            MediaSetupStatusView(
+                status: mediaBusy ? .preparing : mediaStatus,
+                binaryPresent: mediaBinaryPresent,
+                showRetryInline: !mediaBusy
+            ) {
+                Task { await enableAndVerifyMedia() }
+            }
+        }
+        .formStyle(.grouped)
+        .task {
+            await syncMediaReadiness()
+        }
     }
-    private func updateAI() {
-        Task { await organizer.configureAI(enabled: aiEnabled, engine: aiEngine, ollamaModel: ollamaModel, cloudEndpoint: cloudEndpoint, cloudModel: cloudModel, cloudSnippet: cloudSnippet) }
+
+    @MainActor
+    private func enableAndVerifyMedia() async {
+        mediaBusy = true
+        mediaStatus = .preparing
+        let status = await manager.media.prepare()
+        mediaBinaryPresent = await manager.media.hasInstalledFallbackBinary
+        mediaStatus = status
+        if case .ready(let version) = status {
+            mediaDownloadsEnabled = true
+            mediaVerifiedVersion = version
+        } else {
+            mediaDownloadsEnabled = false
+            mediaVerifiedVersion = ""
+        }
+        mediaBusy = false
     }
-    private func refreshOllamaModelsIfNeeded() {
-        guard aiEngine == AIEngineChoice.ollama.rawValue else { return }
-        Task { detectedOllamaModels = await organizer.installedOllamaModels() }
+
+    @MainActor
+    private func syncMediaReadiness() async {
+        guard !mediaBusy else { return }
+        let binaryInstalled = await manager.media.isBinaryInstalled
+        mediaBinaryPresent = await manager.media.hasInstalledFallbackBinary
+        guard mediaDownloadsEnabled else {
+            mediaStatus = .notSetUp
+            return
+        }
+        if !binaryInstalled || mediaVerifiedVersion.isEmpty {
+            mediaDownloadsEnabled = false
+            mediaVerifiedVersion = ""
+            mediaStatus = .notSetUp
+        } else {
+            mediaStatus = .ready(version: mediaVerifiedVersion)
+        }
     }
     private func chooseFolder() {
         let panel = NSOpenPanel()
@@ -245,6 +247,33 @@ struct SettingsView: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.directoryURL = manager.downloadDirectory
-        if panel.runModal() == .OK, let url = panel.url { manager.downloadDirectory = url }
+        panel.title = "Choose Downloads Folder"
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            do {
+                try await organizer.planner.enableNewArrivals(in: url)
+                manager.downloadDirectory = url
+            } catch {
+                organizer.message = "Holen couldn’t read the selected folder or save its baseline."
+            }
+        }
+    }
+}
+
+struct SortingChoice: View {
+    @Binding var enabled: Bool
+
+    var body: some View {
+        Toggle("Use Apple Intelligence for sorting", isOn: $enabled)
+        Text(detail).font(.callout).foregroundStyle(.secondary)
+    }
+
+    private var detail: String {
+        guard enabled else { return "Holen sorts new downloads using offline rules." }
+        guard AppleClassificationEngine.isAvailable else {
+            return "Apple Intelligence is unavailable. Holen uses offline rules."
+        }
+        return "Holen uses file names and short text excerpts on this Mac to sort new downloads."
     }
 }

@@ -1,4 +1,5 @@
 import MDMCore
+import StowAppSupport
 import StowOrganizer
 import SwiftUI
 
@@ -6,6 +7,7 @@ import SwiftUI
 enum SidebarItem: Hashable {
     case all, unfinished, torrents, finished, media, rules, undo
     case category(MDMCore.Category)
+    case folder(URL)
 
     func includes(_ download: Download) -> Bool {
         switch self {
@@ -17,6 +19,7 @@ enum SidebarItem: Hashable {
             if case .media = download.source { return true }
             return download.category == .video || download.category == .music
         case .category(let category): return download.category == category
+        case .folder(let folder): return download.directory.standardizedFileURL.resolvingSymlinksInPath() == folder.standardizedFileURL.resolvingSymlinksInPath()
         case .rules, .undo: return false
         }
     }
@@ -29,6 +32,7 @@ enum SidebarItem: Hashable {
         case .finished: "Completed"
         case .media: "Media"
         case .category(let category): category.title
+        case .folder(let folder): folder.lastPathComponent
         case .rules: "Rules"
         case .undo: "Undo Log"
         }
@@ -42,6 +46,7 @@ enum SidebarItem: Hashable {
         case .finished: .completed
         case .media: .media
         case .category(let category): StowGlyph(category: category)
+        case .folder: .folder
         case .rules: .rules
         case .undo: .undoLog
         }
@@ -49,17 +54,21 @@ enum SidebarItem: Hashable {
 }
 
 struct MainView: View {
+    let authStore: BridgeAuthStore
     @Environment(DownloadManager.self) private var manager
     @Environment(TorrentManager.self) private var torrentManager
     @Environment(Popups.self) private var popups
     @Environment(OrganizerModel.self) private var organizer
+    @Environment(\.openSettings) private var openSettings
     @State private var sidebar: SidebarItem = .all
+    @State private var confirmedFolders: [String] = []
     @State private var selection: Set<UUID> = []
     @State private var torrentSelection: Set<UUID> = []
     @State private var showingAdd = false
     @State private var showingTidy = false
-    @State private var showingWelcome = false
-    @AppStorage("hasSeenWelcome") private var hasSeenWelcome = false
+    @AppStorage("skippedSortingSetup") private var skipped = false
+    @State private var welcomeOverride: Bool?
+    @AppStorage(OrganizerModel.onboardingKey) private var onboardingComplete = false
     @State private var allExpanded = true
     @AppStorage("sidebarCollapsed") private var sidebarCollapsed = false
     @State private var search = ""
@@ -87,7 +96,57 @@ struct MainView: View {
         return torrentSelection.isEmpty ? torrentManager.tasks.first(where: \.state.isActive) : nil
     }
 
+    private var welcomeShowing: Bool { welcomeOverride ?? (!onboardingComplete && !skipped) }
+
+    /// Deterministic pending-action consumption (replaces 0.3s timed
+    /// notifications): MenuBarPopover/Settings set
+    /// `organizer.pendingMainAction` before opening the main window, and
+    /// MainView consumes it on appear and whenever it changes. A Tidy
+    /// request made while onboarding is showing stays pending until
+    /// onboarding finishes, instead of being lost or bypassing setup.
+    private func consumePendingMainAction() {
+        guard let action = organizer.pendingMainAction else { return }
+        if action == .showTidy && welcomeShowing { return }
+        _ = organizer.consumePendingMainAction()
+        switch action {
+        case .showTidy: showingTidy = true
+        case .showOnboarding: welcomeOverride = true
+        }
+    }
+
     var body: some View {
+        Group {
+        if welcomeOverride ?? (!onboardingComplete && !skipped) {
+            OnboardingView(authStore: authStore) { tidy in
+                welcomeOverride = false
+                showingTidy = tidy
+                consumePendingMainAction()
+            }
+        } else {
+            workspace
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if Trial.enabled {
+                        HStack {
+                            Text("Trial").bold()
+                            Text("Temporary files only. Each launch starts fresh.").foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Show Files") { NSWorkspace.shared.open(manager.downloadDirectory) }
+                            Button("Tidy Downloads…") { NotificationCenter.default.post(name: .showTidy, object: nil) }
+                        }.padding(12).background(.bar)
+                    }
+                }
+                .onAppear { refreshFolders() }
+                .onReceive(NotificationCenter.default.publisher(for: .showOnboarding)) { _ in
+                    welcomeOverride = true
+                }
+        }
+        }
+        .onAppear { consumePendingMainAction() }
+        .onChange(of: organizer.pendingMainAction) { _, _ in consumePendingMainAction() }
+        .onChange(of: onboardingComplete) { _, _ in consumePendingMainAction() }
+    }
+
+    private var workspace: some View {
         HStack(spacing: 0) {
             if !sidebarCollapsed {
                 categories.frame(width: Theme.Metrics.sidebarWidth)
@@ -114,11 +173,15 @@ struct MainView: View {
                     }
                 }
                 else {
-                    DownloadTable(downloads: visible, selection: $selection)
-                    Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
+                    if visible.isEmpty {
+                        emptyTransfers
+                    } else {
+                        DownloadTable(downloads: visible, selection: $selection)
+                    }
+                    if !visible.isEmpty || drawerDownload != nil { Divider() }
                     if let download = drawerDownload {
                         DetailsDrawer(download: download)
-                    } else {
+                    } else if !visible.isEmpty {
                         Text("Select a download to see details.")
                             .font(Theme.captionFont).foregroundStyle(Theme.textSecondary(scheme))
                             .frame(maxWidth: .infinity, minHeight: Theme.Metrics.inspectorHeight, alignment: .leading)
@@ -136,38 +199,18 @@ struct MainView: View {
         .animation(.easeInOut(duration: 0.18), value: sidebarCollapsed)
         .background(Theme.bgPage(scheme))
         .tint(Theme.accent(StowAccentOption(rawValue: accentOption) ?? .amber, scheme: scheme))
-        .sheet(isPresented: $showingWelcome) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Welcome to Holen").font(Theme.sheetHeading)
-                #if STOW_BETA
-                Text("This beta saves downloads in its own Inbox between launches. Use Show Inbox to add sample files. Your usual Downloads folder and Dock stay unchanged.")
-                #endif
-                Text("Keep downloads easy to find. Review existing files before moving them, and restore a move from the Undo Log.")
-                    .foregroundStyle(.secondary)
-                Text("Holen leaves existing subfolders and unfinished downloads alone.").font(.callout)
-                HStack {
-                    Button("Not Now") { hasSeenWelcome = true; showingWelcome = false }
-                    Spacer()
-                    Button("Review \(manager.downloadDirectory.lastPathComponent)…") {
-                        hasSeenWelcome = true
-                        showingWelcome = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { showingTidy = true }
-                    }.keyboardShortcut(.defaultAction)
-                }
-            }.padding(24).frame(width: 480)
-        }
-        .onAppear { if !hasSeenWelcome { showingWelcome = true } }
+        .onChange(of: showingTidy) { _, visible in if !visible { refreshFolders() } }
         .sheet(isPresented: $showingAdd) { AddURLSheet(onTorrentAdded: { sidebar = .torrents }) }
         .sheet(isPresented: $showingTidy) { TidyPreviewSheet() }
         .onReceive(NotificationCenter.default.publisher(for: .showTidy)) { _ in showingTidy = true }
-        .alert("Holen", isPresented: Binding(get: { organizer.message != nil }, set: { if !$0 { organizer.message = nil } })) {
+        .alert("Holen", isPresented: Binding(get: { organizer.message != nil }, set: { if !$0 { organizer.dismissMessage() } })) {
             Button("OK") { organizer.message = nil }
             if !organizer.historyRecovered {
                 Button("Show History Files") { NSWorkspace.shared.activateFileViewerSelecting([organizer.journal.fileURL]) }
                 Button("Retry Recovery") { Task { await organizer.recoverAndStart(manager: manager) } }
                 if !organizer.recoveryIssues.isEmpty { Button("Review in Undo Log") { sidebar = .undo } }
             }
-            if !organizer.lastMoves.isEmpty { Button("Restore last file") { Task { await organizer.undoLast(manager: manager) } } }
+            if organizer.showRestoreAction { Button("Restore Last File") { Task { await organizer.undoLast(manager: manager) } } }
         } message: { Text(organizer.message ?? "") }
         .onReceive(NotificationCenter.default.publisher(for: .showAddURL)) { _ in showingAdd = true }
         .onReceive(NotificationCenter.default.publisher(for: .toggleWatching)) { _ in
@@ -176,13 +219,45 @@ struct MainView: View {
         .onReceive(NotificationCenter.default.publisher(for: .undoLastMove)) { _ in Task { await organizer.undoLast(manager: manager) } }
         .onChange(of: manager.downloadDirectory) { _, newDirectory in
             torrentManager.defaultDestinationDirectory = newDirectory
+            refreshFolders()
             if organizer.isWatching { organizer.startAutomaticSorting(manager: manager) }
         }
+        .onChange(of: mediaEnabled) { _, _ in refreshFolders() }
         .onChange(of: manager.downloads.filter(\.status.isActive).count) { _, active in
             NSApp.dockTile.badgeLabel = active > 0 ? String(active) : nil
         }
     }
 
+
+    private var emptyTransfers: some View {
+        VStack(spacing: 14) {
+            StowMarkShape()
+                .fill(Theme.accent(StowAccentOption(rawValue: accentOption) ?? .amber, scheme: scheme))
+                .frame(width: 50, height: 50)
+                .accessibilityHidden(true)
+            if !search.isEmpty {
+                Text("No matching downloads").font(Theme.headingFont(size: 23))
+                Button("Clear search") { search = "" }
+            } else if sidebar == .all {
+                Text("Your first download").font(Theme.headingFont(size: 25))
+                Text(Trial.enabled ? "Preview how Holen would organize four sample files." :
+                     "Download a file from a connected browser or paste a link here.")
+                    .foregroundStyle(.secondary)
+                if Trial.enabled {
+                    Button("Preview sample files") { showingTidy = true }
+                } else {
+                    Button("Add a link…") { showingAdd = true }
+                }
+            } else {
+                Text("No downloads here").font(Theme.headingFont(size: 23))
+                Button("Show all downloads") { sidebar = .all }
+            }
+        }
+        .multilineTextAlignment(.center)
+        .controlSize(.large)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
     // MARK: - Sidebar (matches the HTML preview: flat #F6F6F6, thin line icons, counts, 12.5 pt medium rows)
 
@@ -200,12 +275,19 @@ struct MainView: View {
                         treeRow(.media, count: manager.downloads.filter { SidebarItem.media.includes($0) }.count)
                     }
                     sectionHeader("By Type")
-                    ForEach(MDMCore.Category.allCases.filter { $0 != .other && (mediaEnabled || ($0 != .video && $0 != .music)) }, id: \.self) { category in
+                    ForEach(visibleTypeCategories, id: \.self) { category in
                         treeRow(.category(category), count: manager.downloads.filter { $0.category == category }.count)
                     }
                     sectionHeader("Organizer")
                     treeRow(.rules)
                     treeRow(.undo)
+                    if !confirmedFolders.isEmpty {
+                        sectionHeader("Folders")
+                        ForEach(confirmedFolders, id: \.self) { name in
+                            let item = SidebarItem.folder(manager.downloadDirectory.appendingPathComponent(name, isDirectory: true))
+                            treeRow(item, count: manager.downloads.filter { item.includes($0) }.count)
+                        }
+                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.top, Theme.Metrics.toolbarHeight + 1)   // starts under the toolbar line, so "Transfers" shares a row with the "File Name" column header
@@ -219,6 +301,17 @@ struct MainView: View {
         }
         .frame(maxHeight: .infinity)
         .background(Theme.bgSidebar(scheme))
+    }
+
+    private var visibleTypeCategories: [MDMCore.Category] {
+        SidebarFolders.visibleCategories(mediaEnabled: mediaEnabled)
+    }
+
+    private func refreshFolders() {
+        Task {
+            let folders = await organizer.planner.confirmedFolderNames(in: manager.downloadDirectory)
+            confirmedFolders = SidebarFolders.filtered(folders, mediaEnabled: mediaEnabled)
+        }
     }
 
     private func sectionHeader(_ title: String, first: Bool = false) -> some View {
@@ -310,12 +403,15 @@ struct MainView: View {
                 ToolButton("Resume", .resume, showsTitle: labels, enabled: selected.contains(where: \.status.canStart)) { selected.forEach { manager.resume($0.id) } }
                 ToolButton("Pause", .pause, showsTitle: labels, enabled: selected.contains { $0.status.isActive || $0.status == .queued }) { selected.forEach { manager.pause($0.id) } }
                 ToolButton("Stop All", .stop, showsTitle: labels, enabled: manager.downloads.contains { $0.status.isActive || $0.status == .queued }) { manager.pauseAll() }
-                ToolButton("Delete", .clearDone, showsTitle: labels, enabled: !selection.isEmpty) { manager.remove(selection, deleteFiles: false); selection = [] }
-                ToolButton("Clear", .delete, showsTitle: labels, enabled: manager.downloads.contains { $0.status == .completed }) { manager.remove(Set(manager.downloads.filter { $0.status == .completed }.map(\.id)), deleteFiles: false) }
+                ToolButton("Delete", .clearDone, showsTitle: labels, enabled: !selection.isEmpty, helpText: "Delete selected downloads and move their files to Trash") { organizer.deleteDownloads(selection, manager: manager); selection = [] }
+                ToolButton("Clear List", .delete, showsTitle: labels, enabled: manager.downloads.contains { $0.status == .completed }, helpText: "Remove completed downloads from this list only; their files stay where they are") { manager.remove(Set(manager.downloads.filter { $0.status == .completed }.map(\.id)), deleteFiles: false) }
             }
             Spacer(minLength: 8)
             ToolbarSearchField(text: $search, accent: Theme.accent(accent, scheme: scheme))
-            SettingsLink {
+            Button {
+                NotificationCenter.default.post(name: .openSettingsRequested, object: nil)
+                openSettings()
+            } label: {
                 StowIcon(glyph: .settings, size: 16, lineWidth: 1.35)   // 2/24 stroke ratio of the Runeicons artwork
                     .foregroundStyle(Theme.textPrimary(scheme))
                     .frame(width: Theme.Metrics.toolbarControlHeight, height: Theme.Metrics.toolbarControlHeight)
@@ -393,16 +489,18 @@ private struct ToolButton: View {
     let showsTitle: Bool
     let enabled: Bool
     let accent: StowAccentOption?   // non-nil: the one primary action, filled with the accent colour
+    let helpText: String?
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
 
-    init(_ title: String, _ glyph: StowGlyph, showsTitle: Bool, enabled: Bool = true, accent: StowAccentOption? = nil, action: @escaping () -> Void) {
+    init(_ title: String, _ glyph: StowGlyph, showsTitle: Bool, enabled: Bool = true, accent: StowAccentOption? = nil, helpText: String? = nil, action: @escaping () -> Void) {
         self.accent = accent
         self.title = title
         self.glyph = glyph
         self.showsTitle = showsTitle
         self.enabled = enabled
+        self.helpText = helpText
         self.action = action
     }
 
@@ -429,8 +527,9 @@ private struct ToolButton: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .onHover { hovering = $0 }
-        .help(title)
+        .help(helpText ?? title)
         .accessibilityLabel(title)
+        .accessibilityHint(helpText ?? "")
     }
 }
 
@@ -505,6 +604,10 @@ private struct TrafficLightAligner: NSViewRepresentable {
             }
             let y = (height - close.frame.height) / 2 + (height / 2 - centreY)
             let spacing: CGFloat = 20
+            // Standard window buttons expose no VoiceOver labels by default.
+            close.setAccessibilityLabel("Close window")
+            mini.setAccessibilityLabel("Minimize window")
+            zoom.setAccessibilityLabel(window.isZoomed ? "Restore window size" : "Zoom window")
             for (index, button) in [close, mini, zoom].enumerated() {
                 let target = NSPoint(x: leading + CGFloat(index) * spacing, y: y)
                 if button.frame.origin != target { button.setFrameOrigin(target) }

@@ -16,6 +16,8 @@ public final class StreamJob: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
+    var executableURL: URL? { process.executableURL }
+
     init(executable: URL, arguments: [String], environment: [String: String], onProgress: @escaping @Sendable (Progress) -> Void) {
         process.executableURL = executable
         process.arguments = arguments

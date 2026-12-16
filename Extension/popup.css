@@ -37,6 +37,10 @@ header {
   align-items: center;
   gap: 8px;
 }
+.brand-mark {
+  flex-shrink: 0;
+  color: var(--accent);
+}
 h1 {
   font-size: 17px;
   font-weight: 600;

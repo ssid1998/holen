@@ -1,6 +1,7 @@
 import AppKit
 import MDMCore
 import QuickLookThumbnailing
+import StowAppSupport
 import StowOrganizer
 import SwiftUI
 
@@ -32,6 +33,7 @@ struct MenuBarPopover: View {
     @State private var recent: [RecentHardlinkEntry] = []
     @State private var gridMode = false
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     private func fileProvider(_ item: RecentHardlinkEntry) -> NSItemProvider {
         let url = URL(fileURLWithPath: item.originalPath)
@@ -63,6 +65,9 @@ struct MenuBarPopover: View {
                             Text(manager.live[download.id].map { Format.speed($0.speed) } ?? "").font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         }
                         IDMProgressBar(value: download.progress ?? 0, compact: true).frame(height: 5)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("\(download.fileName) progress")
+                            .accessibilityValue(download.progress.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "Receiving")
                     }
                 }
             }
@@ -90,6 +95,9 @@ struct MenuBarPopover: View {
                                     .onDrag { fileProvider(item) }
                                     Text(URL(fileURLWithPath: item.originalPath).lastPathComponent).font(.caption2).lineLimit(1)
                                     Button("Restore") { Task { await organizer.restoreRecent(item, manager: manager); recent = await organizer.recentEntries() } }.font(.caption2)
+                                        .accessibilityLabel("Restore \(URL(fileURLWithPath: item.originalPath).lastPathComponent) to its original folder")
+                                    Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.originalPath)]) }.font(.caption2)
+                                        .accessibilityLabel("Reveal \(URL(fileURLWithPath: item.originalPath).lastPathComponent) in Finder")
                                 }
                             }
                         }
@@ -103,7 +111,10 @@ struct MenuBarPopover: View {
                                         Text("→ " + URL(fileURLWithPath: item.originalPath).deletingLastPathComponent().lastPathComponent).font(.caption2).foregroundStyle(.secondary)
                                     }
                                     Spacer()
+                                    Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.originalPath)]) }
+                                        .accessibilityLabel("Reveal \(URL(fileURLWithPath: item.originalPath).lastPathComponent) in Finder")
                                     Button("Restore") { Task { await organizer.restoreRecent(item, manager: manager); recent = await organizer.recentEntries() } }
+                                        .accessibilityLabel("Restore \(URL(fileURLWithPath: item.originalPath).lastPathComponent) to its original folder")
                                 }.font(.caption)
                             }
                         }
@@ -113,14 +124,14 @@ struct MenuBarPopover: View {
             Divider()
             HStack {
                 Button("Tidy Downloads…") {
+                    organizer.requestMainAction(.showTidy)
                     openWindow(id: "main")
-                    NSApp.activate()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NotificationCenter.default.post(name: .showTidy, object: nil) }
+                    NSApp.activate(ignoringOtherApps: true)
                 }
                 Spacer()
                 Button("Open Holen") {
                     openWindow(id: "main")
-                    NSApp.activate()
+                    NSApp.activate(ignoringOtherApps: true)
                 }
                 Spacer()
                 if !running.isEmpty {
@@ -130,10 +141,27 @@ struct MenuBarPopover: View {
                 }
             }
             .buttonStyle(.borderless)
+            Divider()
+            HStack {
+                Button("Settings…") {
+                    NotificationCenter.default.post(name: .openSettingsRequested, object: nil)
+                    openSettings()
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                Spacer()
+                Button("Quit Holen", role: .destructive) {
+                    NotificationCenter.default.post(name: .quitHolenFully, object: nil)
+                }
+            }
+            .buttonStyle(.borderless)
         }
         .padding(14)
         .frame(width: 320)
         .task { recent = await organizer.recentEntries() }
+        .onAppear { Task { recent = await organizer.recentEntries() } }
+        .onChange(of: organizer.history.count) { _, _ in
+            Task { recent = await organizer.recentEntries() }
+        }
     }
 }
 

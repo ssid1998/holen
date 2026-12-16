@@ -3,8 +3,91 @@
   const arrow = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 16v5h14v-5"/></svg>';
   const send = message => chrome.runtime.sendMessage(message);
   const http = url => /^https?:\/\//i.test(url || '');
+  const isWebKitBrowser = Boolean(globalThis.__searchShim || globalThis.__searchStorageGuard || globalThis.__searchKept) ||
+    (!/\bChrome\b/i.test(navigator.userAgent || '') && (/\bSafari\b/i.test(navigator.userAgent || '') || /\bAppleWebKit\b/i.test(navigator.userAgent || '')));
+  const downloadPathExt = /\.(dmg|pkg|zip|tar|gz|tgz|bz2|xz|zst|7z|rar|iso|img|exe|msi|deb|rpm|appimage|apk|ipa|whl|jar|vsix|safetensors|gguf|onnx|bin|pt|pth|ckpt|parquet|h5|hdf5|pkl|torrent|mp3|wav|flac|m4a|mp4|mov|mkv|webm|avi|epub|csv|xlsx|docx|pptx)$/i;
   let scheduled = false;
   let mediaEnabled = false;
+  let captureReady = false;
+  let contextMenuReady = false;
+  let bypassNextClick = false;
+  const inFlightClicks = new Set();
+
+  function isDownloadLink(link, parsedURL) {
+    if (link.hasAttribute('download')) return true;
+    return urlLooksLikeDownload(parsedURL);
+  }
+
+  // URL-only download check, shared by anchors and data-attribute widgets.
+  function urlLooksLikeDownload(parsedURL) {
+    const dl = (parsedURL.searchParams.get('download') || parsedURL.searchParams.get('dl') || '').toLowerCase();
+    if (dl === '1' || dl === 'true') return true;
+    const disp = (parsedURL.searchParams.get('response-content-disposition') || parsedURL.searchParams.get('content-disposition') || '').toLowerCase();
+    if (disp.includes('attachment')) return true;
+    return downloadPathExt.test(parsedURL.pathname);
+  }
+
+  // Some sites trigger downloads from JS widgets (div/button) that carry
+  // the file URL in a data attribute instead of an anchor. Walk the real
+  // click path (shadow-aware) for such an attribute.
+  function dataDownloadURL(event) {
+    const names = ['data-download-url', 'data-download-href', 'data-url', 'data-href', 'data-link'];
+    let path = [];
+    try { path = event.composedPath?.() ?? []; } catch {}
+    if (!path.length) {
+      let n = event.target instanceof Element ? event.target : event.target?.parentElement;
+      while (n) { path.push(n); n = n.parentElement; }
+    }
+    for (const node of path) {
+      if (!node || typeof node.getAttribute !== 'function') continue;
+      for (const name of names) {
+        let value = null;
+        try { value = node.getAttribute(name); } catch {}
+        if (value && /^https?:\/\//i.test(value)) return value;
+      }
+    }
+    return null;
+  }
+
+  function suggestedFileNameFromURL(parsedURL) {
+    const raw = parsedURL.pathname.split('/').filter(Boolean).pop() || '';
+    try { return decodeURIComponent(raw) || 'download'; } catch { return raw || 'download'; }
+  }
+
+  // Re-dispatch a widget click Holen rejected, so the page's own handler
+  // still runs (bypassNextClick stops our own listener re-intercepting).
+  function replayWidgetClick(event) {
+    const t = event.target;
+    if (!(t instanceof Element)) return;
+    bypassNextClick = true;
+    try {
+      t.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window, button: event.button, buttons: event.buttons, clientX: event.clientX, clientY: event.clientY, ctrlKey: event.ctrlKey, shiftKey: event.shiftKey, altKey: event.altKey, metaKey: event.metaKey }));
+    } catch {
+      try { t.click?.(); } catch {}
+    } finally { bypassNextClick = false; }
+  }
+
+  // Files browsers often view inline (PDF/text) or serve without a download
+  // hint: probe the real Content-Disposition before taking the click, so
+  // inline files still open in the browser and attachments reach Holen.
+  const probePathExt = /\.(pdf|txt|json|md|markdown|doc|xls|ppt|rtf|odt|ods|odp|djvu|log)$/i;
+  function isProbeCandidate(link, parsedURL) {
+    if (probePathExt.test(parsedURL.pathname)) return true;
+    if (parsedURL.searchParams.has('download') || parsedURL.searchParams.has('dl') || parsedURL.searchParams.has('export')) return true;
+    return /(^|\/)download(\/|$)/i.test(parsedURL.pathname);
+  }
+
+  function suggestedFileName(link, parsedURL) {
+    const attr = link.getAttribute('download');
+    if (attr && attr.trim()) return attr.trim();
+    const raw = parsedURL.pathname.split('/').pop() || '';
+    try {
+      const decoded = decodeURIComponent(raw);
+      return decoded || undefined;
+    } catch {
+      return raw || undefined;
+    }
+  }
 
   const probes = new Map();
   function probeFor(url) {
@@ -271,6 +354,246 @@
   document.addEventListener('pointerdown', event => {
     for (const overlay of overlays.values()) if (!event.composedPath().includes(overlay.host)) overlay.close();
   }, true);
+  function replayClick(link, parsedURL) {
+    bypassNextClick = true;
+    try {
+      if (link.isConnected) link.click();
+      else location.assign(parsedURL.href);
+    } finally {
+      bypassNextClick = false;
+    }
+  }
+
+  if (isWebKitBrowser) {
+    function captureDownload(message, fallback) {
+      if (inFlightClicks.has(message.url)) return;
+      inFlightClicks.add(message.url);
+      send(message).then(result => {
+        if (!(result?.ok && result?.data?.taken)) fallback();
+      }, () => fallback()).finally(() => {
+        inFlightClicks.delete(message.url);
+      });
+    }
+
+    document.addEventListener('click', event => {
+      if (bypassNextClick) {
+        bypassNextClick = false;
+        return;
+      }
+      if (!captureReady || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const link = target?.closest?.('a[href]');
+      if (link) {
+        let parsedURL;
+        try {
+          parsedURL = new URL(link.href, location.href);
+        } catch {
+          return;
+        }
+        if (!http(parsedURL.href)) return;
+        const immediate = isDownloadLink(link, parsedURL);
+        if (!immediate && !isProbeCandidate(link, parsedURL)) return;
+        event.preventDefault();
+        captureDownload({
+          type: immediate ? 'captureClick' : 'captureProbe',
+          url: parsedURL.href,
+          referrer: location.href,
+          fileName: suggestedFileName(link, parsedURL),
+        }, () => replayClick(link, parsedURL));
+        return;
+      }
+      // No anchor: a JS download widget may carry the file URL in a data
+      // attribute. Only take the click when the URL is unambiguously a
+      // file, so ordinary buttons/navigation are never hijacked.
+      const widgetURL = dataDownloadURL(event);
+      if (!widgetURL) return;
+      let parsedWidget;
+      try {
+        parsedWidget = new URL(widgetURL, location.href);
+      } catch {
+        return;
+      }
+      if (!http(parsedWidget.href) || !urlLooksLikeDownload(parsedWidget)) return;
+      event.preventDefault();
+      captureDownload({
+        type: 'captureClick',
+        url: parsedWidget.href,
+        referrer: location.href,
+        fileName: suggestedFileNameFromURL(parsedWidget),
+      }, () => replayWidgetClick(event));
+    }, true);
+
+    // Right-click "Download" in WebKit browsers (Search/Safari) is handled
+    // by the browser itself (its Save panel) and reaches neither page click
+    // handlers nor the downloads filename hook. For download links and
+    // images, show a small Holen menu instead; the browser download remains
+    // available as an explicit fallback item.
+    let contextMenuHost = null;
+    function closeContextMenu() {
+      contextMenuHost?.remove();
+      contextMenuHost = null;
+    }
+    function browserDownload(url, fileName) {
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      if (fileName) anchor.setAttribute('download', fileName);
+      document.body?.appendChild(anchor);
+      bypassNextClick = true;
+      try { anchor.click(); } finally { bypassNextClick = false; anchor.remove(); }
+    }
+    function copyText(text) {
+      try { navigator.clipboard?.writeText(text)?.catch?.(() => {}); } catch {}
+    }
+    function showContextMenu(event, items) {
+      closeContextMenu();
+      const host = document.createElement('stow-holen-context-menu');
+      host.style.cssText = 'all:initial!important;position:fixed!important;z-index:2147483647!important;';
+      const root = host.attachShadow({ mode: 'closed' });
+      const style = document.createElement('style');
+      style.textContent = `
+        :host { color-scheme: light dark; }
+        .menu { min-width: 230px; max-width: 264px; background: rgba(38,38,40,.97); border: 1px solid rgba(255,255,255,.14); border-radius: 10px; padding: 4px; box-shadow: 0 10px 32px rgba(0,0,0,.38); font: 13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+        .item { display: flex; width: 100%; align-items: center; gap: 8px; padding: 7px 10px; border: 0; border-radius: 6px; background: transparent; color: #f2f2f2; text-align: left; cursor: pointer; font: inherit; }
+        .item:hover,.item:focus-visible { background: #3d6bd8; outline: none; }
+        .item.primary { font-weight: 600; }
+        .sep { height: 1px; margin: 4px 8px; background: rgba(255,255,255,.16); }`;
+      const menu = document.createElement('div');
+      menu.setAttribute('role', 'menu');
+      menu.className = 'menu';
+      for (const item of items) {
+        if (item === 'separator') {
+          const sep = document.createElement('div');
+          sep.className = 'sep';
+          menu.appendChild(sep);
+          continue;
+        }
+        const button = document.createElement('button');
+        button.className = item.primary ? 'item primary' : 'item';
+        button.setAttribute('role', 'menuitem');
+        button.textContent = item.label;
+        button.addEventListener('click', () => { closeContextMenu(); item.action(); });
+        menu.appendChild(button);
+      }
+      root.appendChild(style);
+      root.appendChild(menu);
+      document.documentElement.appendChild(host);
+      contextMenuHost = host;
+      const width = 272;
+      const height = items.length * 36 + 12;
+      host.style.setProperty('left', `${Math.max(8, Math.min(event.clientX, innerWidth - width - 8))}px`, 'important');
+      host.style.setProperty('top', `${Math.max(8, Math.min(event.clientY, innerHeight - height - 8))}px`, 'important');
+    }
+    document.addEventListener('pointerdown', event => {
+      if (!contextMenuHost) return;
+      if (!(event.composedPath?.() || []).includes(contextMenuHost)) closeContextMenu();
+    }, true);
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') closeContextMenu();
+    });
+    addEventListener('scroll', closeContextMenu, true);
+    addEventListener('resize', closeContextMenu);
+
+    document.addEventListener('contextmenu', event => {
+      if (event.defaultPrevented) return;
+      if (!captureReady) {
+        // Pairing/capture state may have been recorded after this tab's
+        // content script loaded (or its first storage read raced the
+        // browser). Re-read now so the next right-click in this tab works
+        // without reloading the page; this click keeps the native menu.
+        try {
+          chrome.storage.local.get(['capture', 'authToken', 'contextMenuReady']).then(({ capture = true, authToken = '', contextMenuReady: menuReady = false }) => {
+            captureReady = capture !== false && Boolean(authToken);
+            contextMenuReady = Boolean(menuReady);
+          }).catch(() => {});
+        } catch {}
+        return;
+      }
+      if (contextMenuReady) {
+        // The background worker registered "Download with Holen" as a
+        // native context-menu item, so the browser's own menu will show
+        // with that item inside it. Keep the native menu untouched
+        // instead of replacing it with our small custom one.
+        return;
+      }
+      const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      // Shadow-aware lookup: event.target is retargeted to the shadow host
+      // when a picture or link inside a shadow tree is right-clicked, so
+      // closest() from the target alone misses it. The composed path still
+      // lists the real elements for open shadow roots. Pictures can also be
+      // SVG <image> elements or CSS backgrounds, which a plain.closest('img')
+      // search never sees — Search's native menu offers Download Image for
+      // all of them, so this menu must too.
+      const path = event.composedPath?.() || [];
+      const pathElements = path.filter(node => node && typeof node === 'object' && (node.tagName || node.closest));
+      const image = pathElements.find(node => node.tagName === 'IMG') || target?.closest?.('img');
+      const svgImage = pathElements.find(node => node.tagName === 'image') || target?.closest?.('image');
+      const link = pathElements.find(node => (node.tagName === 'A' || node.tagName === 'AREA') && node.hasAttribute?.('href')) || target?.closest?.('a[href]');
+      const resolveHTTP = raw => {
+        if (!http(raw)) return null;
+        try { return new URL(raw, location.href).href; } catch { return null; }
+      };
+      const imageSrcOf = () => {
+        if (image) return resolveHTTP(image.currentSrc || image.src);
+        if (svgImage) return resolveHTTP(svgImage.href?.baseVal || svgImage.getAttribute?.('href') || svgImage.getAttribute?.('xlink:href'));
+        return null;
+      };
+      const backgroundSrcOf = () => {
+        if (typeof getComputedStyle !== 'function') return null;
+        for (const el of pathElements) {
+          try {
+            const bg = getComputedStyle(el).backgroundImage || '';
+            const match = /url\(["']?([^"')]+)["']?\)/.exec(bg);
+            if (match) {
+              const resolved = resolveHTTP(match[1]);
+              if (resolved) return resolved;
+            }
+          } catch {}
+        }
+        return null;
+      };
+      const items = [];
+      const imageItems = src => {
+        let fileName;
+        try { fileName = decodeURIComponent(new URL(src).pathname.split('/').pop()) || undefined; } catch {}
+        items.push(
+          { label: 'Download with Holen', primary: true, action: () => captureDownload({ type: 'captureClick', url: src, referrer: location.href, fileName }, () => browserDownload(src, fileName)) },
+          { label: 'Save with Browser…', action: () => browserDownload(src, fileName) },
+          'separator',
+          { label: 'Open Image in New Window', action: () => window.open(src, '_blank') },
+          { label: 'Copy Image Address', action: () => copyText(src) },
+        );
+      };
+      const src = imageSrcOf();
+      if (src) {
+        imageItems(src);
+      } else if (link) {
+        let parsedURL = null;
+        try { parsedURL = new URL(link.href, location.href); } catch {}
+        if (parsedURL && http(parsedURL.href)) {
+          const immediate = isDownloadLink(link, parsedURL);
+          if (immediate || isProbeCandidate(link, parsedURL)) {
+            items.push(
+              { label: 'Download with Holen', primary: true, action: () => captureDownload({ type: immediate ? 'captureClick' : 'captureProbe', url: parsedURL.href, referrer: location.href, fileName: suggestedFileName(link, parsedURL) }, () => replayClick(link, parsedURL)) },
+              { label: 'Save with Browser…', action: () => replayClick(link, parsedURL) },
+              'separator',
+              { label: 'Open Link in New Tab', action: () => window.open(parsedURL.href, '_blank') },
+              { label: 'Copy Link Address', action: () => copyText(parsedURL.href) },
+            );
+          }
+        }
+      }
+      if (!items.length) {
+        const bgSrc = backgroundSrcOf();
+        if (bgSrc) imageItems(bgSrc);
+      }
+      if (!items.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      showContextMenu(event, items);
+    }, true);
+  }
   document.addEventListener('pointermove', event => {
     for (const overlay of overlays.values()) overlay.track(event.clientX, event.clientY);
   }, { capture: true, passive: true });
@@ -288,14 +611,23 @@
     if (records.some(record => !record.target.closest?.('stow-video-download'))) schedule();
   }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'src', 'hidden'] });
 
-  chrome.storage.local.get('mediaEnabled').then(({ mediaEnabled: saved = false }) => {
+  chrome.storage.local.get(['mediaEnabled', 'capture', 'authToken', 'contextMenuReady']).then(({ mediaEnabled: saved = false, capture = true, authToken = '', contextMenuReady: menuReady = false }) => {
     mediaEnabled = Boolean(saved);
+    captureReady = capture !== false && Boolean(authToken);
+    contextMenuReady = Boolean(menuReady);
     scan();
   }).catch(() => {});
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && Object.hasOwn(changes, 'mediaEnabled')) {
+    if (area !== 'local') return;
+    if (Object.hasOwn(changes, 'mediaEnabled')) {
       mediaEnabled = Boolean(changes.mediaEnabled.newValue);
       scan();
+    }
+    if (Object.hasOwn(changes, 'capture') || Object.hasOwn(changes, 'authToken') || Object.hasOwn(changes, 'contextMenuReady')) {
+      chrome.storage.local.get(['capture', 'authToken', 'contextMenuReady']).then(({ capture = true, authToken = '', contextMenuReady: menuReady = false }) => {
+        captureReady = capture !== false && Boolean(authToken);
+        contextMenuReady = Boolean(menuReady);
+      }).catch(() => {});
     }
   });
   send({ type: 'ping' }).then(result => {
