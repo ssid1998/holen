@@ -10,7 +10,7 @@ macOS 14 and later · Chromium extension · offline rules · optional on-device 
 ---
 
 <p align="center">
-  <img src="assets/holen-dark.png" width="820" alt="Holen window in dark appearance showing seven downloads: two paused with progress, five complete, and the selected download's details">
+  <img src="assets/holen-dark.png" width="820" alt="Holen window in dark appearance showing seven downloads: two actively downloading with progress, transfer rate, and time left, five complete, and the selected download's live details">
   <br>
   <sub>Holen Beta, dark appearance, with downloads in progress.</sub>
 </p>
