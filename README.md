@@ -10,9 +10,9 @@ macOS 14 and later · Chromium extension · offline rules · optional on-device 
 ---
 
 <p align="center">
-  <img src="assets/holen-dark.png" width="820" alt="Holen window: Transfers, By Type, and Organizer sidebar, toolbar, and empty download list">
+  <img src="assets/holen-dark.png" width="820" alt="Holen window in dark appearance showing seven downloads: two paused with progress, five complete, and the selected download's details">
   <br>
-  <sub>Holen Beta, dark appearance, empty list.</sub>
+  <sub>Holen Beta, dark appearance, with downloads in progress.</sub>
 </p>
 
 > **Development build.** Not signed, notarized, or release-ready. Do not point it at your real `~/Downloads` until the gates in [docs/ROADMAP.md](docs/ROADMAP.md) pass.
