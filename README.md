@@ -15,6 +15,12 @@ macOS 14 and later · Chromium extension · offline rules · optional on-device 
   <sub>Holen Beta, dark appearance, with downloads in progress.</sub>
 </p>
 
+<p align="center">
+  <img src="assets/holen-progress.png" width="520" alt="Holen in-progress pop-up in dark appearance showing a download receiving data at 12.8 MB/s, with downloaded size, time left, and resume capability">
+  <br>
+  <sub>Holen Beta, in-progress pop-up.</sub>
+</p>
+
 > **Development build.** Not signed, notarized, or release-ready. Do not point it at your real `~/Downloads` until the gates in [docs/ROADMAP.md](docs/ROADMAP.md) pass.
 
 ## What it does
