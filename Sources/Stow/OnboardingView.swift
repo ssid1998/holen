@@ -82,9 +82,23 @@ struct OnboardingView: View {
     @State private var torrentSetting = false
     @State private var torrentFailed = false
 
+    @State private var relocationDismissed = false
+    @State private var relocationWorking = false
+    @State private var relocationFailed = false
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var relocationReason: AppLaunchLocation.Reason? {
+        guard !organizer.isIsolated else { return nil }
+        return AppLaunchLocation.relocationReason(bundlePath: Bundle.main.bundlePath, homeDirectoryPath: NSHomeDirectory())
+    }
+
+    private var showRelocation: Bool {
+        relocationReason != nil && !relocationDismissed
+    }
+
     private var displayHeading: String {
+        if showRelocation { return "Move Holen to Applications" }
         if step == .categories {
             switch sortPhase {
             case .sorting: return "Sorting your Downloads"
@@ -106,22 +120,28 @@ struct OnboardingView: View {
                     .frame(width: proxy.size.width * 0.41)
                     .clipped()
                 VStack(alignment: .leading, spacing: 18) {
-                    HStack(spacing: 6) {
-                        ForEach(Step.allCases, id: \.self) { item in
-                            Capsule().fill(item.rawValue <= step.rawValue ? Color.primary : .secondary.opacity(0.25))
-                                .frame(width: 26, height: 4)
-                        }
-                        Text("\(step.rawValue + 1) of \(Step.allCases.count)").font(.callout).foregroundStyle(.secondary)
-                    }.accessibilityElement(children: .combine)
+                    if !showRelocation {
+                        HStack(spacing: 6) {
+                            ForEach(Step.allCases, id: \.self) { item in
+                                Capsule().fill(item.rawValue <= step.rawValue ? Color.primary : .secondary.opacity(0.25))
+                                    .frame(width: 26, height: 4)
+                            }
+                            Text("\(step.rawValue + 1) of \(Step.allCases.count)").font(.callout).foregroundStyle(.secondary)
+                        }.accessibilityElement(children: .combine)
+                    }
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
                             Text(displayHeading).font(Theme.headingFont(size: 32)).accessibilityAddTraits(.isHeader)
-                            switch step {
-                            case .access: accessStep
-                            case .permissions: permissionsStep
-                            case .categories: sortStep
-                            case .browser: browserStep
-                            case .finishing: finishingStep
+                            if showRelocation {
+                                relocationStep
+                            } else {
+                                switch step {
+                                case .access: accessStep
+                                case .permissions: permissionsStep
+                                case .categories: sortStep
+                                case .browser: browserStep
+                                case .finishing: finishingStep
+                                }
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -158,7 +178,15 @@ struct OnboardingView: View {
     }
 
     @ViewBuilder private var leftAction: some View {
-        if step == .categories && sortPhase == .sorting {
+        if showRelocation {
+            if relocationFailed {
+                Button("Open Applications") {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true))
+                }
+            } else {
+                Button("Not now") { relocationDismissed = true }
+            }
+        } else if step == .categories && sortPhase == .sorting {
             EmptyView()
         } else if step == .access {
             Button("Skip sorting") {
@@ -222,6 +250,46 @@ struct OnboardingView: View {
             #if !STOW_BETA
             if !organizer.isIsolated { Toggle("Also watch Desktop", isOn: $watchDesktop) }
             #endif
+        }
+    }
+
+    // MARK: - Step 0: Move to Applications (pre-Welcome safety screen)
+
+    private var relocationStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath))
+                .resizable().interpolation(.high)
+                .frame(width: 64, height: 64)
+                .accessibilityHidden(true)
+            Text("Move Holen to your Applications folder so permissions and default-app settings stick.")
+                .font(.system(size: 16)).lineSpacing(3)
+            if relocationFailed {
+                Text("Couldn't move automatically. Drag Holen into Applications, then open it from there.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func moveToApplications() {
+        relocationFailed = false
+        relocationWorking = true
+        working = true
+        let source = Bundle.main.bundleURL
+        let destination = AppRelocator.defaultDestination
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try AppRelocator.moveBundle(at: source, to: destination)
+                }.value
+                relocationWorking = false
+                NSWorkspace.shared.openApplication(at: destination, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+                try? await Task.sleep(for: .milliseconds(900))
+                NSApp.terminate(nil)
+            } catch {
+                relocationWorking = false
+                working = false
+                relocationFailed = true
+            }
         }
     }
 
@@ -599,6 +667,15 @@ struct OnboardingView: View {
     // MARK: - Footer primary action
 
     @ViewBuilder private var nextAction: some View {
+        if showRelocation {
+            Button(relocationFailed ? "Continue for now" : (relocationWorking ? "Moving\u{2026}" : "Move and continue")) {
+                if relocationFailed {
+                    relocationDismissed = true
+                } else {
+                    moveToApplications()
+                }
+            }
+        } else {
         switch step {
         case .access:
             Button("Allow folder access", action: grantAccess)
@@ -610,6 +687,7 @@ struct OnboardingView: View {
             Button("Continue") { step = .finishing }
         case .finishing:
             Button(connected || organizer.isIsolated ? "Open Holen" : "Finish") { finishOnboarding() }
+        }
         }
     }
 
