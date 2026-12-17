@@ -102,6 +102,11 @@ public actor MediaResolver {
     private let trustFile: URL
     private var trustWritten = false
     private var cookieJars: [URL: URL] = [:]
+    /// Hashes of cookie jars that made extraction fail while the same page
+    /// probed fine signed-out (YouTube serves yt-dlp an unparseable page
+    /// for some signed-in cookie sets: "The page needs to be reloaded.").
+    /// A rejected jar is skipped until the browser sends different cookies.
+    private var rejectedCookieJars: [URL: Int] = [:]
     private var referers: [URL: String] = [:]
 
     public init(
@@ -143,6 +148,17 @@ public actor MediaResolver {
         cookieJars[page] = file
     }
 
+    private func cookieJarHash(_ jar: URL) -> Int? { (try? Data(contentsOf: jar))?.hashValue }
+
+    private func isRejectedCookieJar(_ jar: URL, for page: URL) -> Bool {
+        guard let rejected = rejectedCookieJars[page], let hash = cookieJarHash(jar) else { return false }
+        return rejected == hash
+    }
+
+    private func rejectCookieJar(_ jar: URL, for page: URL) {
+        if let hash = cookieJarHash(jar) { rejectedCookieJars[page] = hash }
+    }
+
     /// A stream playlist found by the browser usually needs the page that played it as its Referer.
     public func remember(referer: String?, for page: URL) {
         guard let referer, !referer.isEmpty, referers[page] != referer else { return }
@@ -162,7 +178,22 @@ public actor MediaResolver {
         let executable = try await resolveExecutable()
         // YouTube always has plain HTTPS formats, so its HLS manifest is a wasted request.
         let arguments = ["-J", "--no-playlist", "--no-warnings", "--extractor-args", "youtube:skip=hls"] + sharedArguments(for: page)
-        let result = try await processRunner(executable, arguments + [page.absoluteString], trustEnvironment())
+        var result = try await processRunner(executable, arguments + [page.absoluteString], trustEnvironment())
+        if result.status != 0, let jar = cookieJars[page], !isRejectedCookieJar(jar, for: page),
+           let cookieIndex = arguments.firstIndex(of: "--cookies") {
+            // Some signed-in cookie sets make YouTube serve a page yt-dlp
+            // cannot parse ("[youtube] …: The page needs to be reloaded.")
+            // while the same video probes fine signed-out. Retry once
+            // without cookies; if that works, stop sending this jar for
+            // the page (a changed jar from the browser is tried again).
+            var retryArguments = arguments
+            retryArguments.removeSubrange(cookieIndex...(cookieIndex + 1))
+            if let retry = try? await processRunner(executable, retryArguments + [page.absoluteString], trustEnvironment()),
+               retry.status == 0 {
+                rejectCookieJar(jar, for: page)
+                result = retry
+            }
+        }
         guard result.status == 0 else {
             let line = result.stderr.split(separator: "\n").last { $0.hasPrefix("ERROR") } ?? "yt-dlp failed"
             throw MediaError.extractionFailed(String(line).replacingOccurrences(of: "ERROR: ", with: ""))
@@ -181,7 +212,7 @@ public actor MediaResolver {
         if let (runtime, path) = ["deno", "node", "bun"].lazy.compactMap({ name in Self.findTool(name).map { (name, $0) } }).first {
             arguments += ["--js-runtimes", "\(runtime):\(path.path)"]
         }
-        if let jar = cookieJars[page] { arguments += ["--cookies", jar.path] }
+        if let jar = cookieJars[page], !isRejectedCookieJar(jar, for: page) { arguments += ["--cookies", jar.path] }
         if let ffmpeg = Self.ffmpeg { arguments += ["--ffmpeg-location", ffmpeg.path] }
         if let referer = referers[page] { arguments += ["--referer", referer] }
         // Use the system list written by trustEnvironment() instead of yt-dlp's bundled one.
