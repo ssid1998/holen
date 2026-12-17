@@ -173,10 +173,10 @@ enum SortingPrompt {
     /// One-line meanings for the standard folder names. User-renamed or
     /// custom folders get no definition; the model judges those by name.
     static let folderDefinitions: [String: String] = [
-        "documents": "Documents: everyday text files, spreadsheets, presentations and books, when no more specific folder fits.",
+        "documents": "Documents: general PDFs and reports, everyday text files, notes, spreadsheets, presentations and books, when no more specific folder fits.",
         "images": "Images: photos, screenshots, illustrations, logos and pictures.",
         "invoices": "Invoices: documents showing money owed or paid, such as bills, receipts, payment confirmations, statements and orders with amounts or tax, in any language.",
-        "research": "Research: academic papers, studies, abstracts, theses, literature reviews and experiment notes.",
+        "research": "Research: academic papers, preprints, scientific studies, abstracts, theses, literature reviews, experiment notes and citations only — not general business or status reports.",
         "code": "Code: scripts, source code and data files meant for a software project.",
         "installers": "Installers: app installers, packages and disk images meant to install software.",
         "archives": "Archives: compressed bundles containing other files.",

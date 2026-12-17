@@ -162,6 +162,14 @@ public struct Layer1Configuration: Codable, Equatable, Sendable {
     /// github.com lands in Installers rather than Code.
     public static let installerExtensions: Set<String> = ["dmg", "pkg", "mpkg"]
 
+    /// Video/audio endings that must stay put in the watched folder while
+    /// Media downloads are off — never filed by type and never sent to the
+    /// Layer 2 AI to guess at (an explicit user rule still wins).
+    public static let mediaFileExtensions: Set<String> = [
+        "mp4", "mov", "mkv", "avi", "webm", "m4v",
+        "mp3", "wav", "flac", "aac", "m4a", "ogg",
+    ]
+
     public static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "svg", "tiff", "tif", "bmp", "ico", "raw", "dng"
     ]

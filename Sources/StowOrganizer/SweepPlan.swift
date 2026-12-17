@@ -553,6 +553,17 @@ public actor SweepPlanner {
 
             let metadata = await metadataStore.captureFromDisk(url: url, persist: false)
             let rulesMatch = Layer1Classifier.classify(fileURL: url, metadata: metadata, configuration: configuration)
+            // Media off: video/audio files stay put. They must not fall
+            // through to Layer 2, which can only guess (live QA caught an
+            // mp4 misfiled into Images). An explicit user rule matching
+            // this file is the user's own choice and still wins.
+            let isUserRuleMatch = rulesMatch.map { if case .userRule = $0.source { return true }; return false } ?? false
+            if !configuration.mediaFoldersEnabled,
+               Layer1Configuration.mediaFileExtensions.contains(url.pathExtension.lowercased()),
+               !isUserRuleMatch {
+                skipped.append(SkippedPlanItem(sourceURL: url, reason: "Video and audio downloads are off — left in Downloads"))
+                continue
+            }
             let targets = policyState.categoryTargets[rootURL.resolvingSymlinksInPath().path]
             let tier1Folders = Layer1Configuration.tier1FolderNames(mediaEnabled: configuration.mediaFoldersEnabled)
             let layer1: ClassificationMatch?
