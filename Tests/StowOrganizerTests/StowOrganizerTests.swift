@@ -1648,3 +1648,206 @@ private struct OnboardingModelFixture: AIClassificationEngine, LocalCategoryDisc
         return "Papers"
     }
 }
+
+final class BinkyWave4Tests: XCTestCase {
+
+    private func planner(for sandbox: TempSandbox, configuration: Layer1Configuration = .default) -> SweepPlanner {
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1
+        ))
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        return SweepPlanner(safetyGate: gate, mover: ExclusiveMover(journal: journal, safetyGate: gate),
+                            metadataStore: SourceMetadataStore(), configuration: configuration,
+                            policyStateURL: sandbox.support.appendingPathComponent("sort-policy.json"))
+    }
+
+    func testLegacyClassificationRuleJSONDecodesWithNewDefaults() throws {
+        let id = UUID()
+        let json = """
+        [{"id":"\(id.uuidString)","name":"Old rule","destinationFolder":"Papers","fileExtension":"pdf","isEnabled":true}]
+        """
+        let rules = try JSONDecoder().decode([ClassificationRule].self, from: Data(json.utf8))
+        XCTAssertEqual(rules.count, 1)
+        XCTAssertEqual(rules[0].id, id)
+        XCTAssertEqual(rules[0].name, "Old rule")
+        XCTAssertEqual(rules[0].fileKind, .any)
+        XCTAssertEqual(rules[0].contentMatch, .any)
+        XCTAssertTrue(rules[0].tagsToApply.isEmpty)
+        XCTAssertEqual(rules[0].renameStyle, .keepOriginalName)
+        XCTAssertNil(rules[0].minimumFileSizeBytes)
+        let roundTrip = try JSONDecoder().decode([ClassificationRule].self, from: JSONEncoder().encode(rules))
+        XCTAssertEqual(roundTrip, rules)
+    }
+
+    func testUserRuleKindContainsSizeAndContentPredicates() throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let pdf = try sandbox.writeFile(name: "invoice-statement.pdf", contents: "Invoice total due $42")
+        let named = try sandbox.writeFile(name: "quarterly-notes.txt", contents: "hello")
+        let big = try sandbox.writeFile(name: "archive.zip", contents: String(repeating: "x", count: 5000))
+        let small = try sandbox.writeFile(name: "small.zip", contents: "x")
+        let image = try sandbox.writeFile(name: "statement.png", contents: "Invoice total due $42")
+
+        let config = Layer1Configuration(
+            userRules: [
+                ClassificationRule(name: "Stripe PDFs", destinationFolder: "Finance", sourceDomain: nil, fileExtension: "pdf", fileKind: .pdf, contentMatch: .receiptOrInvoice, tagsToApply: ["Tax"], renameStyle: .datePrefix),
+                ClassificationRule(name: "Quarterly", destinationFolder: "Work", filenameContains: "quarterly", contentMatch: .readableText),
+                ClassificationRule(name: "Big archives", destinationFolder: "Cold", fileKind: .archives, minimumFileSizeBytes: 1000),
+            ]
+        )
+        let pdfMatch = Layer1Classifier.classify(fileURL: pdf, configuration: config)
+        XCTAssertEqual(pdfMatch?.destinationFolder, "Finance")
+        XCTAssertEqual(pdfMatch?.applyTags, ["Tax"])
+        XCTAssertEqual(pdfMatch?.renameStyle, .datePrefix)
+        XCTAssertEqual(pdfMatch?.ruleName, "Stripe PDFs")
+        XCTAssertEqual(Layer1Classifier.classify(fileURL: named, configuration: config)?.destinationFolder, "Work")
+        XCTAssertEqual(Layer1Classifier.classify(fileURL: big, configuration: config)?.destinationFolder, "Cold")
+        let smallMatch = Layer1Classifier.classify(fileURL: small, configuration: config)
+        if case .userRule = smallMatch?.source { XCTFail("undersized zip must not match the big-archive rule") }
+        XCTAssertNotEqual(Layer1Classifier.classify(fileURL: image, configuration: config)?.ruleName, "Stripe PDFs")
+    }
+
+    func testRuleSynthesizerOfflineHeuristic() {
+        let rule = RuleSynthesizer.heuristicRule(from: "PDFs from stripe.com to Invoices", knownFolders: ["Invoices", "Documents"])
+        XCTAssertEqual(rule.sourceDomain, "stripe.com")
+        XCTAssertEqual(rule.fileExtension, "pdf")
+        XCTAssertEqual(rule.fileKind, .pdf)
+        XCTAssertEqual(rule.destinationFolder, "Invoices")
+        XCTAssertEqual(rule.contentMatch, .receiptOrInvoice)
+
+        let photos = RuleSynthesizer.heuristicRule(from: "photos from unsplash.com to Images", knownFolders: ["Images"])
+        XCTAssertEqual(photos.sourceDomain, "unsplash.com")
+        XCTAssertEqual(photos.fileKind, .images)
+        XCTAssertEqual(photos.destinationFolder, "Images")
+
+        let sized = RuleSynthesizer.heuristicRule(from: "zip files over 100 MB to Archives", knownFolders: ["Archives"])
+        XCTAssertEqual(sized.fileKind, .archives)
+        XCTAssertEqual(sized.minimumFileSizeBytes, Int64(100 * 1_048_576))
+        XCTAssertEqual(sized.destinationFolder, "Archives")
+    }
+
+    func testWhyLinesAcrossMatchSources() {
+        XCTAssertEqual(
+            ClassificationMatch(destinationFolder: "Invoices", reason: "Rule: Stripe invoices", source: .userRule(UUID()), ruleName: "Stripe invoices").whyLine,
+            "Matched rule 'Stripe invoices'")
+        XCTAssertEqual(
+            ClassificationMatch(destinationFolder: "Research", reason: "Domain: arxiv.org", source: .sourceDomain("arxiv.org")).whyLine,
+            "Downloaded from arxiv.org")
+        XCTAssertEqual(
+            ClassificationMatch(destinationFolder: "Invoices", reason: "Pattern: Invoice/Receipt", source: .filenamePattern("Invoice/Receipt")).whyLine,
+            "Filename matches invoice")
+        XCTAssertEqual(
+            ClassificationMatch(destinationFolder: "Installers", reason: "Extension .dmg", source: .fileExtension("dmg")).whyLine,
+            "Extension .dmg → Installers")
+        XCTAssertEqual(
+            ClassificationMatch(destinationFolder: "Invoices", reason: "AI suggestion", source: .ai).whyLine,
+            "Apple AI suggestion")
+    }
+
+    func testGenericNameDetectionAndRenames() {
+        XCTAssertTrue(FileUnderstanding.looksLikeGenericName("IMG_2041.jpg"))
+        XCTAssertTrue(FileUnderstanding.looksLikeGenericName("document (3).pdf"))
+        XCTAssertTrue(FileUnderstanding.looksLikeGenericName("Scan 2026-10-02.pdf"))
+        XCTAssertTrue(FileUnderstanding.looksLikeGenericName("\(UUID().uuidString).pdf"))
+        XCTAssertTrue(FileUnderstanding.looksLikeGenericName("Screenshot 2026-01-01 at 10.00.00.png"))
+        XCTAssertFalse(FileUnderstanding.looksLikeGenericName("Q4_Roadmap.pdf"))
+        XCTAssertFalse(FileUnderstanding.looksLikeGenericName("W-2.pdf"))
+        XCTAssertFalse(FileUnderstanding.looksLikeGenericName("Stripe invoice October.pdf"))
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        let date = Date()
+        let prefix = formatter.string(from: date)
+        XCTAssertEqual(SmartRename.datePrefixedFileName("IMG_2041.jpg", at: date), "\(prefix) IMG_2041.jpg")
+        let generic = URL(fileURLWithPath: "/tmp/IMG_2041.jpg")
+        XCTAssertEqual(
+            SmartRename.destinationFileName(for: generic, style: .datePrefix, date: date, aiTitle: nil),
+            "\(prefix) IMG_2041.jpg")
+        let named = URL(fileURLWithPath: "/tmp/Q4_Roadmap.pdf")
+        XCTAssertNil(SmartRename.destinationFileName(for: named, style: .datePrefix, date: date, aiTitle: nil))
+        XCTAssertNil(SmartRename.destinationFileName(for: generic, style: .keepOriginalName, date: date, aiTitle: nil))
+        XCTAssertEqual(
+            SmartRename.destinationFileName(for: generic, style: .smartTitleForGenericNames, date: date, aiTitle: "Stripe invoice October"),
+            "Stripe invoice October.jpg")
+    }
+
+    func testReviewDraftRuleAndExtensionSuggestion() {
+        let draft = ReviewTriage.draftRule(fileName: "invoice-123.pdf", sourceDomain: "Stripe.COM", destinationFolder: "Invoices")
+        XCTAssertEqual(draft.sourceDomain, "stripe.com")
+        XCTAssertEqual(draft.fileExtension, "pdf")
+        XCTAssertEqual(draft.fileKind, .pdf)
+        XCTAssertEqual(draft.destinationFolder, "Invoices")
+        XCTAssertEqual(draft.name, "PDF from stripe.com")
+        XCTAssertEqual(ReviewTriage.extensionSuggestion(fileName: "model.gguf"), "Models")
+        XCTAssertNil(ReviewTriage.extensionSuggestion(fileName: "noext"))
+    }
+
+    func testUserRuleDatePrefixRenameAndTagsApplyOnMove() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        var config = Layer1Configuration.default
+        config.userRules = [
+            ClassificationRule(name: "Camera imports", destinationFolder: "Images", filenameContains: "IMG_", tagsToApply: ["Camera"], renameStyle: .datePrefix)
+        ]
+        let planner = planner(for: sandbox, configuration: config)
+        try await planner.enableNewArrivals(in: sandbox.downloads)
+        let review = try await planner.discoverCategories(in: sandbox.downloads)
+        try await planner.confirmCategories(["Images": "Images"], from: review)
+        _ = try sandbox.writeFile(name: "IMG_2041.jpg", contents: "jpeg-bytes")
+        _ = try sandbox.writeFile(name: "Q4_Roadmap.pdf", contents: "important")
+
+        let results = await planner.autoSortNewFiles(in: sandbox.downloads)
+        let moved = results.flatMap(\.moved)
+        let renamed = moved.first { $0.destinationURL.deletingLastPathComponent().lastPathComponent == "Images" }
+        XCTAssertNotNil(renamed)
+        let newName = renamed?.destinationURL.lastPathComponent ?? ""
+        XCTAssertTrue(newName.hasSuffix(" IMG_2041.jpg"), "expected date-prefixed name, got \(newName)")
+        XCTAssertEqual(newName.count, 23)
+        if #available(macOS 26.0, *), let renamed {
+            let tags = (try? renamed.destinationURL.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
+            XCTAssertTrue(tags.contains("Camera"), "expected Camera tag, got \(tags)")
+        }
+        // User-named file keeps its exact name (Documents via Tier 1).
+        XCTAssertTrue(moved.contains { $0.destinationURL.lastPathComponent == "Q4_Roadmap.pdf" })
+    }
+
+    func testMediaOffSkipReasonAndPlanWhyLine() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        var config = Layer1Configuration.default
+        config.mediaFoldersEnabled = false
+        let planner = planner(for: sandbox, configuration: config)
+        try await planner.enableNewArrivals(in: sandbox.downloads)
+        let review = try await planner.discoverCategories(in: sandbox.downloads)
+        try await planner.confirmCategories(["Invoices": "Invoices"], from: review)
+        _ = try sandbox.writeFile(name: "clip.mp4", contents: "video")
+        _ = try sandbox.writeFile(name: "photo.png", contents: "png")
+
+        let plan = await planner.preview(in: sandbox.downloads)
+        XCTAssertTrue(plan.skipped.contains {
+            $0.sourceURL.lastPathComponent == "clip.mp4"
+                && $0.reason == "Video and audio downloads are off — left in Downloads"
+        })
+        let photoItem = plan.items.first { $0.sourceURL.lastPathComponent == "photo.png" }
+        XCTAssertEqual(photoItem?.whyLine, "Extension .png → Images")
+        XCTAssertEqual(photoItem?.destinationFolderName, "Images")
+    }
+
+    func testReviewedMoveCreatesDraftRule() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let planner = planner(for: sandbox)
+        try await planner.enableNewArrivals(in: sandbox.downloads)
+        let review = try await planner.discoverCategories(in: sandbox.downloads)
+        try await planner.confirmCategories(["Invoices": "Invoices"], from: review)
+        let url = try sandbox.writeFile(name: "mystery.zzz", contents: "data")
+
+        let outcome = try await planner.applyReviewedMove(sourceURL: url, rootURL: sandbox.downloads, destinationFolder: "Invoices")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sandbox.downloads.appendingPathComponent("Invoices/mystery.zzz").path))
+        XCTAssertEqual(outcome.draftRule.destinationFolder, "Invoices")
+        XCTAssertEqual(outcome.draftRule.fileExtension, "zzz")
+        XCTAssertEqual(outcome.result.destinationURL.lastPathComponent, "mystery.zzz")
+    }
+}

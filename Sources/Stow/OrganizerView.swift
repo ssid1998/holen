@@ -12,6 +12,10 @@ struct TidyPreviewSheet: View {
     @AppStorage(StowAccentOption.defaultsKey) private var accentOption = StowAccentOption.amber.rawValue
     @State private var approved: Set<URL> = []
     @State private var selectedRoot: URL?
+    @State private var triageFolders: [String] = []
+    @State private var triageChoice: [URL: String] = [:]
+    @State private var triageSaveRule: Set<URL> = []
+    @State private var triageMessage: [URL: String] = [:]
 
     private var activeRoot: URL { selectedRoot ?? manager.downloadDirectory }
     private var accent: StowAccentOption { StowAccentOption(rawValue: accentOption) ?? .amber }
@@ -52,7 +56,7 @@ struct TidyPreviewSheet: View {
                                 .labelsHidden().accessibilityLabel("Move \(item.sourceURL.lastPathComponent)")
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.sourceURL.lastPathComponent).font(Theme.filenameFont).lineLimit(1).truncationMode(.middle)
-                                Text([item.reason, item.sourceApp].compactMap { $0 }.joined(separator: " · "))
+                                Text([item.whyLine.isEmpty ? item.reason : item.whyLine, item.sourceApp].compactMap { $0 }.joined(separator: " · "))
                                     .font(Theme.captionFont).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
@@ -71,9 +75,17 @@ struct TidyPreviewSheet: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 3) {
                             ForEach(plan.skipped, id: \.sourceURL) { skipped in
-                                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                    Text(skipped.sourceURL.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
-                                    Text(skipped.reason).font(.caption).foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                        Text(skipped.sourceURL.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
+                                        Text(skipped.reason).font(.caption).foregroundStyle(.secondary)
+                                        if let message = triageMessage[skipped.sourceURL] {
+                                            Text(message).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    if skipped.reason == "No matching rule" {
+                                        triageControls(for: skipped, root: plan.rootURL)
+                                    }
                                 }
                             }
                         }
@@ -103,30 +115,191 @@ struct TidyPreviewSheet: View {
         }
         .padding(24).frame(width: Theme.Metrics.previewSheetWidth).frame(minHeight: 320)
         .task { await organizer.preview(activeRoot) }
+        .task(id: activeRoot) { triageFolders = await organizer.allowedFolders(in: activeRoot) }
+    }
+
+    @ViewBuilder
+    private func triageControls(for skipped: SkippedPlanItem, root: URL) -> some View {
+        let suggested = ReviewTriage.extensionSuggestion(fileName: skipped.sourceURL.lastPathComponent)
+        let suggestedFolder = suggested.flatMap { hint in triageFolders.first { $0.caseInsensitiveCompare(hint) == .orderedSame } }
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Picker("Folder", selection: Binding(
+                    get: { triageChoice[skipped.sourceURL] ?? suggestedFolder ?? "" },
+                    set: { triageChoice[skipped.sourceURL] = $0 }
+                )) {
+                    Text("Choose folder").tag("")
+                    ForEach(triageFolders, id: \.self) { folder in Text(folder).tag(folder) }
+                }
+                .labelsHidden().frame(width: 170)
+                Toggle("Save as rule", isOn: Binding(
+                    get: { triageSaveRule.contains(skipped.sourceURL) },
+                    set: { if $0 { triageSaveRule.insert(skipped.sourceURL) } else { triageSaveRule.remove(skipped.sourceURL) } }
+                ))
+                Button("Move here") {
+                    let folder = triageChoice[skipped.sourceURL] ?? suggestedFolder ?? ""
+                    guard !folder.isEmpty else { return }
+                    Task {
+                        let error = await organizer.reviewedMove(skipped, root: root, folder: folder, saveAsRule: triageSaveRule.contains(skipped.sourceURL))
+                        triageMessage[skipped.sourceURL] = error ?? "Moved."
+                        if error == nil { await organizer.preview(root) }
+                    }
+                }
+                .disabled((triageChoice[skipped.sourceURL] ?? suggestedFolder ?? "").isEmpty || organizer.busy)
+                Spacer()
+            }
+            if let suggested {
+                Text("Suggested: \(suggested) (by extension .\(skipped.sourceURL.pathExtension.lowercased()))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
 struct OrganizerRulesView: View {
     @Environment(OrganizerModel.self) private var organizer
-    @State private var ext = ""
-    @State private var folder = ""
+    @Environment(DownloadManager.self) private var manager
+    @AppStorage(OrganizerModel.aiSortingKey) private var aiEnabled = true
+    @State private var plainText = ""
+    @State private var editingRule: ClassificationRule?
+    @State private var showingEditor = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Sorting Rules").font(Theme.sectionHeading)
-            Text("Custom rules take priority over Holen's built-in sorting rules.").foregroundStyle(.secondary)
-            HStack {
-                TextField("Extension, e.g. pdf", text: $ext)
-                TextField("Folder name", text: $folder)
-                Button("Add Rule") { Task { await organizer.saveRule(extension: ext, folder: folder); ext = ""; folder = "" } }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Sorting Rules").font(Theme.sectionHeading)
+                    Text("Applied top to bottom: your custom rules first, then Holen's default rules, then Apple AI for anything still unmatched.")
+                        .foregroundStyle(.secondary).font(Theme.captionFont)
+                }
+                plainEnglishBar
+                customRulesSection
+                defaultRulesSection
+                aiFallbackSection
             }
-            List(organizer.rules) { rule in
-                HStack {
-                    Text(".\(rule.fileExtension ?? "") → \(rule.destinationFolder)")
-                    Spacer()
-                    Button("Remove") { Task { await organizer.deleteRule(rule.id) } }
+            .padding(16).frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .sheet(isPresented: $showingEditor) {
+            if let rule = editingRule {
+                RuleEditorSheet(rule: rule, isNew: !organizer.rules.contains { $0.id == rule.id }) { saved in
+                    Task { await organizer.saveUserRule(saved) }
                 }
             }
-        }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    private var plainEnglishBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Add rule in plain English").font(Theme.bodyFont).fontWeight(.medium)
+            HStack {
+                TextField("e.g. PDFs from stripe.com to Invoices", text: $plainText)
+                    .onSubmit { createFromPlainText() }
+                Button("Create Rule") { createFromPlainText() }
+                    .disabled(plainText.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button("Add Manually") {
+                    editingRule = ClassificationRule(name: "", destinationFolder: "Documents")
+                    showingEditor = true
+                }
+            }
+            Text("Holen drafts the rule on this Mac; you can edit it before saving.")
+                .font(Theme.captionFont).foregroundStyle(.secondary)
+        }
+    }
+
+    private func createFromPlainText() {
+        let text = plainText
+        plainText = ""
+        Task {
+            let known = await organizer.allowedFolders(in: manager.downloadDirectory)
+            let rule = await RuleSynthesizer.synthesize(from: text, knownFolders: known, useModel: aiEnabled)
+            editingRule = rule
+            showingEditor = true
+        }
+    }
+
+    private var customRulesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("1. Your custom rules").font(Theme.sectionHeading)
+            if organizer.rules.isEmpty {
+                Text("No custom rules yet. The defaults below already handle everyday files.")
+                    .foregroundStyle(.secondary).font(Theme.captionFont)
+            } else {
+                List {
+                    ForEach(organizer.rules) { rule in
+                        HStack(spacing: 10) {
+                            Toggle("", isOn: Binding(
+                                get: { rule.isEnabled },
+                                set: { enabled in var updated = rule; updated.isEnabled = enabled; Task { await organizer.saveUserRule(updated) } }
+                            ))
+                            .labelsHidden().accessibilityLabel("Enable \(rule.name)")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rule.name.isEmpty ? "Untitled rule" : rule.name).font(Theme.filenameFont)
+                                Text(rule.summaryLine).font(Theme.captionFont).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Edit") { editingRule = rule; showingEditor = true }
+                            Button("Delete", role: .destructive) { Task { await organizer.deleteRule(rule.id) } }
+                        }
+                        .opacity(rule.isEnabled ? 1 : 0.5)
+                    }
+                    .onMove { offsets, destination in Task { await organizer.moveUserRules(fromOffsets: offsets, toOffset: destination) } }
+                }
+                .frame(height: CGFloat(min(Double(organizer.rules.count) * 54, 360)))
+                Text("Drag to reorder. The first matching enabled rule wins.")
+                    .font(Theme.captionFont).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var defaultRulesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("2. Default sorting rules").font(Theme.sectionHeading)
+            Text("Transparent, always on, and applied after your rules. Tier 1 homes (Documents, Images, Archives, Installers) stay active even if you confirm only subject folders.")
+                .foregroundStyle(.secondary).font(Theme.captionFont)
+            DisclosureGroup("Source sites") {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(Layer1Configuration.defaultDomainFolders.sorted { $0.key < $1.key }), id: \.key) { domain, folder in
+                        Text("\(domain) to \(folder)").font(Theme.captionFont)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            DisclosureGroup("Filename patterns") {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Layer1Configuration.defaultFilenamePatterns, id: \.label) { pattern in
+                        Text("\(pattern.label) to \(pattern.destinationFolder)").font(Theme.captionFont)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            DisclosureGroup("File types") {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(extensionGroups, id: \.folder) { group in
+                        Text("\(group.folder): \(group.extensions)").font(Theme.captionFont)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var extensionGroups: [(folder: String, extensions: String)] {
+        var byFolder: [String: [String]] = [:]
+        for (ext, folder) in Layer1Configuration.defaultExtensionFolders {
+            byFolder[folder, default: []].append(ext)
+        }
+        return byFolder.keys.sorted().map { folder in
+            (folder: folder, extensions: "." + byFolder[folder]!.sorted().joined(separator: ", ."))
+        }
+    }
+
+    private var aiFallbackSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("3. Apple AI fallback").font(Theme.sectionHeading)
+            Text(aiEnabled
+                ? "On (Settings, Sorting). Apple Intelligence runs on this Mac only when no custom or strong default rule matches, and it can only choose folders you have allowed. If it is unsure, the file stays in Downloads."
+                : "Off (Settings, Sorting). Unmatched files stay in Downloads until a rule above matches them.")
+                .font(Theme.captionFont).foregroundStyle(.secondary)
+            Text("With Media downloads off, video and audio files always stay in Downloads and are never sent to the AI.")
+                .font(Theme.captionFont).foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -161,7 +334,7 @@ struct OrganizerHistoryView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(URL(fileURLWithPath: entry.sourcePath).lastPathComponent).font(Theme.filenameFont)
                             let dest = entry.destinationURL?.deletingLastPathComponent().lastPathComponent
-                            let detail = [dest.map { "→ \($0)" }, entry.reason, entry.status == .completed ? nil : entry.status.rawValue.capitalized]
+                            let detail = [dest.map { "→ \($0)" }, entry.whyLine ?? entry.reason, entry.status == .completed ? nil : entry.status.rawValue.capitalized]
                                 .compactMap { $0 }
                                 .joined(separator: " · ")
                             Text(detail).font(Theme.captionFont).foregroundStyle(.secondary)

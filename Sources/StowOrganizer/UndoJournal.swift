@@ -23,6 +23,8 @@ public struct UndoJournalEntry: Codable, Equatable, Sendable, Identifiable {
     public let tag: String?
     public var status: Status
     public var errorMessage: String?
+    /// Plain-language why line recorded at move time; nil for older entries.
+    public let whyLine: String?
 
     public var sourceURL: URL { URL(fileURLWithPath: sourcePath) }
     public var destinationURL: URL? { actualDestinationPath.map { URL(fileURLWithPath: $0) } }
@@ -54,6 +56,7 @@ private struct JournalRecord: Codable {
     let reason: String?
     let sourceApp: String?
     let tag: String?
+    var whyLine: String? = nil
     let errorMessage: String?
 }
 
@@ -120,6 +123,7 @@ public actor UndoJournal {
         reason: String,
         sourceApp: String? = nil,
         tag: String? = nil,
+        whyLine: String? = nil,
         timestamp: Date = Date(),
         parentVolumeID: UInt64? = nil,
         parentInode: UInt64? = nil
@@ -141,6 +145,7 @@ public actor UndoJournal {
             reason: reason,
             sourceApp: sourceApp,
             tag: tag,
+            whyLine: whyLine,
             errorMessage: nil
         )
         try append(record)
@@ -277,7 +282,8 @@ public actor UndoJournal {
                     sourceApp: record.sourceApp,
                     tag: record.tag,
                     status: .pending,
-                    errorMessage: nil
+                    errorMessage: nil,
+                    whyLine: record.whyLine
                 )
                 if byID[record.id] == nil { order.append(record.id) }
                 byID[record.id] = entry

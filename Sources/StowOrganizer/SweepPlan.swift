@@ -14,6 +14,12 @@ public struct SweepPlanItem: Identifiable, Codable, Equatable, Sendable {
     let previewFolderIdentity: ExclusiveMover.FolderIdentity?
     public let requiresFolderApproval: Bool
     public var isIncluded: Bool
+    /// Plain-language one-liner shown in Tidy preview and History.
+    public let whyLine: String
+    /// Replacement filename when Smart Rename applies; nil keeps the original.
+    public let destinationFileName: String?
+    /// Finder tags to add after a successful move.
+    public let applyTags: [String]
 
     public init(
         id: UUID = UUID(),
@@ -25,12 +31,15 @@ public struct SweepPlanItem: Identifiable, Codable, Equatable, Sendable {
         sourceApp: String? = nil,
         tag: String? = nil,
         requiresFolderApproval: Bool = false,
-        isIncluded: Bool = true
+        isIncluded: Bool = true,
+        whyLine: String = "",
+        destinationFileName: String? = nil,
+        applyTags: [String] = []
     ) {
         self.id = id
         self.sourceURL = sourceURL
         self.destinationDirectory = destinationDirectory
-        self.proposedDestinationURL = destinationDirectory.appendingPathComponent(sourceURL.lastPathComponent)
+        self.proposedDestinationURL = destinationDirectory.appendingPathComponent(destinationFileName ?? sourceURL.lastPathComponent)
         self.destinationFolderName = destinationFolderName
         self.reason = reason
         self.fingerprint = fingerprint
@@ -39,6 +48,9 @@ public struct SweepPlanItem: Identifiable, Codable, Equatable, Sendable {
         self.previewFolderIdentity = ExclusiveMover.folderIdentity(destinationDirectory)
         self.requiresFolderApproval = requiresFolderApproval
         self.isIncluded = isIncluded
+        self.whyLine = whyLine
+        self.destinationFileName = destinationFileName
+        self.applyTags = applyTags
     }
 }
 
@@ -448,7 +460,9 @@ public actor SweepPlanner {
                     reason: item.reason,
                     sourceApp: item.sourceApp,
                     tag: item.tag,
-                    expectedFingerprint: item.fingerprint
+                    expectedFingerprint: item.fingerprint,
+                    desiredFileName: item.destinationFileName,
+                    whyLine: item.whyLine.isEmpty ? item.reason : item.whyLine
                 )
                 switch outcome {
                 case .moved(let result):
@@ -457,6 +471,19 @@ public actor SweepPlanner {
                         to: result.destinationURL,
                         fingerprint: result.fingerprint
                     )
+                    if !item.applyTags.isEmpty {
+                        var values = URLResourceValues()
+                        let existing = (try? result.destinationURL.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
+                        var merged = existing
+                        for tag in item.applyTags where !merged.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                            merged.append(tag)
+                        }
+                        if merged != existing, #available(macOS 26.0, *) {
+                            values.tagNames = merged
+                            var destinationURL = result.destinationURL
+                            try? destinationURL.setResourceValues(values)
+                        }
+                    }
                     await onMovedCallback?(result)
                     moved.append(result)
                 case .requiresFolderApproval:
@@ -490,6 +517,81 @@ public actor SweepPlanner {
             skippedAwaitingFolderApproval: skippedAwaitingApproval,
             failures: failures
         )
+    }
+
+    public struct ReviewedMoveOutcome: Sendable {
+        public let result: MoveResult
+        public let draftRule: ClassificationRule
+        public init(result: MoveResult, draftRule: ClassificationRule) {
+            self.result = result
+            self.draftRule = draftRule
+        }
+    }
+
+    public enum ReviewedMoveError: LocalizedError, Sendable {
+        case notReady(String)
+        case awaitingFolderApproval
+        case moveFailed(String)
+        public var errorDescription: String? {
+            switch self {
+            case .notReady(let reason): reason
+            case .awaitingFolderApproval: "That folder needs approval in Tidy first."
+            case .moveFailed(let message): message
+            }
+        }
+    }
+
+    /// Folders a reviewed (triage) move may target: confirmed targets plus
+    /// Tier 1 homes under their renamed names, de-duplicated in order.
+    public func allowedFolders(in rootURL: URL) -> [String] {
+        let canonical = rootURL.resolvingSymlinksInPath().path
+        let tier1 = Layer1Configuration.tier1FolderNames(mediaEnabled: configuration.mediaFoldersEnabled)
+        var folders: [String] = []
+        var seen = Set<String>()
+        func append(_ name: String) {
+            if seen.insert(name.lowercased()).inserted { folders.append(name) }
+        }
+        if let targets = policyState.categoryTargets[canonical] {
+            for name in targets.values { append(name) }
+            for name in tier1 { append(targets[name] ?? name) }
+        } else {
+            for name in tier1 + CategorySuggestions.starterSubjectFolders + ["Models"] { append(name) }
+        }
+        return folders
+    }
+
+    /// Moves one skipped file to a user-picked folder through the same
+    /// safety-gated apply path, and returns a starter rule for next time.
+    public func applyReviewedMove(sourceURL: URL, rootURL: URL, destinationFolder: String) async throws -> ReviewedMoveOutcome {
+        let destination = Layer1Classifier.sanitizeFolderName(destinationFolder) ?? "Documents"
+        let metadata = await metadataStore.captureFromDisk(url: sourceURL, persist: false)
+        let decision = await safetyGate.evaluateOnce(url: sourceURL, in: rootURL)
+        guard case .ready(let fingerprint, _) = decision else {
+            throw ReviewedMoveError.notReady(Self.describeDecision(decision))
+        }
+        let item = SweepPlanItem(
+            sourceURL: sourceURL,
+            destinationDirectory: rootURL.appendingPathComponent(destination, isDirectory: true),
+            destinationFolderName: destination,
+            reason: "Reviewed by you",
+            fingerprint: fingerprint,
+            sourceApp: metadata.sourceApp,
+            tag: metadata.tag,
+            whyLine: "You chose \(destination) in review"
+        )
+        let plan = SweepPlan(rootURL: rootURL, items: [item])
+        let outcome = await apply(plan, markFirstPreviewComplete: false)
+        if let moved = outcome.moved.first {
+            let draft = ReviewTriage.draftRule(fileName: sourceURL.lastPathComponent, sourceDomain: metadata.primaryDomain, destinationFolder: destination)
+            return ReviewedMoveOutcome(result: moved, draftRule: draft)
+        }
+        if !outcome.skippedAwaitingFolderApproval.isEmpty {
+            throw ReviewedMoveError.awaitingFolderApproval
+        }
+        if let failure = outcome.failures.first {
+            throw ReviewedMoveError.moveFailed(failure.errorDescription)
+        }
+        throw ReviewedMoveError.notReady("File changed after preview")
     }
 
     // MARK: - Internal Planning
@@ -578,11 +680,11 @@ public actor SweepPlanner {
                     // rule. A renamed Tier 1 home in targets wins.
                     if tier1Folders.contains(match.destinationFolder) {
                         let folder = targets[match.destinationFolder] ?? match.destinationFolder
-                        return ClassificationMatch(destinationFolder: folder, reason: match.reason, source: match.source)
+                        return ClassificationMatch(destinationFolder: folder, reason: match.reason, source: match.source, ruleName: match.ruleName, applyTags: match.applyTags, renameStyle: match.renameStyle)
                     }
                     guard let folder = targets[match.destinationFolder] ??
                         targets.values.first(where: { $0 == match.destinationFolder }) else { return nil }
-                    return ClassificationMatch(destinationFolder: folder, reason: match.reason, source: match.source)
+                    return ClassificationMatch(destinationFolder: folder, reason: match.reason, source: match.source, ruleName: match.ruleName, applyTags: match.applyTags, renameStyle: match.renameStyle)
                 }
             } else {
                 layer1 = rulesMatch
@@ -622,6 +724,22 @@ public actor SweepPlanner {
                 }
             }
 
+            // Smart Rename: a matched rule's style wins; otherwise the
+            // global opt-in applies the smart-title style. Generic names
+            // only — user-named files are never renamed.
+            let effectiveRenameStyle: RuleRenameStyle = match.renameStyle != .keepOriginalName
+                ? match.renameStyle
+                : (configuration.smartRenameEnabled ? .smartTitleForGenericNames : .keepOriginalName)
+            var destinationFileName: String? = nil
+            if effectiveRenameStyle != .keepOriginalName, FileUnderstanding.looksLikeGenericName(url.lastPathComponent) {
+                let fileDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? pass1Time
+                var aiTitle: String? = nil
+                if effectiveRenameStyle == .smartTitleForGenericNames {
+                    aiTitle = await FileUnderstanding.suggestedTitle(for: url, originHost: metadata.primaryDomain)
+                }
+                destinationFileName = SmartRename.destinationFileName(for: url, style: effectiveRenameStyle, date: fileDate, aiTitle: aiTitle)
+            }
+
             items.append(SweepPlanItem(
                 sourceURL: url,
                 destinationDirectory: destinationDir,
@@ -631,7 +749,10 @@ public actor SweepPlanner {
                 sourceApp: metadata.sourceApp,
                 tag: metadata.tag,
                 requiresFolderApproval: needsApproval,
-                isIncluded: true
+                isIncluded: true,
+                whyLine: match.whyLine,
+                destinationFileName: destinationFileName,
+                applyTags: match.applyTags
             ))
         }
 

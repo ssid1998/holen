@@ -20,6 +20,7 @@ struct SettingsView: View {
     @AppStorage(StowAccentOption.defaultsKey) private var accentOption = StowAccentOption.amber.rawValue
     @AppStorage(OrganizerModel.watchDesktopKey) private var watchDesktop = false
     @AppStorage(OrganizerModel.aiSortingKey) private var aiEnabled = true
+    @AppStorage(OrganizerModel.smartRenameKey) private var smartRenameEnabled = false
     @State private var dockEnabled = false
     @State private var dockBusy = false
     @State private var dockMessage = ""
@@ -147,6 +148,10 @@ struct SettingsView: View {
         Form {
             Section("Smart sorting") {
                 SortingChoice(enabled: $aiEnabled)
+                Toggle("Smart Rename for generic filenames", isOn: $smartRenameEnabled)
+                    .onChange(of: smartRenameEnabled) { Task { await organizer.refreshPlannerConfiguration() } }
+                Text("Off by default. When on, camera-style names like IMG_2041.jpg can be renamed from the file's content as they move. Filenames you chose yourself are never changed.")
+                    .font(.callout).foregroundStyle(.secondary)
                 Text("Preview Tidy lets you choose which existing files to move.")
                     .font(.callout).foregroundStyle(.secondary)
             }

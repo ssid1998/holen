@@ -10,6 +10,7 @@ public enum MoverError: LocalizedError, Equatable {
     case destinationChanged(String)
     case torrentStagingExcluded(URL)
     case renameFailed(code: Int32, message: String)
+    case invalidDesiredFileName(String)
 
     public var errorDescription: String? {
         switch self {
@@ -21,6 +22,7 @@ public enum MoverError: LocalizedError, Equatable {
         case .destinationChanged(let detail): "Destination folder changed during move: \(detail)"
         case .torrentStagingExcluded(let url): "Refused to touch active torrent staging item: \(url.lastPathComponent)"
         case .renameFailed(let code, let message): "Move failed (\(code)): \(message)"
+        case .invalidDesiredFileName(let name): "Invalid destination filename: \(name)"
         }
     }
 }
@@ -175,7 +177,9 @@ public actor ExclusiveMover {
         reason: String,
         sourceApp: String? = nil,
         tag: String? = nil,
-        expectedFingerprint: FileFingerprint? = nil
+        expectedFingerprint: FileFingerprint? = nil,
+        desiredFileName: String? = nil,
+        whyLine: String? = nil
     ) async throws -> MoveOutcome {
         if TorrentStagingGuard.isExcludedFromOrganization(sourceURL) {
             throw MoverError.torrentStagingExcluded(sourceURL)
@@ -265,7 +269,16 @@ public actor ExclusiveMover {
             throw MoverError.crossVolumeUnsupported
         }
 
-        let desiredName = sourceURL.lastPathComponent
+        let sourceName = sourceURL.lastPathComponent
+        let desiredName: String
+        if let desiredFileName {
+            guard Self.isValidDesiredFileName(desiredFileName, sourceExtension: sourceURL.pathExtension) else {
+                throw MoverError.invalidDesiredFileName(desiredFileName)
+            }
+            desiredName = desiredFileName
+        } else {
+            desiredName = sourceName
+        }
         let entryID = try await journal.recordIntent(
             batchID: batchID,
             sourceURL: sourceURL,
@@ -275,6 +288,7 @@ public actor ExclusiveMover {
             reason: reason,
             sourceApp: sourceApp,
             tag: tag,
+            whyLine: whyLine,
             parentVolumeID: rootIdentity.volumeID,
             parentInode: rootIdentity.inode
         )
@@ -293,12 +307,12 @@ public actor ExclusiveMover {
                 try? await journal.recordFailed(id: entryID, error: "Source changed before move")
                 throw MoverError.sourceChanged("left at \(sourceURL.path)")
             }
-            let rc = renameatx_np(rootFD, desiredName, destinationFD, candidateName, UInt32(RENAME_EXCL))
+            let rc = renameatx_np(rootFD, sourceName, destinationFD, candidateName, UInt32(RENAME_EXCL))
             if rc == 0 {
                 afterMoveRename?(sourceURL, candidateURL)
                 let folderUnchanged = Self.folderIdentity(destinationDirectory) == destinationIdentity
                 guard folderUnchanged, (try? FileFingerprint.inspect(candidateURL).fingerprint) == sourceFP else {
-                    let returned = renameatx_np(destinationFD, candidateName, rootFD, desiredName, UInt32(RENAME_EXCL)) == 0
+                    let returned = renameatx_np(destinationFD, candidateName, rootFD, sourceName, UInt32(RENAME_EXCL)) == 0
                     var directoryPath = [CChar](repeating: 0, count: Int(MAXPATHLEN))
                     let located = fcntl(destinationFD, F_GETPATH, &directoryPath) == 0
                     let location = returned ? sourceURL.path : (located ? URL(fileURLWithPath: String(cString: directoryPath)).appendingPathComponent(candidateName).path : "the original destination folder (which was moved)")
@@ -451,6 +465,16 @@ public actor ExclusiveMover {
     public static func candidateFileName(baseName: String, attempt: Int) -> String {
         guard attempt > 1 else { return baseName }
         return suffixedName(baseName: baseName, suffix: " (\(attempt))")
+    }
+
+    /// A replacement filename must be one safe path component and keep the
+    /// source file's extension (Smart Rename never changes the file type).
+    static func isValidDesiredFileName(_ name: String, sourceExtension: String) -> Bool {
+        guard !name.isEmpty, name != ".", name != "..",
+              !name.contains("/"), !name.contains("\\"), !name.contains(":"), !name.utf8.contains(0),
+              name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+              (name as NSString).pathExtension.lowercased() == sourceExtension.lowercased() else { return false }
+        return true
     }
 
     public static func restoreCandidateFileName(baseName: String, attempt: Int) -> String {

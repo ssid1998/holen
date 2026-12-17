@@ -81,10 +81,13 @@ public final class OrganizerModel {
 
     /// Builds the planner configuration from the user's saved rules and the
     /// current Media preference (Video/Audio Tier 1 homes follow it).
+    public static let smartRenameKey = "smartRenameEnabled"
+
     static func makeConfiguration(userRules: [ClassificationRule]) -> Layer1Configuration {
         var config = Layer1Configuration.default
         config.userRules = userRules
         config.mediaFoldersEnabled = MediaResolver.isEnabled(defaults: .standard)
+        config.smartRenameEnabled = UserDefaults.standard.bool(forKey: smartRenameKey)
         return config
     }
 
@@ -207,6 +210,58 @@ public final class OrganizerModel {
             let config = Self.makeConfiguration(userRules: updated)
             await planner.setConfiguration(config)
         } catch { message = "Could not save rules: \(error.localizedDescription)" }
+    }
+
+    /// Inserts or replaces a custom rule (matched by id) and persists it.
+    public func saveUserRule(_ rule: ClassificationRule) async {
+        var updated = rules
+        if let index = updated.firstIndex(where: { $0.id == rule.id }) {
+            updated[index] = rule
+        } else {
+            updated.append(rule)
+        }
+        await persistRules(updated)
+    }
+
+    public func moveUserRules(fromOffsets source: IndexSet, toOffset destination: Int) async {
+        // Array.move(fromOffsets:) is a SwiftUI extension; this support
+        // target stays UI-free, so reorder manually with the same semantics.
+        let moving = source.sorted().map { rules[$0] }
+        var remaining = rules.enumerated().filter { !source.contains($0.offset) }.map(\.element)
+        let removedBefore = source.filter { $0 < destination }.count
+        let insertIndex = max(0, min(destination - removedBefore, remaining.count))
+        remaining.insert(contentsOf: moving, at: insertIndex)
+        await persistRules(remaining)
+    }
+
+    public func refreshPlannerConfiguration() async {
+        await planner.setConfiguration(Self.makeConfiguration(userRules: rules))
+    }
+
+    private func persistRules(_ updated: [ClassificationRule]) async {
+        do {
+            try JSONEncoder().encode(updated).write(to: rulesURL, options: .atomic)
+            rules = updated
+            let config = Self.makeConfiguration(userRules: updated)
+            await planner.setConfiguration(config)
+        } catch { message = "Could not save rules: \(error.localizedDescription)" }
+    }
+
+    public func allowedFolders(in root: URL) async -> [String] {
+        await planner.allowedFolders(in: root)
+    }
+
+    /// Moves one reviewed file to the user's chosen folder; returns an
+    /// error message, or nil on success. Optionally persists the starter
+    /// rule drafted from that review choice.
+    public func reviewedMove(_ skipped: SkippedPlanItem, root: URL, folder: String, saveAsRule: Bool) async -> String? {
+        do {
+            let outcome = try await planner.applyReviewedMove(sourceURL: skipped.sourceURL, rootURL: root, destinationFolder: folder)
+            if saveAsRule { await saveUserRule(outcome.draftRule) }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
     public func restore(_ entry: UndoJournalEntry, manager: DownloadManager) async {
         await restoreFile(id: entry.id, manager: manager)
