@@ -370,6 +370,7 @@ public final class OrganizerModel {
             historyRecovered = true
             recoveryIssues = []
             message = nil
+            await rebuildRecentLinks(manager: manager)
             startAutomaticSorting(manager: manager)
             if !pruned {
                 message = "Sorting has started, but Holen could not clean up old undo history. Your files are safe."
@@ -381,6 +382,25 @@ public final class OrganizerModel {
             pauseWatching()
             message = "Sorting is paused because undo history could not be recovered: \(error.localizedDescription)"
         }
+    }
+
+    /// Self-heals the Recent Downloads links after a restart: files the
+    /// journal moved and downloads Holen itself finished get a link if
+    /// one is missing (app quit mid-add, lost index), while watcher-only
+    /// entries are preserved (no tracked-path pruning here).
+    private func rebuildRecentLinks(manager: DownloadManager) async {
+        var items: [(originalURL: URL, addedAt: Date)] = []
+        if let entries = try? await journal.entries() {
+            for entry in entries where entry.status == .completed {
+                if let destination = entry.destinationURL {
+                    items.append((originalURL: destination, addedAt: entry.timestamp))
+                }
+            }
+        }
+        for download in manager.downloads where download.status == .completed {
+            items.append((originalURL: download.destination, addedAt: download.finishedAt ?? download.addedAt))
+        }
+        _ = await recent.ensureLinked(items)
     }
 
     public func resolve(_ issue: RecoveryIssue, manager: DownloadManager) async {

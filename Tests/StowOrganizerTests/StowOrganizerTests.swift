@@ -801,6 +801,92 @@ extension RecentDownloadsHardlinkStoreTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: updatedEntries[0].linkPath))
         XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
     }
+
+    func testEnsureLinkedAdoptsOrphanLinkAfterIndexLoss() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let indexURL = sandbox.support.appendingPathComponent("recent-index.json")
+        let store = sandbox.recentStore(indexURL: indexURL)
+        let original = try sandbox.writeFile(name: "orphan-adopt.txt", contents: "adopt-me")
+        let entry = try await store.add(originalURL: original)
+
+        try Data("corrupted".utf8).write(to: indexURL)
+        let reloaded = sandbox.recentStore(indexURL: indexURL)
+        let reloadedEntries = await reloaded.entries()
+        XCTAssertTrue(reloadedEntries.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: entry.linkPath))
+
+        let added = await reloaded.ensureLinked([(originalURL: original, addedAt: Date())])
+        XCTAssertEqual(added, 1)
+        let entries = await reloaded.entries()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].linkPath, entry.linkPath)
+        let folderContents = try FileManager.default.contentsOfDirectory(at: sandbox.recent, includingPropertiesForKeys: nil)
+        XCTAssertEqual(folderContents.count, 1)
+    }
+
+    func testAddSelfHealsWhenLinkReplacedByDifferentFile() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let store = sandbox.recentStore(indexURL: sandbox.support.appendingPathComponent("recent-index.json"))
+        let original = try sandbox.writeFile(name: "healthy.txt", contents: "original-bytes")
+        let entry = try await store.add(originalURL: original)
+
+        try FileManager.default.removeItem(at: URL(fileURLWithPath: entry.linkPath))
+        try Data("someone elses file".utf8).write(to: URL(fileURLWithPath: entry.linkPath))
+
+        let healed = try await store.add(originalURL: original)
+        XCTAssertNotEqual(healed.linkPath, entry.linkPath)
+        XCTAssertEqual(try String(contentsOfFile: healed.linkPath, encoding: .utf8), "original-bytes")
+        XCTAssertEqual(try String(contentsOfFile: entry.linkPath, encoding: .utf8), "someone elses file")
+        let entries = await store.entries()
+        XCTAssertEqual(entries.map(\.linkPath), [healed.linkPath])
+    }
+
+    func testAddReturnsExistingEntryForRecentLinkItself() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let store = sandbox.recentStore(indexURL: sandbox.support.appendingPathComponent("recent-index.json"))
+        let original = try sandbox.writeFile(name: "self-link.txt", contents: "still-here")
+        let entry = try await store.add(originalURL: original)
+
+        let again = try await store.add(originalURL: URL(fileURLWithPath: entry.linkPath))
+        XCTAssertEqual(again, entry)
+        XCTAssertEqual(FileFingerprint.linkCount(of: original), 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: entry.linkPath))
+        let entries = await store.entries()
+        XCTAssertEqual(entries.count, 1)
+    }
+
+    func testEnsureLinkedRestoresMissingLinkAndPreservesExisting() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let indexURL = sandbox.support.appendingPathComponent("recent-index.json")
+        let store = sandbox.recentStore(indexURL: indexURL)
+        let baseTime = Date()
+        let fileA = try sandbox.writeFile(name: "a.txt", contents: "aaa")
+        let fileB = try sandbox.writeFile(name: "b.txt", contents: "bbb")
+        let entryA = try await store.add(originalURL: fileA, addedAt: baseTime)
+        _ = try await store.add(originalURL: fileB, addedAt: baseTime.addingTimeInterval(1))
+
+        try FileManager.default.removeItem(at: URL(fileURLWithPath: entryA.linkPath))
+        let reloaded = sandbox.recentStore(indexURL: indexURL)
+        let surviving = await reloaded.entries()
+        XCTAssertEqual(surviving.map(\.originalPath), [fileB.path])
+
+        let added = await reloaded.ensureLinked([
+            (originalURL: fileA, addedAt: baseTime),
+            (originalURL: fileB, addedAt: baseTime.addingTimeInterval(1)),
+        ])
+        XCTAssertEqual(added, 1)
+        let entries = await reloaded.entries()
+        XCTAssertEqual(entries.count, 2)
+        for entry in entries {
+            let origFP = try FileFingerprint.inspect(URL(fileURLWithPath: entry.originalPath)).fingerprint
+            let linkFP = try FileFingerprint.inspect(URL(fileURLWithPath: entry.linkPath)).fingerprint
+            XCTAssertEqual(origFP.inode, linkFP.inode)
+        }
+    }
 }
 
 final class SL01_Layer1ClassifierTests: XCTestCase {

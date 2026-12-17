@@ -264,9 +264,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             organizer.onWatchedRootsChanged = { [torrentManager] roots in
                 torrentManager.setAutoImportRoots(roots)
             }
-            // Keep the Dock Recent store in sync with finished downloads
-            // (hardlinks survive organizer moves; reconcile fixes paths).
-            Task { _ = try? await organizer.recent.reconcile(trackedDestinationPaths: Set(manager.downloads.map(\.destination.path))) }
+            // Recent-link recovery runs inside recoverAndStart (journal +
+            // finished downloads, no tracked-path pruning, so watcher-
+            // sorted files keep their entries). Nothing to do here.
             Task {
                 await organizer.configureAI(enabled: defaults.bool(forKey: OrganizerModel.aiSortingKey))
                 await organizer.recoverAndStart(manager: manager)

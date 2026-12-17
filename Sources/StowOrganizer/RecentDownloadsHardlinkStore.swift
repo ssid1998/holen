@@ -77,13 +77,31 @@ public actor RecentDownloadsHardlinkStore {
         let fm = FileManager.default
         try fm.createDirectory(at: recentDirectory, withIntermediateDirectories: true)
 
+        // Adding a link that already lives in the Recent folder (e.g. a
+        // recovery pass over an adopted orphan) returns its entry as-is
+        // instead of retiring the very file being added.
+        let canonicalRecent = recentDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        if originalURL.standardizedFileURL.resolvingSymlinksInPath().deletingLastPathComponent().path == canonicalRecent,
+           let existing = cachedEntries.first(where: { $0.fingerprint.volumeID == fp.volumeID && $0.fingerprint.inode == fp.inode }) {
+            return existing
+        }
+
         // A failed retirement leaves the old entry in place; never unlink a potentially last copy.
+        // A link that no longer points at the tracked inode (deleted and
+        // replaced by something else) is stale: forget the entry without
+        // touching the unknown file, then link under a fresh name below.
         if let index = cachedEntries.firstIndex(where: {
             $0.originalPath == originalURL.path ||
             ($0.fingerprint.volumeID == fp.volumeID && $0.fingerprint.inode == fp.inode)
         }) {
             let existing = cachedEntries[index]
-            try Self.retire(existing, in: recentDirectory, using: retireItem)
+            let linkURL = URL(fileURLWithPath: existing.linkPath)
+            let linkMatches = (try? FileFingerprint.inspect(linkURL).fingerprint).map {
+                $0.volumeID == existing.fingerprint.volumeID && $0.inode == existing.fingerprint.inode
+            } ?? false
+            if linkMatches {
+                try Self.retire(existing, in: recentDirectory, using: retireItem)
+            }
             cachedEntries.remove(at: index)
         }
 
@@ -129,31 +147,56 @@ public actor RecentDownloadsHardlinkStore {
         reconcileLocked(trackedDestinationPaths: trackedDestinationPaths)
     }
 
-    /// Rebuilds the recent links from completed entries in `UndoJournal`.
+    /// Rebuilds any missing recent links for completed journal entries.
+    /// Existing valid entries (including direct downloads that were
+    /// never journaled) are preserved: this only adds what's missing
+    /// after a stale-entry reconcile, it never prunes to the journal set.
     @discardableResult
     public func rebuild(from journal: UndoJournal) async throws -> Int {
         let completed = try await journal.entries()
             .filter { $0.status == .completed && $0.destinationURL != nil }
             .sorted { $0.timestamp > $1.timestamp }
 
-        let activePaths = Set(completed.compactMap { $0.destinationURL }.map { Self.canonicalPath($0) })
-        _ = reconcileLocked(trackedDestinationPaths: activePaths)
+        return ensureLinked(completed.compactMap { entry in
+            entry.destinationURL.map { (originalURL: $0, addedAt: entry.timestamp) }
+        })
+    }
 
+    /// Ensures every given file that still exists has a Recent link,
+    /// newest first, capped at `maxItems`. Links an earlier pass already
+    /// created (even orphaned by a lost index) are adopted, not duplicated.
+    @discardableResult
+    public func ensureLinked(_ items: [(originalURL: URL, addedAt: Date)]) -> Int {
+        _ = reconcileLocked(trackedDestinationPaths: nil)
+        let newest = items.enumerated()
+            .sorted { lhs, rhs in
+                lhs.element.addedAt != rhs.element.addedAt
+                    ? lhs.element.addedAt > rhs.element.addedAt
+                    : lhs.offset < rhs.offset
+            }
+            .prefix(maxItems)
         var addedCount = 0
-        for entry in completed.prefix(maxItems).reversed() {
-            guard let dest = entry.destinationURL,
-                  FileManager.default.fileExists(atPath: dest.path) else {
-                continue
-            }
-            let alreadyLinked = cachedEntries.contains {
-                Self.canonicalPath(URL(fileURLWithPath: $0.originalPath)) == Self.canonicalPath(dest)
-            }
-            if !alreadyLinked, (try? add(originalURL: dest, addedAt: entry.timestamp)) != nil {
+        for item in newest {
+            let url = item.element.originalURL
+            guard FileManager.default.fileExists(atPath: url.path), !isAlreadyLinked(url) else { continue }
+            if (try? add(originalURL: url, addedAt: item.element.addedAt)) != nil {
                 addedCount += 1
             }
         }
-        _ = reconcileLocked(trackedDestinationPaths: activePaths)
         return addedCount
+    }
+
+    private func isAlreadyLinked(_ url: URL) -> Bool {
+        guard let fp = try? FileFingerprint.inspect(url).fingerprint else { return false }
+        return cachedEntries.contains { entry in
+            if entry.fingerprint.volumeID == fp.volumeID, entry.fingerprint.inode == fp.inode {
+                return true
+            }
+            guard Self.canonicalPath(URL(fileURLWithPath: entry.originalPath)) == Self.canonicalPath(url) else {
+                return false
+            }
+            return (try? FileFingerprint.inspect(URL(fileURLWithPath: entry.linkPath)).fingerprint) == fp
+        }
     }
 
     // MARK: - Internal Helpers
@@ -195,9 +238,12 @@ public actor RecentDownloadsHardlinkStore {
                 changed = true
                 continue
             }
-            // Never retire an item that has been replaced at our tracked path.
+            // The tracked link was replaced by something else: forget
+            // the stale entry without touching the unknown file. A later
+            // ensure pass can link the original again under a new name.
             guard linkFP.volumeID == entry.fingerprint.volumeID, linkFP.inode == entry.fingerprint.inode else {
-                updatedEntries.append(entry)
+                prunedOrUpdated += 1
+                changed = true
                 continue
             }
             let current = try? FileFingerprint.inspect(original)
@@ -257,6 +303,14 @@ public actor RecentDownloadsHardlinkStore {
             }
             let err = errno
             if err == EEXIST {
+                // An orphaned link to the same file (e.g. the index was
+                // lost after the link was created) is adopted as-is
+                // instead of leaving a suffixed duplicate beside it.
+                if let originalFP = try? FileFingerprint.inspect(originalURL).fingerprint,
+                   let candidateFP = try? FileFingerprint.inspect(candidate).fingerprint,
+                   originalFP.volumeID == candidateFP.volumeID, originalFP.inode == candidateFP.inode {
+                    return candidate
+                }
                 continue
             }
             if err == EXDEV {

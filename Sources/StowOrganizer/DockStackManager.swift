@@ -12,6 +12,7 @@ public protocol DockPreferencesBackend: Sendable {
 public enum DockStackError: LocalizedError, Equatable {
     case invalidDockPreferences
     case bookmarkCreationFailed(String)
+    case recentTileAlreadyExists
 
     public var errorDescription: String? {
         switch self {
@@ -19,6 +20,8 @@ public enum DockStackError: LocalizedError, Equatable {
             "Unable to read Dock preferences."
         case .bookmarkCreationFailed(let path):
             "Unable to create Dock bookmark for \(path)."
+        case .recentTileAlreadyExists:
+            "Recent Downloads is already in your Dock."
         }
     }
 }
@@ -73,16 +76,23 @@ public struct PlistFileDockBackend: DockPreferencesBackend {
         guard let root = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
             throw DockStackError.invalidDockPreferences
         }
-        return root["persistent-others"] as? [[String: Any]] ?? []
+        guard let raw = root["persistent-others"] else { return [] }
+        guard let items = raw as? [[String: Any]] else {
+            throw DockStackError.invalidDockPreferences
+        }
+        return items
     }
 
     public func writePersistentOthers(_ items: [[String: Any]]) throws {
         var root: [String: Any] = [:]
-        if FileManager.default.fileExists(atPath: plistURL.path),
-           let data = try? Data(contentsOf: plistURL),
-           !data.isEmpty,
-           let parsed = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-            root = parsed
+        if FileManager.default.fileExists(atPath: plistURL.path) {
+            let data = try Data(contentsOf: plistURL)
+            if !data.isEmpty {
+                guard let parsed = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                    throw DockStackError.invalidDockPreferences
+                }
+                root = parsed
+            }
         }
         root["persistent-others"] = items
         let encoded = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
@@ -188,56 +198,113 @@ public actor DockStackManager {
 
     /// Backs up `com.apple.dock.plist` + original Downloads entry, swaps only the Downloads entry to `recentDirectory`,
     /// preserving the user's Dock view style and Date Added sort order, and restarts the Dock once.
+    ///
+    /// Idempotent and self-repairing: an intact swap is a no-op, a missing
+    /// state file adopts the existing Recent tile instead of duplicating
+    /// it, duplicates collapse to one, and the original Downloads entry
+    /// is recovered from state (or, only when state was lost entirely,
+    /// from the full backup) so disable can always restore it.
     @discardableResult
     public func enable() throws -> DockSwapMetadata {
         try FileManager.default.createDirectory(at: recentDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
 
-        var items = try backend.readPersistentOthers()
+        let priorState = loadState()
+        let items = try backend.readPersistentOthers()
+        let recentPaths = [recentDirectory.path] + (priorState.map { [$0.recentFolderPath] } ?? [])
+        let recentIndexes = findTileIndexes(in: items, matchingDirectoryPaths: recentPaths)
+        var foundDownloadsIndex = findTileIndex(in: items, matchingDirectoryPath: downloadsDirectory.path)
+        if let found = foundDownloadsIndex, recentIndexes.contains(found) { foundDownloadsIndex = nil }
+        let downloadsIndex = foundDownloadsIndex
 
-        // Already swapped and intact: no-op without restarting Dock unnecessarily.
-        if let existingState = loadState(),
-           existingState.isActive,
-           findTileIndex(in: items, matchingDirectoryPath: recentDirectory.path) != nil {
-            return existingState
+        if !recentIndexes.isEmpty {
+            // A Recent tile already sits in the Dock next to a separate
+            // Downloads stack, with no active Holen swap: that tile is
+            // the user's own. Never touch the Dock in that case.
+            if downloadsIndex != nil && priorState?.isActive != true {
+                throw DockStackError.recentTileAlreadyExists
+            }
+
+            let first = recentIndexes[0]
+            let existingTile = items[first]
+            let currentDownloadsTile = downloadsIndex.map { items[$0] }
+            let recoveredOriginal = recoveredOriginalTile(state: priorState, currentDownloadsTile: currentDownloadsTile, allowBackup: priorState == nil)
+            // If the user re-added their own Downloads stack while the
+            // swap was active, that stack now stands on its own: turning
+            // the feature off must remove the Recent tile, not recreate
+            // a second Downloads stack from the saved entry.
+            let addedNewTile = downloadsIndex != nil || recoveredOriginal == nil
+            let originalEntryData = downloadsIndex != nil ? nil : recoveredOriginal.flatMap { try? plistData(for: $0) }
+            let state = DockSwapMetadata(
+                isActive: true,
+                addedNewTile: addedNewTile,
+                recentFolderPath: recentDirectory.path,
+                originalEntryPlistData: originalEntryData,
+                fullBackupPath: priorState?.fullBackupPath ?? fullBackupURL.path,
+                swappedEntryPlistData: try plistData(for: existingTile)
+            )
+
+            let priorPath = priorState?.recentFolderPath ?? recentDirectory.path
+            let pathIsCurrent = canonicalDirPath(URL(fileURLWithPath: priorPath)) == canonicalDirPath(recentDirectory)
+            let arrangement = (existingTile["tile-data"] as? [String: Any])?["arrangement"] as? Int
+            let needsRewrite = recentIndexes.count > 1 || !pathIsCurrent || (priorState == nil && arrangement != 2)
+
+            if !needsRewrite {
+                if priorState?.isActive == true, downloadsIndex == nil {
+                    return priorState!
+                }
+                try saveState(state)
+                return state
+            }
+
+            if priorState?.isActive != true {
+                try backend.exportFullBackup(to: fullBackupURL)
+            }
+            let newTile = try makeStowTile(preservingStyleFrom: existingTile)
+            var newItems = items
+            newItems[first] = newTile
+            for index in recentIndexes.dropFirst().reversed() {
+                newItems.remove(at: index)
+            }
+            let newState = DockSwapMetadata(
+                isActive: true,
+                addedNewTile: addedNewTile,
+                recentFolderPath: recentDirectory.path,
+                originalEntryPlistData: originalEntryData,
+                fullBackupPath: fullBackupURL.path,
+                swappedEntryPlistData: try plistData(for: newTile)
+            )
+            try commitEnable(newItems: newItems, state: newState, priorState: priorState, originalItems: items)
+            return newState
         }
 
-        // 1. Save full backup before mutating Dock preferences.
-        try backend.exportFullBackup(to: fullBackupURL)
+        // No Recent tile: swap the Downloads tile in place, or add one
+        // when the user has no Downloads stack. When the swap was active
+        // but its tile was removed, the saved original entry (if any) is
+        // preserved so a later disable still restores the stack.
+        let currentDownloadsTile = downloadsIndex.map { items[$0] }
+        let recoveredOriginal = recoveredOriginalTile(state: priorState, currentDownloadsTile: currentDownloadsTile, allowBackup: false)
+        let addedNewTile = recoveredOriginal == nil
+        let newTile = try makeStowTile(preservingStyleFrom: currentDownloadsTile)
 
-        // 2. Locate existing Downloads directory tile (if any).
-        let downloadsIndex = findTileIndex(in: items, matchingDirectoryPath: downloadsDirectory.path)
-
-        var originalEntryData: Data?
-        let addedNewTile: Bool
-        let newTile: [String: Any]
-
-        if let idx = downloadsIndex {
-            let originalTile = items[idx]
-            originalEntryData = try PropertyListSerialization.data(fromPropertyList: originalTile, format: .binary, options: 0)
-            addedNewTile = false
-            newTile = try makeStowTile(preservingStyleFrom: originalTile)
-            items[idx] = newTile
-        } else {
-            originalEntryData = nil
-            addedNewTile = true
-            newTile = try makeStowTile(preservingStyleFrom: nil)
-            items.append(newTile)
+        if priorState?.isActive != true {
+            try backend.exportFullBackup(to: fullBackupURL)
         }
-
         let state = DockSwapMetadata(
             isActive: true,
             addedNewTile: addedNewTile,
             recentFolderPath: recentDirectory.path,
-            originalEntryPlistData: originalEntryData,
+            originalEntryPlistData: recoveredOriginal.flatMap { try? plistData(for: $0) },
             fullBackupPath: fullBackupURL.path,
-            swappedEntryPlistData: try PropertyListSerialization.data(fromPropertyList: newTile, format: .binary, options: 0)
+            swappedEntryPlistData: try plistData(for: newTile)
         )
-        // Persist recovery information before writing preferences, so a failed state write
-        // cannot leave an installed tile with no original entry to restore.
-        try saveState(state)
-        try backend.writePersistentOthers(items)
-        restartDockHandler()
+        var newItems = items
+        if let downloadsIndex {
+            newItems[downloadsIndex] = newTile
+        } else {
+            newItems.append(newTile)
+        }
+        try commitEnable(newItems: newItems, state: state, priorState: priorState, originalItems: items)
         return state
     }
 
@@ -249,8 +316,10 @@ public actor DockStackManager {
             return .alreadyInactive
         }
 
-        var items = try backend.readPersistentOthers()
-        guard let stowIdx = findTileIndex(in: items, matchingDirectoryPath: state.recentFolderPath) else {
+        let items = try backend.readPersistentOthers()
+        let recentPaths = [state.recentFolderPath, recentDirectory.path]
+        let recentIndexes = findTileIndexes(in: items, matchingDirectoryPaths: recentPaths)
+        guard let stowIdx = recentIndexes.first else {
             // User already removed or changed the Downloads tile themselves: do not touch the Dock.
             state.isActive = false
             try saveState(state)
@@ -265,20 +334,34 @@ public actor DockStackManager {
             return .leftUntouchedUserModified
         }
 
+        // If the user re-added their own Downloads stack while the swap
+        // was active, removing the Recent tile preserves it; restoring
+        // the saved entry would duplicate the stack.
+        let downloadsTile = findTileIndex(in: items, matchingDirectoryPath: downloadsDirectory.path)
+        let downloadsElsewhere = downloadsTile.map { $0 != stowIdx } ?? false
+
+        var newItems = items
+        // Collapse any exact duplicate copies of Holen's tile (all but
+        // the first); a differently-styled duplicate is the user's and stays.
+        let duplicateIndexes = recentIndexes.dropFirst().filter { isSameTile(items[$0], swappedTile) }
+        for index in duplicateIndexes.reversed() {
+            newItems.remove(at: index)
+        }
+
         let outcome: DockDisableOutcome
-        if state.addedNewTile {
-            items.remove(at: stowIdx)
+        if state.addedNewTile || downloadsElsewhere {
+            newItems.remove(at: stowIdx)
             outcome = .removedAddedTile
         } else if let data = state.originalEntryPlistData,
                   let restoredTile = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-            items[stowIdx] = restoredTile
+            newItems[stowIdx] = restoredTile
             outcome = .restoredOriginal
         } else {
-            items.remove(at: stowIdx)
+            newItems.remove(at: stowIdx)
             outcome = .removedAddedTile
         }
 
-        try backend.writePersistentOthers(items)
+        try backend.writePersistentOthers(newItems)
         state.isActive = false
         try saveState(state)
         restartDockHandler()
@@ -290,6 +373,9 @@ public actor DockStackManager {
     private func makeStowTile(preservingStyleFrom existing: [String: Any]?) throws -> [String: Any] {
         var tile = existing ?? [:]
         tile["tile-type"] = "directory-tile"
+        if tile["GUID"] == nil {
+            tile["GUID"] = Int64.random(in: 1...Int64.max)
+        }
 
         var tileData = (tile["tile-data"] as? [String: Any]) ?? [:]
         let recentURL = recentDirectory.standardizedFileURL
@@ -301,10 +387,9 @@ public actor DockStackManager {
         guard let bookmark = bookmarkBuilder(recentURL) else { throw DockStackError.bookmarkCreationFailed(recentURL.path) }
         tileData["book"] = bookmark
         tileData["file-label"] = "Recent Downloads"
-        // Preserve existing arrangement/displayas/showas; fallback to Date Added (2), Stack (1), Fan/Automatic (0/1).
-        if tileData["arrangement"] == nil {
-            tileData["arrangement"] = 2 // Date Added
-        }
+        // Date Added (2) is the feature's promise, so it is set outright;
+        // display/show preferences are preserved from the original tile.
+        tileData["arrangement"] = 2
         if tileData["displayas"] == nil {
             tileData["displayas"] = 1 // Stack
         }
@@ -316,8 +401,13 @@ public actor DockStackManager {
     }
 
     private func findTileIndex(in items: [[String: Any]], matchingDirectoryPath targetPath: String) -> Int? {
-        let canonicalTarget = canonicalDirPath(URL(fileURLWithPath: targetPath))
-        return items.firstIndex { item in
+        findTileIndexes(in: items, matchingDirectoryPaths: [targetPath]).first
+    }
+
+    private func findTileIndexes(in items: [[String: Any]], matchingDirectoryPaths targetPaths: [String]) -> [Int] {
+        let targets = Set(targetPaths.map { canonicalDirPath(URL(fileURLWithPath: $0)) })
+        return items.indices.filter { index in
+            let item = items[index]
             guard (item["tile-type"] as? String) == "directory-tile",
                   let tileData = item["tile-data"] as? [String: Any] else {
                 return false
@@ -325,7 +415,7 @@ public actor DockStackManager {
             if let fileData = tileData["file-data"] as? [String: Any],
                let rawString = fileData["_CFURLString"] as? String {
                 let url = URL(string: rawString) ?? URL(fileURLWithPath: rawString)
-                if canonicalDirPath(url) == canonicalTarget { return true }
+                if targets.contains(canonicalDirPath(url)) { return true }
             }
             // Fall back to the bookmark: Dock may rewrite or drop the
             // path string, but the resolved bookmark still identifies
@@ -333,7 +423,7 @@ public actor DockStackManager {
             if let book = tileData["book"] as? Data {
                 var stale = false
                 if let resolved = try? URL(resolvingBookmarkData: book, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
-                   canonicalDirPath(resolved) == canonicalTarget {
+                   targets.contains(canonicalDirPath(resolved)) {
                     return true
                 }
             }
@@ -341,10 +431,11 @@ public actor DockStackManager {
         }
     }
 
-    /// Tile identity for restore: everything must match EXCEPT the
-    /// bookmark bytes, which the Dock may regenerate on its own. Any
-    /// real change (label, path, arrangement, display style) still
-    /// counts as user-modified and is left untouched.
+    /// Tile identity for restore. The Dock rewrites bookmark bytes and
+    /// folder modification dates on its own as contents change, and may
+    /// reformat the path string, so those are normalized away. Any real
+    /// change (label, path, arrangement, display style) still counts as
+    /// user-modified and is left untouched.
     private func isSameTile(_ lhs: [String: Any], _ rhs: [String: Any]) -> Bool {
         canonicalTile(lhs).isEqual(canonicalTile(rhs))
     }
@@ -352,7 +443,24 @@ public actor DockStackManager {
     private func canonicalTile(_ tile: [String: Any]) -> NSDictionary {
         var copy = tile
         if var tileData = copy["tile-data"] as? [String: Any] {
+            let book = tileData["book"] as? Data
             tileData.removeValue(forKey: "book")
+            tileData.removeValue(forKey: "parent-mod-date")
+            tileData.removeValue(forKey: "file-mod-date")
+            var fileData = (tileData["file-data"] as? [String: Any]) ?? [:]
+            if let rawString = fileData["_CFURLString"] as? String {
+                let url = URL(string: rawString) ?? URL(fileURLWithPath: rawString)
+                fileData["_CFURLString"] = canonicalDirPath(url)
+            } else if let book {
+                var stale = false
+                if let resolved = try? URL(resolvingBookmarkData: book, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                    fileData["_CFURLString"] = canonicalDirPath(resolved)
+                }
+            }
+            if fileData["_CFURLString"] != nil, fileData["_CFURLStringType"] == nil {
+                fileData["_CFURLStringType"] = 15
+            }
+            tileData["file-data"] = fileData
             copy["tile-data"] = tileData
         }
         return NSDictionary(dictionary: copy)
@@ -361,6 +469,69 @@ public actor DockStackManager {
     private func canonicalDirPath(_ url: URL) -> String {
         let path = url.standardizedFileURL.resolvingSymlinksInPath().path
         return path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
+    }
+
+    /// Writes the new Dock value and state as one commit: state is saved
+    /// first (so a crash cannot leave a tile with no restore info), the
+    /// write is verified by reading back exactly one Recent tile, and
+    /// any failure rolls both the preferences and the state file back
+    /// before rethrowing. The Dock restarts only after a verified write.
+    private func commitEnable(newItems: [[String: Any]], state: DockSwapMetadata, priorState: DockSwapMetadata?, originalItems: [[String: Any]]) throws {
+        try saveState(state)
+        do {
+            try backend.writePersistentOthers(newItems)
+            let readback = try backend.readPersistentOthers()
+            guard findTileIndexes(in: readback, matchingDirectoryPaths: [recentDirectory.path]).count == 1 else {
+                throw DockStackError.invalidDockPreferences
+            }
+        } catch {
+            try? backend.writePersistentOthers(originalItems)
+            if let priorState {
+                try? saveState(priorState)
+            } else {
+                try? removeState()
+            }
+            throw error
+        }
+        restartDockHandler()
+    }
+
+    /// The Downloads tile to restore on disable. A tile currently in
+    /// the Dock wins; an active swap's saved entry is authoritative
+    /// (including "there was none"); the full backup is consulted only
+    /// when the caller allows it, i.e. the state file was lost entirely.
+    private func recoveredOriginalTile(state: DockSwapMetadata?, currentDownloadsTile: [String: Any]?, allowBackup: Bool) -> [String: Any]? {
+        if let currentDownloadsTile { return currentDownloadsTile }
+        if let state {
+            if let data = state.originalEntryPlistData,
+               let tile = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                return tile
+            }
+            if state.isActive { return nil }
+        }
+        guard allowBackup else { return nil }
+        return originalTileFromBackup(state: state)
+    }
+
+    private func originalTileFromBackup(state: DockSwapMetadata?) -> [String: Any]? {
+        let url = URL(fileURLWithPath: state?.fullBackupPath ?? fullBackupURL.path)
+        guard let data = try? Data(contentsOf: url),
+              let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let items = root["persistent-others"] as? [[String: Any]],
+              let index = findTileIndex(in: items, matchingDirectoryPath: downloadsDirectory.path) else {
+            return nil
+        }
+        return items[index]
+    }
+
+    private func plistData(for tile: [String: Any]) throws -> Data {
+        try PropertyListSerialization.data(fromPropertyList: tile, format: .binary, options: 0)
+    }
+
+    private func removeState() throws {
+        if FileManager.default.fileExists(atPath: stateURL.path) {
+            try FileManager.default.removeItem(at: stateURL)
+        }
     }
 
     private func loadState() -> DockSwapMetadata? {

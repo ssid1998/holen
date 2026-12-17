@@ -96,4 +96,473 @@ final class DockThemeTests: XCTestCase {
         let intact = try await manager.isSwappedTileIntact()
         XCTAssertTrue(intact)
     }
+    // MARK: - Core-feature stress tests (Wave 4.7 hardening)
+
+    private func directoryTile(_ url: URL, _ label: String, arrangement: Int = 2, display: Int = 1, show: Int = 1, guid: Int = 42) -> [String: Any] {
+        [
+            "GUID": guid,
+            "tile-type": "directory-tile",
+            "tile-data": [
+                "file-label": label,
+                "arrangement": arrangement,
+                "displayas": display,
+                "showas": show,
+                "book": Data([7]),
+                "file-data": ["_CFURLString": url.absoluteString, "_CFURLStringType": 15],
+            ],
+        ]
+    }
+
+    private func otherTile(_ label: String) -> [String: Any] {
+        ["tile-type": "application-tile", "tile-data": ["file-label": label]]
+    }
+
+    private func tileData(of tile: [String: Any]) throws -> [String: Any] {
+        try XCTUnwrap(tile["tile-data"] as? [String: Any])
+    }
+
+    private func recentTileCount(in items: [[String: Any]], recent: URL) -> Int {
+        let target = recent.absoluteString.hasSuffix("/") ? String(recent.absoluteString.dropLast()) : recent.absoluteString
+        return items.filter { tile in
+            guard let data = tile["tile-data"] as? [String: Any],
+                  let fileData = data["file-data"] as? [String: Any],
+                  let raw = fileData["_CFURLString"] as? String else { return false }
+            let trimmed = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+            return trimmed == target
+        }.count
+    }
+
+    private func makeManager(backend: any DockPreferencesBackend, root: URL, downloads: URL, recent: URL, restarts: RestartCounter) -> DockStackManager {
+        DockStackManager(
+            backend: backend,
+            supportDirectory: root.appendingPathComponent("support", isDirectory: true),
+            downloadsDirectory: downloads,
+            recentDirectory: recent,
+            restartDock: { restarts.increment() },
+            bookmarkBuilder: { _ in Data([1]) }
+        )
+    }
+
+    private func makeRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("DockCoreTests-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    func testEnableDisablePreservesManyUnrelatedTilesExactly() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        var original: [[String: Any]] = (0..<40).map { otherTile("App \($0)") }
+        original.insert(directoryTile(downloads, "Downloads"), at: 20)
+        let spy = DockBackendSpy(items: original)
+        let restarts = RestartCounter()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
+
+        _ = try await manager.enable()
+        XCTAssertEqual(spy.snapshot().count, 41)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+        XCTAssertTrue((spy.snapshot() as NSArray).isEqual(original as NSArray))
+    }
+
+    func testEnableAndDisableAreIdempotent() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads")])
+        let restarts = RestartCounter()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
+
+        _ = try await manager.enable()
+        _ = try await manager.enable()
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+        XCTAssertEqual(restarts.current, 1)
+
+        let firstDisable = try await manager.disable()
+        XCTAssertEqual(firstDisable, .restoredOriginal)
+        let secondDisable = try await manager.disable()
+        XCTAssertEqual(secondDisable, .alreadyInactive)
+        XCTAssertEqual(restarts.current, 2)
+    }
+
+    func testConcurrentEnableDisableCallsStayConsistent() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads")])
+        let restarts = RestartCounter()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask { _ = try? await manager.enable() }
+            }
+            await group.waitForAll()
+        }
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+        XCTAssertEqual(restarts.current, 1)
+
+        let outcomes = await withTaskGroup(of: DockDisableOutcome?.self, returning: [DockDisableOutcome?].self) { group in
+            for _ in 0..<8 {
+                group.addTask { try? await manager.disable() }
+            }
+            return await group.reduce(into: [DockDisableOutcome?]()) { $0.append($1) }
+        }
+        XCTAssertEqual(outcomes.filter { $0 == .restoredOriginal }.count, 1)
+        XCTAssertEqual(outcomes.filter { $0 == .alreadyInactive }.count, 7)
+        XCTAssertEqual(restarts.current, 2)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 0)
+    }
+
+    func testEnableForcesDateAddedArrangementPreservingDisplayAndShow() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads", arrangement: 0, display: 0, show: 0)])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        let data = try tileData(of: XCTUnwrap(spy.snapshot().first))
+        XCTAssertEqual(data["arrangement"] as? Int, 2)
+        XCTAssertEqual(data["displayas"] as? Int, 0)
+        XCTAssertEqual(data["showas"] as? Int, 0)
+    }
+
+    func testReenableAfterUserRemovedSwappedTileRestoresOriginalOnDisable() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let original = directoryTile(downloads, "Downloads")
+        let spy = DockBackendSpy(items: [original])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        // User removes the swapped stack entirely.
+        spy.replaceItems([otherTile("KeepMe")])
+        // Re-enabling must remember the original Downloads tile, not lose it.
+        _ = try await manager.enable()
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+        let restored = spy.snapshot()
+        XCTAssertEqual(restored.count, 2)
+        XCTAssertTrue(NSDictionary(dictionary: restored[1]).isEqual(to: original))
+    }
+
+    func testEnableAdoptsExistingRecentTileWhenStateLostAndRestoresFromBackup() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let downloadsTile = directoryTile(downloads, "Downloads")
+        let spy = DockBackendSpy(items: [directoryTile(recent, "Recent Downloads"), otherTile("Other")])
+        let restarts = RestartCounter()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
+
+        // A full backup from the lost swap still holds the Downloads tile.
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let backup: [String: Any] = ["persistent-others": [downloadsTile, otherTile("Other")]]
+        let backupData = try PropertyListSerialization.data(fromPropertyList: backup, format: .xml, options: 0)
+        try backupData.write(to: support.appendingPathComponent("com.apple.dock.backup.plist"))
+
+        _ = try await manager.enable()
+        XCTAssertEqual(spy.snapshot().count, 2)
+        XCTAssertEqual(restarts.current, 0)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+        XCTAssertTrue(NSDictionary(dictionary: spy.snapshot()[0]).isEqual(to: downloadsTile))
+    }
+
+    func testCorruptStateFileIsAdoptedWithoutDuplicate() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads")])
+        let restarts = RestartCounter()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
+
+        _ = try await manager.enable()
+        let stateURL = root.appendingPathComponent("support", isDirectory: true).appendingPathComponent("dock-swap-state.json")
+        try Data("not json".utf8).write(to: stateURL)
+
+        _ = try await manager.enable()
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+        XCTAssertEqual(restarts.current, 1)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+    }
+
+    func testEnableCollapsesDuplicateRecentTiles() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let duplicate = directoryTile(recent, "Recent Downloads")
+        let spy = DockBackendSpy(items: [duplicate, otherTile("Other"), duplicate])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        XCTAssertEqual(spy.snapshot().count, 2)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .removedAddedTile)
+        XCTAssertEqual(spy.snapshot().count, 1)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 0)
+    }
+
+    func testEnableThrowsWhenRecentAndDownloadsBothExistWithoutState() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let items = [directoryTile(downloads, "Downloads"), directoryTile(recent, "Recent Downloads")]
+        let spy = DockBackendSpy(items: items)
+        let restarts = RestartCounter()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
+
+        do {
+            _ = try await manager.enable()
+            XCTFail("enable should refuse to disturb a user's own Recent tile")
+        } catch let error as DockStackError {
+            XCTAssertEqual(error, .recentTileAlreadyExists)
+        }
+        XCTAssertTrue((spy.snapshot() as NSArray).isEqual(items as NSArray))
+        let state = await manager.currentState()
+        XCTAssertNil(state)
+        XCTAssertEqual(restarts.current, 0)
+    }
+
+    func testUserRecreatedDownloadsStackIsPreservedOnDisable() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads")])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        let userDownloads = directoryTile(downloads, "Downloads", guid: 99)
+        spy.replaceItems(spy.snapshot() + [userDownloads])
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .removedAddedTile)
+        XCTAssertEqual(spy.snapshot().count, 1)
+        XCTAssertTrue(NSDictionary(dictionary: spy.snapshot()[0]).isEqual(to: userDownloads))
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 0)
+    }
+
+    func testDisableIgnoresDockManagedDateAndBookmarkChanges() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads")])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        var items = spy.snapshot()
+        var data = try tileData(of: items[0])
+        data["parent-mod-date"] = 1_700_000_000
+        data["file-mod-date"] = 1_700_000_100
+        data["book"] = Data([9, 9, 9])
+        var fileData = try XCTUnwrap(data["file-data"] as? [String: Any])
+        if let raw = fileData["_CFURLString"] as? String, raw.hasSuffix("/") {
+            fileData["_CFURLString"] = String(raw.dropLast())
+        }
+        data["file-data"] = fileData
+        items[0]["tile-data"] = data
+        spy.replaceItems(items)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+    }
+
+    func testDisableLeavesTileWhenLabelChanged() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads")])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        var items = spy.snapshot()
+        var data = try tileData(of: items[0])
+        data["file-label"] = "My stuff"
+        items[0]["tile-data"] = data
+        spy.replaceItems(items)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .leftUntouchedUserModified)
+        var dataAfter = try tileData(of: spy.snapshot()[0])
+        XCTAssertEqual(dataAfter["file-label"] as? String, "My stuff")
+        dataAfter = data
+        XCTAssertEqual(dataAfter["file-label"] as? String, "My stuff")
+    }
+
+    func testEnableWriteFailureRollsBackStateAndItems() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let items = [directoryTile(downloads, "Downloads")]
+        let spy = DockBackendSpy(items: items)
+        spy.failWrites = true
+        let restarts = RestartCounter()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
+
+        do {
+            _ = try await manager.enable()
+            XCTFail("enable should surface the write failure")
+        } catch let error as DockStackError {
+            XCTAssertEqual(error, .invalidDockPreferences)
+        }
+        XCTAssertTrue((spy.snapshot() as NSArray).isEqual(items as NSArray))
+        let state = await manager.currentState()
+        XCTAssertNil(state)
+        XCTAssertEqual(restarts.current, 0)
+
+        spy.failWrites = false
+        _ = try await manager.enable()
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+    }
+
+    func testDisableWriteFailureKeepsStateActiveForRetry() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads")])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        spy.failWrites = true
+        do {
+            _ = try await manager.disable()
+            XCTFail("disable should surface the write failure")
+        } catch let error as DockStackError {
+            XCTAssertEqual(error, .invalidDockPreferences)
+        }
+        let state = await manager.currentState()
+        XCTAssertEqual(state?.isActive, true)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+
+        spy.failWrites = false
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+    }
+
+    func testMalformedPersistentOthersThrowsWithoutMutating() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let plistURL = root.appendingPathComponent("dock-test.plist")
+        let rootPlist: [String: Any] = ["persistent-others": "oops"]
+        let data = try PropertyListSerialization.data(fromPropertyList: rootPlist, format: .xml, options: 0)
+        try data.write(to: plistURL)
+        let backend = PlistFileDockBackend(plistURL: plistURL)
+        let manager = makeManager(backend: backend, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        do {
+            _ = try await manager.enable()
+            XCTFail("enable should reject malformed preferences")
+        } catch let error as DockStackError {
+            XCTAssertEqual(error, .invalidDockPreferences)
+        }
+        XCTAssertEqual(try Data(contentsOf: plistURL), data)
+        let state = await manager.currentState()
+        XCTAssertNil(state)
+    }
+
+    func testEnableWithNoDownloadsTileAddsGUIDAndRemovesCleanly() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [otherTile("One"), otherTile("Two")])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        XCTAssertEqual(spy.snapshot().count, 3)
+        let added = spy.snapshot()[2]
+        XCTAssertNotNil(added["GUID"])
+        let data = try tileData(of: added)
+        XCTAssertEqual(data["arrangement"] as? Int, 2)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .removedAddedTile)
+        XCTAssertEqual(spy.snapshot().count, 2)
+    }
+}
+
+private final class DockBackendSpy: DockPreferencesBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [[String: Any]]
+    var failWrites = false
+
+    init(items: [[String: Any]]) {
+        self.items = items
+    }
+
+    func snapshot() -> [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+
+    func replaceItems(_ newItems: [[String: Any]]) {
+        lock.lock()
+        defer { lock.unlock() }
+        items = newItems
+    }
+
+    func readPersistentOthers() throws -> [[String: Any]] {
+        snapshot()
+    }
+
+    func writePersistentOthers(_ newItems: [[String: Any]]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if failWrites { throw DockStackError.invalidDockPreferences }
+        items = newItems
+    }
+
+    func exportFullBackup(to url: URL) throws {
+        let root: [String: Any] = ["persistent-others": snapshot()]
+        let data = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+}
+
+private final class RestartCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() {
+        lock.lock()
+        value += 1
+        lock.unlock()
+    }
+
+    var current: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
 }

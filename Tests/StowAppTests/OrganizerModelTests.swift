@@ -98,6 +98,63 @@ final class OrganizerModelTests: XCTestCase {
         XCTAssertTrue(entriesAfter.isEmpty, "Recent Downloads link dropped so the file is not still reachable from the Dock")
     }
 
+    func testRecoverAndStartRebuildsRecentLinksAndPreservesWatcherOnlyEntries() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("StowAppTests-" + UUID().uuidString)
+        let support = root.appendingPathComponent("Support", isDirectory: true)
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        try fm.createDirectory(at: downloads, withIntermediateDirectories: true)
+        let suiteName = "com.siddhanth.stow.apptests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(downloads.path, forKey: "downloadDirectory")
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? fm.removeItem(at: root)
+        }
+
+        // A download Holen finished in a previous session: completed
+        // record + file on disk, but no Recent link (app quit mid-add).
+        let managerFileName = "finished-\(UUID().uuidString).txt"
+        var seeded = Download(
+            source: .direct(URL(string: "https://example.com/\(managerFileName)")!, referrer: nil),
+            fileName: managerFileName,
+            directory: downloads
+        )
+        seeded.status = .completed
+        seeded.finishedAt = Date()
+        try JSONEncoder().encode([seeded]).write(to: support.appendingPathComponent("downloads.json"))
+        let manager = DownloadManager(supportDirectory: support, defaults: defaults)
+
+        let safety = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1
+        ))
+        let metadata = SourceMetadataStore(storageURL: support.appendingPathComponent("source-metadata.json"))
+        let organizer = OrganizerModel(support: support, safety: safety, metadata: metadata, manager: manager, testRoot: root)
+        defer { organizer.pauseWatching() }
+        organizer.onboardingComplete = true
+
+        let managerFile = downloads.appendingPathComponent(managerFileName)
+        try Data("finished-bytes".utf8).write(to: managerFile)
+        let watcherDir = downloads.appendingPathComponent("Documents", isDirectory: true)
+        try fm.createDirectory(at: watcherDir, withIntermediateDirectories: true)
+        let watcherFile = watcherDir.appendingPathComponent("watcher-sorted.pdf")
+        try Data("watcher-bytes".utf8).write(to: watcherFile)
+        _ = try await organizer.recent.add(originalURL: watcherFile)
+        let entriesBeforeRecovery = await organizer.recent.entries()
+        XCTAssertEqual(entriesBeforeRecovery.count, 1)
+
+        await organizer.recoverAndStart(manager: manager)
+        organizer.pauseWatching()
+
+        let entries = await organizer.recent.entries()
+        XCTAssertEqual(entries.count, 2)
+        let inodes = Set(entries.map(\.fingerprint.inode))
+        XCTAssertTrue(inodes.contains(try FileFingerprint.inspect(managerFile).fingerprint.inode))
+        XCTAssertTrue(inodes.contains(try FileFingerprint.inspect(watcherFile).fingerprint.inode))
+    }
+
     private struct IsolatedHarness {
         let root: URL
         let support: URL
