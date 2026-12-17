@@ -596,7 +596,9 @@ struct OnboardingView: View {
                 permissionRow(
                     icon: "bell.fill", tint: palette.amber,
                     title: "Notifications",
-                    detail: "Quiet alert when a download finishes, with one-click Undo."
+                    detail: notificationsBadge == "Off"
+                        ? "In System Settings → Notifications, turn on “Allow notifications” for Holen."
+                        : "Quiet alert when a download finishes, with one-click Undo."
                 ) {
                     if notificationsBadge == "Allowed" {
                         Label("Allowed", systemImage: "checkmark")
@@ -609,9 +611,12 @@ struct OnboardingView: View {
                                 .foregroundStyle(palette.muted)
                             Button(notificationsAskable ? "Turn On…" : "Open Settings") {
                                 if notificationsAskable { requestNotificationPermission() }
-                                else { openSettingsPane("Privacy_Notifications") }
+                                else { openNotificationsSettings() }
                             }
                             .buttonStyle(OnbSmallButtonStyle(palette: palette))
+                            .help(notificationsAskable
+                                ? "Ask macOS for permission to show download-finished alerts."
+                                : "Opens System Settings → Notifications. Turn on “Allow notifications” for Holen.")
                             .accessibilityLabel(notificationsAskable ? "Turn on notifications" : "Open Settings for Notifications")
                         }
                     }
@@ -640,6 +645,10 @@ struct OnboardingView: View {
         .padding(.horizontal, 28)
         .padding(.top, 34)
         .onAppear { refreshPermissions() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // Returning from System Settings: pick up the new badge.
+            refreshNotificationBadge()
+        }
     }
 
     private func permissionRow<Trailing: View>(
@@ -677,12 +686,30 @@ struct OnboardingView: View {
         }
     }
 
+    private func openNotificationsSettings() {
+        // Notifications live in their own Settings pane, not under Privacy &
+        // Security: the security-pane anchor just lands on the Privacy root
+        // page, where Holen does not appear (verified live 18 Dec).
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     private func openSettingsPane(_ pane: String) {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return }
         NSWorkspace.shared.open(url)
     }
 
     private func refreshPermissions() {
+        refreshNotificationBadge()
+        guard !downloadsAccessGranted else { return }
+        Task {
+            if (try? await organizer.planner.enableNewArrivals(in: manager.downloadDirectory)) != nil {
+                downloadsAccessGranted = true
+            }
+        }
+    }
+
+    private func refreshNotificationBadge() {
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             let status = settings.authorizationStatus
             Task { @MainActor in
@@ -692,12 +719,6 @@ struct OnboardingView: View {
                 case .denied: "Off"
                 default: "Not asked yet"
                 }
-            }
-        }
-        guard !downloadsAccessGranted else { return }
-        Task {
-            if (try? await organizer.planner.enableNewArrivals(in: manager.downloadDirectory)) != nil {
-                downloadsAccessGranted = true
             }
         }
     }
