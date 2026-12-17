@@ -262,6 +262,15 @@ public final class OrganizerModel {
         self.planner = SweepPlanner(safetyGate: safety, mover: mover, metadataStore: metadata, configuration: config, policyStateURL: support.appendingPathComponent("sort-policy.json"), onMoved: { result in
             await MainActor.run { _ = manager.syncMovedDownload(from: result.sourceURL, to: result.destinationURL) }
         })
+        // Keep the file peeking behind the Holen Dock folder current:
+        // every Recent-store change (download landed, sorted, removed)
+        // re-stamps the folder icon with the newest file's icon. The
+        // refresh itself is a no-op unless the Dock swap is active,
+        // and a launch-time refresh catches up anything that changed
+        // while Holen was quit.
+        let dockManager = dock
+        Task { await recent.setChangeHandler { Task { await dockManager.refreshFolderIcon() } } }
+        Task { await dock.refreshFolderIcon() }
         if testRoot == nil {
             Self.installOpenInHolenQuickAction(defaults: defaults)
         }

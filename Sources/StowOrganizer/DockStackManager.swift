@@ -281,12 +281,21 @@ public actor DockStackManager {
         return findTileIndex(in: items, matchingDirectoryPath: state.recentFolderPath) != nil
     }
 
+    /// Re-stamps the folder icon so the file peeking behind the Holen
+    /// folder is the newest Recent download. Called whenever the
+    /// Recent store changes and once at launch; a no-op unless the
+    /// Dock swap is active.
+    public func refreshFolderIcon() {
+        guard loadState()?.isActive == true else { return }
+        folderIconApplier(recentDirectory)
+    }
+
     /// Stamps the Holen folder icon onto the Recent folder so the Dock
     /// stack tile shows it in front. The Recent store never deletes
     /// untracked files, so the `Icon\r` file survives pruning.
     private static func applyHolenFolderIcon(to folder: URL) {
         let icon: NSImage
-        if let folderIcon = makeHolenFolderIcon() {
+        if let folderIcon = makeHolenFolderIcon(latestFileIcon: latestRecentFileIcon(in: folder)) {
             icon = folderIcon
         } else {
             let appPath = Bundle.main.bundleURL.path.contains(".app")
@@ -298,6 +307,32 @@ public actor DockStackManager {
         _ = NSWorkspace.shared.setIcon(icon, forFile: folder.path, options: [])
     }
 
+    /// Newest regular file in the Recent folder (by creation, then
+    /// modification date), skipping the stamped folder icon file
+    /// itself. This is the file whose icon peeks from behind the
+    /// Holen folder in the Dock tile.
+    static func latestRecentFile(in folder: URL) -> URL? {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .creationDateKey, .contentModificationDateKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
+            return nil
+        }
+        var best: (url: URL, created: Date, modified: Date)?
+        for url in urls where url.lastPathComponent != "Icon\r" {
+            guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
+            let created = values.creationDate ?? .distantPast
+            let modified = values.contentModificationDate ?? .distantPast
+            if best == nil || (created, modified) > (best!.created, best!.modified) {
+                best = (url, created, modified)
+            }
+        }
+        return best?.url
+    }
+
+    static func latestRecentFileIcon(in folder: URL) -> NSImage? {
+        guard let url = latestRecentFile(in: folder) else { return nil }
+        return NSWorkspace.shared.icon(forFile: url.path)
+    }
+
     /// The Dock stack's folder icon: a native amber folder wearing the
     /// complete white Needle Down Burst mark — exact Figma path (Logo
     /// Exploration node 1:2697, unclipped: tall center spike, both side
@@ -305,7 +340,10 @@ public actor DockStackManager {
     /// Drawn in code at 1024px so every install stamps it without
     /// bundling a raster asset. Design space is 512pt, top-left origin
     /// (y down); points flip into the bitmap's bottom-left origin.
-    static func makeHolenFolderIcon() -> NSImage? {
+    /// `latestFileIcon` (the newest Recent file's real icon, when
+    /// known) peeks from behind the folder back, like the newest
+    /// item in a Dock stack; generic cards are used when it is nil.
+    static func makeHolenFolderIcon(latestFileIcon: NSImage? = nil) -> NSImage? {
         let side = 1024
         let scale = CGFloat(side) / 512
         func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
@@ -367,8 +405,26 @@ public actor DockStackManager {
             ctx.strokePath()
             ctx.restoreGState()
         }
+        // The newest download's own icon, drawn bare (no card) behind
+        // the folder like the items in a real Dock stack: the folder
+        // back covers its lower half, its top stays recognizable.
+        func peekIcon(_ icon: CGImage, centerX: CGFloat, centerY: CGFloat, size: CGFloat, degrees: CGFloat) {
+            ctx.saveGState()
+            let centre = pt(centerX, centerY)
+            ctx.translateBy(x: centre.x, y: centre.y)
+            ctx.rotate(by: degrees * .pi / 180)
+            let side = size * scale
+            ctx.setShadow(offset: CGSize(width: 0, height: -4 * scale), blur: 6 * scale, color: cgColor(0x0F172A, 0.22))
+            ctx.draw(icon, in: CGRect(x: -side / 2, y: -side / 2, width: side, height: side))
+            ctx.restoreGState()
+        }
         peekCard(centerX: 330, centerY: 178, width: 150, height: 185, degrees: -5, fill: cgColor(0xFFFFFF))
-        peekCard(centerX: 385, centerY: 170, width: 132, height: 172, degrees: 4, fill: cgColor(0xEDF2F7))
+        var proposedRect = NSRect(x: 0, y: 0, width: 512, height: 512)
+        if let latestCG = latestFileIcon?.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) {
+            peekIcon(latestCG, centerX: 400, centerY: 124, size: 134, degrees: 6)
+        } else {
+            peekCard(centerX: 385, centerY: 170, width: 132, height: 172, degrees: 4, fill: cgColor(0xEDF2F7))
+        }
 
         // Folder back with tab (deeper amber gradient + soft drop shadow).
         let back = CGMutablePath()

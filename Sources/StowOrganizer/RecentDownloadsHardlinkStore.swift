@@ -40,6 +40,7 @@ public actor RecentDownloadsHardlinkStore {
     public let maxItems: Int
 
     private var cachedEntries: [RecentHardlinkEntry] = []
+    private var changeHandler: (@Sendable () -> Void)?
     private let maxCollisionAttempts = 1000
     private let retireItem: @Sendable (URL) throws -> Void
 
@@ -65,6 +66,13 @@ public actor RecentDownloadsHardlinkStore {
             retireItem: retireItem
         )
         self.cachedEntries = loaded
+    }
+
+    /// Called after the Recent contents change (add / remove /
+    /// reconcile prune), so listeners such as the Dock folder icon
+    /// can refresh. Not called when a mutation changes nothing.
+    public func setChangeHandler(_ handler: @Sendable @escaping () -> Void) {
+        changeHandler = handler
     }
 
     public func entries() -> [RecentHardlinkEntry] {
@@ -125,6 +133,7 @@ public actor RecentDownloadsHardlinkStore {
 
         trimExcessLocked()
         try saveEntries()
+        changeHandler?()
         return entry
     }
 
@@ -142,6 +151,7 @@ public actor RecentDownloadsHardlinkStore {
         }
         if changed {
             try? saveEntries()
+            changeHandler?()
         }
     }
 
@@ -151,7 +161,9 @@ public actor RecentDownloadsHardlinkStore {
     /// - Preserves last copies and untracked files pending safe Trash handling.
     @discardableResult
     public func reconcile(trackedDestinationPaths: Set<String>? = nil) -> Int {
-        reconcileLocked(trackedDestinationPaths: trackedDestinationPaths)
+        let changed = reconcileLocked(trackedDestinationPaths: trackedDestinationPaths)
+        if changed > 0 { changeHandler?() }
+        return changed
     }
 
     /// Rebuilds any missing recent links for completed journal entries.

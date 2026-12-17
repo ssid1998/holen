@@ -370,6 +370,67 @@ final class DockThemeTests: XCTestCase {
         XCTAssertLessThan(pocket.b, 50)
     }
 
+    func testLatestRecentFilePicksNewestAndSkipsFolderIconFile() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let older = root.appendingPathComponent("older.txt")
+        let newest = root.appendingPathComponent("newest.zip")
+        let iconFile = root.appendingPathComponent("Icon\r")
+        for url in [older, newest, iconFile] { try Data("x".utf8).write(to: url) }
+        let fm = FileManager.default
+        let now = Date()
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-3600)], ofItemAtPath: older.path)
+        try fm.setAttributes([.modificationDate: now], ofItemAtPath: newest.path)
+        // The stamped folder icon file is the newest by date but must be skipped.
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(3600)], ofItemAtPath: iconFile.path)
+        XCTAssertEqual(DockStackManager.latestRecentFile(in: root)?.resolvingSymlinksInPath().path, newest.resolvingSymlinksInPath().path)
+    }
+
+    func testHolenFolderIconPeeksLatestFileIcon() throws {
+        // Solid red stands in for the newest download's real icon.
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 512, height: 512, bitsPerComponent: 8, bytesPerRow: 512 * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(CGColor(red: 1, green: 0.1, blue: 0.1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 512, height: 512))
+        let redCG = try XCTUnwrap(ctx.makeImage())
+        let latest = NSImage(cgImage: redCG, size: NSSize(width: 512, height: 512))
+        let image = try XCTUnwrap(DockStackManager.makeHolenFolderIcon(latestFileIcon: latest))
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let data = try XCTUnwrap(cg.dataProvider?.data) as Data
+        func pixel(x: Int, yFromTop: Int) -> (r: Int, g: Int, b: Int, a: Int) {
+            let offset = yFromTop * cg.bytesPerRow + x * 4
+            return (Int(data[offset]), Int(data[offset + 1]), Int(data[offset + 2]), Int(data[offset + 3]))
+        }
+        // Design (400,100): inside the latest file's icon, above the folder back.
+        let peek = pixel(x: 800, yFromTop: 200)
+        XCTAssertEqual(peek.a, 255)
+        XCTAssertGreaterThan(peek.r, 200)
+        XCTAssertLessThan(peek.g, 100)
+        XCTAssertLessThan(peek.b, 100)
+        // The needle in front is unchanged.
+        let needle = pixel(x: 512, yFromTop: 680)
+        XCTAssertGreaterThan(needle.r, 245)
+        XCTAssertGreaterThan(needle.g, 245)
+    }
+
+    func testRefreshFolderIconOnlyWhenSwapActive() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads")])
+        let icons = URLRecorder()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter(), folderIconApplier: { icons.record($0) })
+
+        await manager.refreshFolderIcon()
+        XCTAssertEqual(icons.recorded.count, 0)
+
+        _ = try await manager.enable()
+        XCTAssertEqual(icons.recorded.count, 1)
+
+        await manager.refreshFolderIcon()
+        XCTAssertEqual(icons.recorded.map(\.path), [recent.path, recent.path])
+    }
+
     func testEnableWritesHolenLabelAndAppliesFolderIcon() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
