@@ -1,9 +1,10 @@
 (() => {
   const overlays = new Map();
-  // Holen tile: amber squircle with the complete white needle (exact
-  // Figma path, Logo Exploration 1:2697), drawn inline so the overlay
-  // needs no external icon asset.
-  const holenTile = '<svg class="tile-icon" width="26" height="26" viewBox="0 0 512 512" aria-hidden="true"><defs><linearGradient id="holenTileGradient" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#F59E0B"/><stop offset=".52" stop-color="#D97706"/><stop offset="1" stop-color="#B45309"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="url(#holenTileGradient)"/><g transform="translate(150.6 200) scale(1.32)" fill="#ffffff"><path d="M79.8618 0C82.147 0 82.9087 2.53907 83.4165 8.125L88.2407 81.2499C88.7485 88.3593 92.3032 89.6288 95.604 83.789L110.077 59.414C111.854 56.3671 115.155 58.1445 113.885 61.4453L104.237 89.3749C102.459 94.7069 104.998 97.246 110.331 94.9609L155.526 74.1406C159.334 72.3632 161.366 76.4257 158.065 79.2187L90.5259 137.109C83.6704 142.949 76.0532 142.949 69.1978 137.109L1.65876 79.2187C0.389234 72.3632 -1.64201 76.4257 4.19782 74.1406L49.3931 94.9609C54.7251 97.246 57.2642 94.7069 55.4868 89.3749L45.8384 61.4453C44.5689 58.1445 47.8697 56.3671 49.647 59.414L64.1196 83.789C67.4204 89.6288 70.9751 88.3593 71.4829 81.2499L76.3071 8.125C77.5766 0 76.8149 2.53907 79.8618 0Z"/></g></svg>';
+  // Holen needle mark (video overlay Option A): the bare amber needle
+  // (exact Figma path, Logo Exploration 1:2697) with no box of its own —
+  // the flat dark button container is the tile. No gradients or shadows,
+  // matching the app's flat design language.
+  const holenNeedle = '<svg class="needle" viewBox="0 0 160 144" aria-hidden="true"><path fill="#f59e0b" d="M79.8618 0C82.147 0 82.9087 2.53907 83.4165 8.125L88.2407 81.2499C88.7485 88.3593 92.3032 89.6288 95.604 83.789L110.077 59.414C111.854 56.3671 115.155 58.1445 113.885 61.4453L104.237 89.3749C102.459 94.7069 104.998 97.246 110.331 94.9609L155.526 74.1406C159.334 72.3632 161.366 76.4257 158.065 79.2187L90.5259 137.109C83.6704 142.949 76.0532 142.949 69.1978 137.109L1.65876 79.2187C0.389234 72.3632 -1.64201 76.4257 4.19782 74.1406L49.3931 94.9609C54.7251 97.246 57.2642 94.7069 55.4868 89.3749L45.8384 61.4453C44.5689 58.1445 47.8697 56.3671 49.647 59.414L64.1196 83.789C67.4204 89.6288 70.9751 88.3593 71.4829 81.2499L76.3071 8.125C77.5766 0 76.8149 2.53907 79.8618 0Z"/></svg>';
   const send = message => chrome.runtime.sendMessage(message);
   const http = url => /^https?:\/\//i.test(url || '');
   const isWebKitBrowser = Boolean(globalThis.__searchShim || globalThis.__searchStorageGuard || globalThis.__searchKept) ||
@@ -148,15 +149,21 @@
     root.innerHTML = `<style>
       :host { color-scheme:dark; } * { box-sizing:border-box; }
       button { font:500 12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#dadada;cursor:pointer;border:0; }
-      .action { display:flex;align-items:center;padding:4px;border-radius:999px;border:1px solid #363636;background:#1e1e1e;opacity:0;pointer-events:none;transition:opacity .3s ease .9s; }
-      .action.visible,.action:focus-visible { opacity:1;pointer-events:auto;transition-delay:0s; }
-      .action.idle { opacity:.32; }
-      .action .label { max-width:0;opacity:0;overflow:hidden;white-space:nowrap;transition:max-width .22s ease,opacity .18s ease,margin .22s ease; }
-      .action:hover .label,.action:focus-visible .label,.action.expanded .label { max-width:90px;opacity:1;margin-left:7px; }
-      .tile-icon { display:block;border-radius:7px;flex:none; }
-      button:hover { background:#363636; }
+      .action { position:relative;width:120px;height:32px;padding:0;background:transparent;opacity:0;transform:scale(.96);transform-origin:right center;pointer-events:none;transition:opacity .24s cubic-bezier(.22,1,.36,1),transform .24s cubic-bezier(.22,1,.36,1); }
+      .action.visible { opacity:.5;transform:scale(1);pointer-events:auto; }
+      .action.expanded { opacity:1; }
+      .action:active { transform:scale(.97);transition-duration:.11s; }
+      .action .shell { position:absolute;inset:0;display:flex;align-items:center;justify-content:flex-end;border-radius:8px;background:#1e1e1e;box-shadow:inset 0 0 0 1px #363636;clip-path:inset(0 0 0 88px round 8px);transition:clip-path .18s cubic-bezier(.22,1,.36,1),background .14s ease; }
+      .action.expanded .shell { background:#262626;clip-path:inset(0 0 0 0 round 8px);transition-duration:.22s; }
+      .action .labelwrap { display:flex;align-items:center;gap:10px;padding-left:12px;opacity:0;transform:translateX(6px);pointer-events:none;transition:opacity .13s ease,transform .18s cubic-bezier(.22,1,.36,1); }
+      .action.expanded .labelwrap { opacity:1;transform:translateX(0);transition:opacity .16s ease .03s,transform .2s cubic-bezier(.22,1,.36,1) .02s; }
+      .action .label { font-size:13px;font-weight:500;color:#dadada;white-space:nowrap; }
+      .action .divider { width:1px;height:14px;background:#363636;flex:none; }
+      .action .slot { width:32px;height:32px;flex:none;display:grid;place-items:center; }
+      .needle { width:19px;height:17px;display:block; }
+      .row:hover { background:#363636; }
       button:focus-visible { outline:2px solid #f59e0b;outline-offset:2px; }
-      .menu { position:absolute;right:0;top:38px;width:284px;max-width:calc(100vw - 24px);max-height:60vh;overflow:auto;border:1px solid #363636;border-radius:10px;background:#1e1e1e;padding:4px;pointer-events:auto;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#dadada; }
+      .menu { position:absolute;right:0;top:38px;width:284px;max-width:calc(100vw - 24px);max-height:60vh;overflow:auto;border:1px solid #363636;border-radius:10px;background:#262626;padding:6px;pointer-events:auto;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#dadada;transform-origin:top right; }
       [hidden] { display:none!important; }
       .title { padding:8px 10px;color:#bababa;font-weight:600;overflow-wrap:anywhere;border-bottom:1px solid #363636;margin-bottom:2px; }
       .row { width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;text-align:left;padding:8px 10px;border-radius:4px;background:transparent; }
@@ -164,13 +171,16 @@
       .status { padding:10px;line-height:1.45;color:#bababa;overflow-wrap:anywhere; }
       .spinner { display:inline-block;width:11px;height:11px;margin-right:8px;border:2px solid #5a5a5a;border-top-color:#f59e0b;border-radius:50%;animation:spin .8s linear infinite; }
       @keyframes spin { to { transform:rotate(360deg); } }
-    </style><button class="action" aria-label="Download this video with Holen" aria-haspopup="menu" aria-expanded="false">${holenTile}<span class="label">Download</span></button><div class="menu" role="menu" hidden></div>`;
+    </style><button class="action" aria-label="Download this video with Holen" aria-haspopup="menu" aria-expanded="false"><span class="shell"><span class="labelwrap"><span class="label">Download</span><span class="divider"></span></span><span class="slot">${holenNeedle}</span></span></button><div class="menu" role="menu" hidden></div>`;
     const actionBtn = root.querySelector('.action');
     const menu = root.querySelector('.menu');
     let generation = 0;
     let hovered = false;
-    let idleTimer = null;
-    let wasVisible = false;
+    let idleHidden = false;
+    let hideTimer = null;
+    let exitGraceTimer = null;
+    let tileHovered = false;
+    let tileFocused = false;
     let snapshot;
 
     function close() {
@@ -301,14 +311,43 @@
       probe(++generation);
       update();
     });
+    actionBtn.addEventListener('mouseenter', () => {
+      tileHovered = true;
+      if (exitGraceTimer) { clearTimeout(exitGraceTimer); exitGraceTimer = null; }
+      update();
+    });
+    actionBtn.addEventListener('mouseleave', () => {
+      tileHovered = false;
+      if (!exitGraceTimer) exitGraceTimer = setTimeout(() => { exitGraceTimer = null; update(); }, 120);
+      update();
+    });
+    actionBtn.addEventListener('focus', () => { tileFocused = true; update(); });
+    actionBtn.addEventListener('blur', () => { tileFocused = false; update(); });
     function track(x, y) {
       if (!mediaEnabled) return;
       const rect = video.getBoundingClientRect();
       const inside = x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
-      if (inside === hovered) return;
-      hovered = inside;
-      update();
-      if (inside && rect.width >= 240 && rect.height >= 135) probeFor(pageURL(video)).catch(() => {});
+      if (inside) {
+        const wasIdle = idleHidden;
+        idleHidden = false;
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+        if (!menu.hidden) return;
+        hideTimer = setTimeout(() => {
+          hideTimer = null;
+          if (tileHovered || tileFocused || !menu.hidden) return;
+          idleHidden = true;
+          update();
+        }, 3000);
+        if (!hovered || wasIdle) {
+          hovered = true;
+          update();
+          if (!wasIdle && rect.width >= 240 && rect.height >= 135) probeFor(pageURL(video)).catch(() => {});
+        }
+      } else if (hovered) {
+        hovered = false;
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+        update();
+      }
     }
     const resize = new ResizeObserver(schedule);
     resize.observe(video);
@@ -317,8 +356,9 @@
       if (!mediaEnabled) {
         host.style.setProperty('display', 'none', 'important');
         actionBtn.classList.remove('visible');
-        actionBtn.classList.remove('idle');
-        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+        actionBtn.classList.remove('expanded');
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+        if (exitGraceTimer) { clearTimeout(exitGraceTimer); exitGraceTimer = null; }
         actionBtn.tabIndex = -1;
         return;
       }
@@ -330,32 +370,25 @@
       if (host.parentNode !== parent) parent.append(host);
       host.style.setProperty('display', visible ? 'block' : 'none', 'important');
       host.style.setProperty('top', `${Math.max(8, rect.top + 12)}px`, 'important');
-      // Auto-hide like a player overlay: bright icon-only tile while
-      // the pointer is over the video, a dim lingering tile for a few
-      // seconds after it leaves, then fully gone. Hovering the tile
-      // (or opening the menu) expands the "Download" label beside it.
-      const show = hovered || !menu.hidden;
-      if (show) {
-        wasVisible = true;
-        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-        actionBtn.classList.remove('idle');
-        actionBtn.classList.add('visible');
-      } else {
-        actionBtn.classList.remove('visible');
-        if (wasVisible && !actionBtn.classList.contains('idle')) {
-          actionBtn.classList.add('idle');
-          idleTimer = setTimeout(() => { idleTimer = null; actionBtn.classList.remove('idle'); }, 7000);
-        }
-      }
-      actionBtn.classList.toggle('expanded', !menu.hidden);
-      const width = actionBtn.offsetWidth || 38;
-      host.style.setProperty('left', `${Math.max(8, Math.min(innerWidth - width - 8, rect.right - width - 12))}px`, 'important');
+      // Option A states: fully hidden until the pointer moves over the
+      // video (faint 50% tile), expanding to full opacity with the
+      // Download label on tile hover/focus or while the menu is open.
+      // Gone again when the pointer leaves the video or stays still
+      // over it for 3 seconds. The needle slot stays pinned at the
+      // right edge in every state, so the button never moves under
+      // the pointer; expansion is a GPU clip-path reveal to the left.
+      const menuOpen = !menu.hidden;
+      const show = menuOpen || (hovered && !idleHidden);
+      actionBtn.classList.toggle('visible', show);
+      actionBtn.classList.toggle('expanded', menuOpen || tileHovered || tileFocused || exitGraceTimer !== null);
+      host.style.setProperty('left', `${Math.max(8, Math.min(innerWidth - 128, rect.right - 132))}px`, 'important');
       actionBtn.tabIndex = visible ? 0 : -1;
     }
     update();
     return { host, close, update, track, destroy() {
       close();
-      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+      if (exitGraceTimer) { clearTimeout(exitGraceTimer); exitGraceTimer = null; }
       resize.disconnect();
       host.remove();
     } };

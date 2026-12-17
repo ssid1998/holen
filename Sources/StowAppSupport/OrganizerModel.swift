@@ -37,7 +37,7 @@ public final class OrganizerModel {
         message = nil
         showRestoreAction = false
     }
-    /// Set by MenuBarPopover/Settings before `openWindow(id: "main")`; the
+    /// Set by Settings before `openWindow(id: "main")`; the
     /// latest request wins if several are made before MainView mounts.
     public var pendingMainAction: PendingMainAction?
     public func requestMainAction(_ action: PendingMainAction) {

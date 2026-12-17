@@ -1238,20 +1238,25 @@ test('Context menu image click downloads the image URL (srcUrl wins over linkUrl
   assert.equal(linkReq.body.fileName, 'report.pdf');
 });
 
-test('video overlay button is the Holen tile that auto-hides', () => {
-  // Icon: inline Holen tile (amber squircle + white needle), no old arrow glyph.
-  assert.match(contentSource, /class="tile-icon"/);
-  assert.match(contentSource, /url\(#holenTileGradient\)/);
-  assert.match(contentSource, /translate\(150\.6 200\) scale\(1\.32\)/);
+test('video overlay button is Option A: flat dark tile, amber needle, auto-hide', () => {
+  // Icon: bare amber needle (no nested squircle/circle), flat container is the tile.
+  assert.match(contentSource, /class="needle" viewBox="0 0 160 144"/);
+  assert.match(contentSource, /<path fill="#f59e0b" d="M79\.8618 0/);
   assert.equal(contentSource.includes('const arrow'), false);
-  // Label collapses to icon-only and expands on hover/focus/menu-open.
-  assert.match(contentSource, /<span class="label">Download<\/span>/);
-  assert.match(contentSource, /\.action:hover \.label/);
-  assert.match(contentSource, /\.action\.expanded \.label/);
-  // Auto-hide: dim idle state after the pointer leaves, gone after the timeout.
-  assert.match(contentSource, /\.action\.idle \{ opacity:\.32/);
-  assert.match(contentSource, /classList\.add\('idle'\)/);
-  assert.match(contentSource, /setTimeout\(\(\) => \{ idleTimer = null; actionBtn\.classList\.remove\('idle'\); \}, 7000\)/);
+  assert.equal(contentSource.includes('holenTileGradient'), false);
+  // One flat 120x32 container, 8px radius, needle pinned in the right 32px slot.
+  assert.match(contentSource, /\.action \{ position:relative;width:120px;height:32px/);
+  assert.match(contentSource, /clip-path:inset\(0 0 0 88px round 8px\)/);
+  assert.match(contentSource, /\.action\.expanded \.shell \{ background:#262626;clip-path:inset\(0 0 0 0 round 8px\)/);
+  assert.match(contentSource, /<span class="label">Download<\/span><span class="divider"><\/span>/);
+  // States: hidden by default, 50% on video hover, 100% expanded on tile hover/focus/menu.
+  assert.match(contentSource, /\.action\.visible \{ opacity:\.5;/);
+  assert.match(contentSource, /\.action\.expanded \{ opacity:1;/);
+  assert.match(contentSource, /classList\.toggle\('expanded', menuOpen \|\| tileHovered \|\| tileFocused \|\| exitGraceTimer !== null\)/);
+  // Auto-hide: fully gone 3s after the pointer stops over the video; 120ms exit grace on the tile.
+  assert.match(contentSource, /idleHidden = true;/);
+  assert.match(contentSource, /\}, 3000\);/);
+  assert.match(contentSource, /exitGraceTimer = setTimeout\(\(\) => \{ exitGraceTimer = null; update\(\); \}, 120\)/);
 });
 
 if (process.env.STOW_TEST_PORT) {

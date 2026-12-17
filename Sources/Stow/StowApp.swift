@@ -120,11 +120,16 @@ struct StowApp: App {
         .defaultSize(width: 1180, height: 680)
         .commands {
             // Holen is a menu-bar app: Cmd+Q closes the window and keeps Holen
-            // running in the background. The only full quit is "Quit Holen" in
-            // the menu-bar popover (plus system-level termination such as logout).
+            // running in the background. The full quit lives in the app menu
+            // as "Quit Holen" (Option+Command+Q); the menu-bar icon itself
+            // has no dropdown — clicking it just opens Holen.
             CommandGroup(replacing: .appTermination) {
                 Button("Close Window") { delegate.hideFromUser() }
                     .keyboardShortcut("q", modifiers: .command)
+            }
+            CommandGroup(after: .appInfo) {
+                Button("Quit Holen") { NSApp.terminate(nil) }
+                    .keyboardShortcut("q", modifiers: [.command, .option])
             }
             CommandGroup(replacing: .newItem) {
                 Button("Add URL…") { NotificationCenter.default.post(name: .showAddURL, object: nil) }
@@ -142,16 +147,6 @@ struct StowApp: App {
                     .keyboardShortcut("z", modifiers: [.command, .option])
             }
         }
-        MenuBarExtra {
-            MenuBarPopover()
-                .environment(delegate.manager)
-                .environment(delegate.organizer)
-                .defaultAppStorage(delegate.defaults)
-                .preferredColorScheme(preferredScheme)
-        } label: {
-            MenuBarLabel().environment(delegate.manager)
-        }
-        .menuBarExtraStyle(.window)
         Settings {
             SettingsView(authStore: delegate.authStore)
                 .environment(delegate.manager)
@@ -177,6 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let organizer: OrganizerModel
     let torrentManager: TorrentManager
     private var server: LocalServer?
+    private var statusItem: NSStatusItem?
     private var appliedIconAccent: StowAccentOption?
 
     override init() {
@@ -251,7 +247,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NotificationCenter.default.addObserver(self, selector: #selector(quitFullyRequested), name: .quitHolenFully, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsWindowBecameKey(_:)), name: NSWindow.didBecomeKeyNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsWindowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsOpenRequested), name: .openSettingsRequested, object: nil)
@@ -272,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await organizer.configureAI(enabled: defaults.bool(forKey: OrganizerModel.aiSortingKey))
                 await organizer.recoverAndStart(manager: manager)
             }
+            if !isolatedTest { setupStatusItem() }
         }
         let flightGate = safetyGate
         MainActor.assumeIsolated {
@@ -473,22 +469,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated { NSApp.hide(nil) }
     }
 
-    /// The one explicit quit, from the menu-bar popover.
-    @objc private func quitFullyRequested() {
-        MainActor.assumeIsolated { NSApp.terminate(nil) }
-    }
-
-    /// Reopening Holen (for example from Finder while it runs in the background)
-    /// fronts the main window instead of launching a second copy.
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if flag { return true }
+    /// Fronts the main window: used by the menu-bar icon click and by reopen.
+    /// The unhide matters: a status-item click can arrive while the hidden
+    /// (Cmd+Q) app is inactive, and activating alone leaves its windows
+    /// behind the frontmost app.
+    func showMainWindow() {
         MainActor.assumeIsolated {
+            NSApp.unhide(nil)
             NSApp.activate(ignoringOtherApps: true)
             let title = Trial.enabled ? "Holen Trial" : "Holen"
             if let window = NSApp.windows.first(where: { $0.title == title }) {
                 window.makeKeyAndOrderFront(nil)
             }
         }
+    }
+
+    /// The menu bar has no dropdown: just the needle icon, plus the total
+    /// download speed beside it while downloads are active. Clicking the
+    /// icon opens Holen; that is all it does.
+    @MainActor private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        guard let button = item.button else { return }
+        let renderer = ImageRenderer(content: StowMarkShape().fill(.black).frame(width: 18, height: 16).padding(1))
+        renderer.scale = 4
+        let mark = renderer.nsImage ?? NSImage()
+        mark.isTemplate = true
+        button.image = mark
+        button.imagePosition = .imageLeading
+        button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        button.toolTip = "Open Holen"
+        button.setAccessibilityLabel("Open Holen")
+        button.target = self
+        button.action = #selector(statusItemClicked)
+        statusItem = item
+        updateStatusSpeed()
+        trackStatusSpeed()
+    }
+
+    @objc private func statusItemClicked() {
+        showMainWindow()
+    }
+
+    @MainActor private func trackStatusSpeed() {
+        withObservationTracking {
+            _ = manager.live.values.reduce(0.0) { $0 + $1.speed }
+        } onChange: { [weak self] in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.updateStatusSpeed()
+                self.trackStatusSpeed()
+            }
+        }
+    }
+
+    @MainActor private func updateStatusSpeed() {
+        let speed = manager.live.values.reduce(0.0) { $0 + $1.speed }
+        statusItem?.button?.title = speed > 1 ? Format.speed(speed) : ""
+    }
+
+    /// Reopening Holen (for example from Finder while it runs in the background)
+    /// fronts the main window instead of launching a second copy.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if flag { return true }
+        showMainWindow()
         return false
     }
 
@@ -508,7 +552,6 @@ extension Notification.Name {
     static let undoLastMove = Notification.Name("StowUndoLastMove")
     static let openSettingsRequested = Notification.Name("StowOpenSettings")
     static let toggleWatching = Notification.Name("StowToggleWatching")
-    static let quitHolenFully = Notification.Name("StowQuitHolenFully")
 }
 
 enum ExtensionInstaller {

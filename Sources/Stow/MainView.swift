@@ -99,7 +99,7 @@ struct MainView: View {
     private var welcomeShowing: Bool { welcomeOverride ?? (!onboardingComplete && !skipped) }
 
     /// Deterministic pending-action consumption (replaces 0.3s timed
-    /// notifications): MenuBarPopover/Settings set
+    /// notifications): Settings set
     /// `organizer.pendingMainAction` before opening the main window, and
     /// MainView consumes it on appear and whenever it changes. A Tidy
     /// request made while onboarding is showing stays pending until
