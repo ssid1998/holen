@@ -344,6 +344,32 @@ public actor DockStackManager {
             ctx.restoreGState()
         }
 
+        // File cards peeking behind the folder, drawn first so the
+        // folder back/front cover their lower halves: the Dock stack
+        // look (compare a Stack tile whose newest item fronts the
+        // pile) while the Holen folder itself stays in front. macOS
+        // has no live mode for files-behind-a-custom-folder-icon:
+        // Stack fronts the newest file instead, Folder shows the
+        // folder clean — so the peek is part of the stamped icon.
+        func peekCard(centerX: CGFloat, centerY: CGFloat, width: CGFloat, height: CGFloat, degrees: CGFloat, fill: CGColor) {
+            ctx.saveGState()
+            let centre = pt(centerX, centerY)
+            ctx.translateBy(x: centre.x, y: centre.y)
+            ctx.rotate(by: degrees * .pi / 180)
+            let rect = CGRect(x: -width * scale / 2, y: -height * scale / 2, width: width * scale, height: height * scale)
+            let path = CGPath(roundedRect: rect, cornerWidth: 14 * scale, cornerHeight: 14 * scale, transform: nil)
+            ctx.addPath(path)
+            ctx.setFillColor(fill)
+            ctx.fillPath()
+            ctx.addPath(path)
+            ctx.setStrokeColor(cgColor(0x64748B, 0.35))
+            ctx.setLineWidth(2 * scale)
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+        peekCard(centerX: 330, centerY: 178, width: 150, height: 185, degrees: -5, fill: cgColor(0xFFFFFF))
+        peekCard(centerX: 385, centerY: 170, width: 132, height: 172, degrees: 4, fill: cgColor(0xEDF2F7))
+
         // Folder back with tab (deeper amber gradient + soft drop shadow).
         let back = CGMutablePath()
         back.move(to: pt(44, 120))

@@ -355,6 +355,13 @@ final class DockThemeTests: XCTestCase {
         let spike = pixel(x: 512, yFromTop: 440)
         XCTAssertGreaterThan(spike.r, 240)
         XCTAssertGreaterThan(spike.g, 240)
+        // File cards peeking above the folder back (design 360,100):
+        // drawn cards behind the folder, near-white tops visible.
+        let peek = pixel(x: 720, yFromTop: 200)
+        XCTAssertEqual(peek.a, 255)
+        XCTAssertGreaterThan(peek.r, 230)
+        XCTAssertGreaterThan(peek.g, 230)
+        XCTAssertGreaterThan(peek.b, 230)
         // Front pocket below-left of the needle (design 110,380): deep amber.
         let pocket = pixel(x: 220, yFromTop: 760)
         XCTAssertEqual(pocket.a, 255)
