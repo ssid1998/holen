@@ -44,13 +44,15 @@ public enum NameRecommendation {
         guard let url else { return nil }
         let segments = url.pathComponents.filter { $0 != "/" }
         for segment in segments.reversed() {
-            let stem = segment.replacingOccurrences(of: "%20", with: " ")
-            let withoutExt = (stem as NSString).deletingPathExtension
-            if let cleaned = humanized(withoutExt), !FileUnderstanding.looksLikeGenericName(withoutExt + ".bin") || cleaned != stem {
-                // humanized() already dropped filler-only segments.
-                if !fillerTokens.contains(withoutExt.lowercased()) { return cleaned }
-            }
-            if let cleaned = humanized(stem), !fillerTokens.contains(stem.lowercased()) { return cleaned }
+            let decoded = segment.removingPercentEncoding ?? segment
+            // Skip filename-like segments (usually the download's own
+            // generic name, e.g. "document (3).pdf") and keep walking
+            // backwards to earlier meaningful segments.
+            if FileUnderstanding.looksLikeGenericName(decoded) { continue }
+            let stem = (decoded as NSString).deletingPathExtension
+            guard let cleaned = humanized(stem) else { continue }
+            if FileUnderstanding.looksLikeGenericName(cleaned + ".bin") { continue }
+            return cleaned
         }
         return nil
     }

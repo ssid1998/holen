@@ -113,7 +113,7 @@ struct TidyPreviewSheet: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24).frame(width: Theme.Metrics.previewSheetWidth).frame(minHeight: 320)
+        .padding(24).frame(width: Theme.Metrics.previewSheetWidth).frame(minHeight: 420)
         .task { await organizer.preview(activeRoot) }
         .task(id: activeRoot) { triageFolders = await organizer.allowedFolders(in: activeRoot) }
     }

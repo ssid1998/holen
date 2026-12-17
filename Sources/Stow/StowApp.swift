@@ -222,7 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.safetyGate = safety
         let metadata = SourceMetadataStore(storageURL: support.appendingPathComponent("source-metadata.json"))
         self.metadataStore = metadata
-        self.organizer = MainActor.assumeIsolated { OrganizerModel(support: support, safety: safety, metadata: metadata, manager: manager, testRoot: testRoot) }
+        self.organizer = MainActor.assumeIsolated { OrganizerModel(support: support, safety: safety, metadata: metadata, manager: manager, testRoot: testRoot, defaults: defaults) }
         let torrentStagingRoot = support.appendingPathComponent(TorrentStagingPaths.appSupportStagingDirectoryName, isDirectory: true)
         let torrentEngine = SubprocessTorrentEngine(stagingRoot: torrentStagingRoot)
         self.torrentManager = MainActor.assumeIsolated {

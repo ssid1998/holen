@@ -2098,4 +2098,55 @@ final class BinkyWave45Tests: XCTestCase {
             pageTitle: "Acme Tax Summary 2026")
         XCTAssertEqual(titled, "Acme Tax Summary.pdf")
     }
+
+    func testNameRecommendationWalksBackToMeaningfulPathSegment() {
+        // Regression: last segment "document (3).pdf" is generic and must
+        // be skipped so the earlier /stripe-invoice/ segment is used.
+        let suggestion = NameRecommendation.suggestedFileName(
+            originalFileName: "document (3).pdf",
+            sourceURL: URL(string: "http://127.0.0.1:8080/stripe-invoice/document%20(3).pdf"),
+            pageTitle: nil)
+        XCTAssertEqual(suggestion, "Stripe Invoice.pdf")
+    }
+
+    private func planner45(for sandbox: TempSandbox, configuration: Layer1Configuration = .default) -> SweepPlanner {
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1
+        ))
+        let journal = UndoJournal(fileURL: sandbox.support.appendingPathComponent("undo.jsonl"))
+        return SweepPlanner(safetyGate: gate, mover: ExclusiveMover(journal: journal, safetyGate: gate),
+                            metadataStore: SourceMetadataStore(), configuration: configuration,
+                            policyStateURL: sandbox.support.appendingPathComponent("sort-policy.json"))
+    }
+
+    func testSortedZipInArchivesIsCollectedAndExtracted() async throws {
+        // Regression: a zip auto-sorted into Archives/ must be found by
+        // the automation candidate pass and extracted next to it.
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let planner = planner45(for: sandbox)
+        try await planner.enableNewArrivals(in: sandbox.downloads)
+        let review = try await planner.discoverCategories(in: sandbox.downloads)
+        try await planner.confirmCategories(["Images": "Images"], from: review)
+        try storedZip(entries: [("hello.txt", "hello holen")])
+            .write(to: sandbox.downloads.appendingPathComponent("payload.zip"))
+
+        let results = await planner.autoSortNewFiles(in: sandbox.downloads)
+        let moved = results.flatMap(\.moved)
+        let zipMove = moved.first { $0.destinationURL.pathExtension.lowercased() == "zip" }
+        XCTAssertNotNil(zipMove)
+        XCTAssertEqual(zipMove?.destinationURL.deletingLastPathComponent().lastPathComponent, "Archives")
+
+        let candidates = AutomationCandidates.collect(root: sandbox.downloads, movedDestinations: moved.map(\.destinationURL))
+        let candidate = candidates.first { $0.lastPathComponent == "payload.zip" }
+        XCTAssertNotNil(candidate)
+        XCTAssertTrue(
+            AutomationCandidates.collect(root: sandbox.downloads, movedDestinations: [])
+                .contains { $0.lastPathComponent == "payload.zip" },
+            "settled archives in subfolders are still collected")
+        guard let candidate else { return }
+        let extracted = try ArchiveExtractor.extractArchive(candidate, moveSourceToTrash: false)
+        XCTAssertEqual(extracted.deletingLastPathComponent().lastPathComponent, "Archives")
+        XCTAssertEqual(try String(contentsOf: extracted.appendingPathComponent("hello.txt"), encoding: .utf8), "hello holen")
+    }
 }

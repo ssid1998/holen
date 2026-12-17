@@ -17,6 +17,10 @@ public final class OrganizerModel {
     public nonisolated static let onboardingKey = "hasCompletedOnboarding"
     public nonisolated static let aiSortingKey = "aiSortingEnabled"
 
+    /// The defaults suite Settings writes to (isolated suite in test
+    /// mode, standard otherwise). Automation and aging preferences MUST
+    /// read from here, never `UserDefaults.standard` directly.
+    @ObservationIgnored public let defaults: UserDefaults
     public let planner: SweepPlanner
     public let mover: ExclusiveMover
     public let journal: UndoJournal
@@ -94,11 +98,11 @@ public final class OrganizerModel {
     public static let fileAgingEnabledKey = "fileAgingEnabled"
     public static let fileAgingRulesKey = "fileAgingRules"
 
-    static func makeConfiguration(userRules: [ClassificationRule]) -> Layer1Configuration {
+    static func makeConfiguration(userRules: [ClassificationRule], defaults: UserDefaults = .standard) -> Layer1Configuration {
         var config = Layer1Configuration.default
         config.userRules = userRules
-        config.mediaFoldersEnabled = MediaResolver.isEnabled(defaults: .standard)
-        config.smartRenameEnabled = UserDefaults.standard.bool(forKey: smartRenameKey)
+        config.mediaFoldersEnabled = MediaResolver.isEnabled(defaults: defaults)
+        config.smartRenameEnabled = defaults.bool(forKey: smartRenameKey)
         return config
     }
 
@@ -122,7 +126,7 @@ public final class OrganizerModel {
         return roots
     }
 
-    public init(support: URL, safety: SafetyGate, metadata: SourceMetadataStore, manager: DownloadManager, testRoot: URL? = nil) {
+    public init(support: URL, safety: SafetyGate, metadata: SourceMetadataStore, manager: DownloadManager, testRoot: URL? = nil, defaults: UserDefaults = .standard) {
         self.testRoot = testRoot
         self.supportDirectory = support
         let journal = UndoJournal(fileURL: support.appendingPathComponent("undo.jsonl"))
@@ -139,10 +143,11 @@ public final class OrganizerModel {
         let mover = ExclusiveMover(journal: journal, safetyGate: safety, recentStore: recent)
         let rulesURL = support.appendingPathComponent("rules.json")
         let rules = (try? Data(contentsOf: rulesURL)).flatMap { try? JSONDecoder().decode([ClassificationRule].self, from: $0) } ?? []
-        let config = Self.makeConfiguration(userRules: rules)
+        self.defaults = defaults
+        let config = Self.makeConfiguration(userRules: rules, defaults: defaults)
         self.rulesURL = rulesURL
         self.rules = rules
-        if let data = UserDefaults.standard.data(forKey: Self.fileAgingRulesKey),
+        if let data = defaults.data(forKey: Self.fileAgingRulesKey),
            let decoded = try? JSONDecoder().decode([CategoryAgingRule].self, from: data) {
             agingRules = decoded
         }
@@ -213,7 +218,7 @@ public final class OrganizerModel {
         do {
             try JSONEncoder().encode(updated).write(to: rulesURL, options: .atomic)
             rules = updated
-            let config = Self.makeConfiguration(userRules: updated)
+            let config = Self.makeConfiguration(userRules: updated, defaults: defaults)
             await planner.setConfiguration(config)
         } catch { message = "Could not save rule: \(error.localizedDescription)" }
     }
@@ -222,7 +227,7 @@ public final class OrganizerModel {
         do {
             try JSONEncoder().encode(updated).write(to: rulesURL, options: .atomic)
             rules = updated
-            let config = Self.makeConfiguration(userRules: updated)
+            let config = Self.makeConfiguration(userRules: updated, defaults: defaults)
             await planner.setConfiguration(config)
         } catch { message = "Could not save rules: \(error.localizedDescription)" }
     }
@@ -252,7 +257,7 @@ public final class OrganizerModel {
     public func saveAgingRules(_ updated: [CategoryAgingRule]) {
         agingRules = updated
         if let data = try? JSONEncoder().encode(updated) {
-            UserDefaults.standard.set(data, forKey: Self.fileAgingRulesKey)
+            defaults.set(data, forKey: Self.fileAgingRulesKey)
         }
     }
 
@@ -262,18 +267,18 @@ public final class OrganizerModel {
     public func runAutomationSweep() async {
         guard let manager = automationManager else { return }
         runFileAgingIfDue(manager: manager, force: true)
-        await runExtractInstallPass(manager: manager, movedDestinationsByRoot: [:])
+        await runExtractInstallPass(manager: manager, movedDestinations: [])
     }
 
     public func refreshPlannerConfiguration() async {
-        await planner.setConfiguration(Self.makeConfiguration(userRules: rules))
+        await planner.setConfiguration(Self.makeConfiguration(userRules: rules, defaults: defaults))
     }
 
     private func persistRules(_ updated: [ClassificationRule]) async {
         do {
             try JSONEncoder().encode(updated).write(to: rulesURL, options: .atomic)
             rules = updated
-            let config = Self.makeConfiguration(userRules: updated)
+            let config = Self.makeConfiguration(userRules: updated, defaults: defaults)
             await planner.setConfiguration(config)
         } catch { message = "Could not save rules: \(error.localizedDescription)" }
     }
@@ -351,7 +356,7 @@ public final class OrganizerModel {
     public func configureAI(enabled: Bool) async {
         // Refresh the classifier configuration too, so the Media preference
         // (Video/Audio Tier 1 homes) is picked up without a relaunch.
-        await planner.setConfiguration(Self.makeConfiguration(userRules: rules))
+        await planner.setConfiguration(Self.makeConfiguration(userRules: rules, defaults: defaults))
         await planner.setLayer2(Self.classifier(enabled: enabled), allowAutomatic: enabled)
     }
 
@@ -462,13 +467,13 @@ public final class OrganizerModel {
                 message = "Automatic sorting paused. \(failure.item.sourceURL.lastPathComponent): \(failure.errorDescription)"
                 return
             }
-            await runExtractInstallPass(manager: manager, movedDestinationsByRoot: [root: results.flatMap(\.moved).map(\.destinationURL)])
+            await runExtractInstallPass(manager: manager, movedDestinations: results.flatMap(\.moved).map(\.destinationURL))
         }
         runFileAgingIfDue(manager: manager, force: false)
     }
 
     private func runFileAgingIfDue(manager: DownloadManager, force: Bool) {
-        guard UserDefaults.standard.bool(forKey: Self.fileAgingEnabledKey), !agingRules.isEmpty else { return }
+        guard defaults.bool(forKey: Self.fileAgingEnabledKey), !agingRules.isEmpty else { return }
         if !force, let last = lastAgingSweep, Date().timeIntervalSince(last) < 86_400 { return }
         lastAgingSweep = Date()
         for root in watchedRoots(for: manager) {
@@ -482,8 +487,7 @@ public final class OrganizerModel {
     /// install newly sorted DMGs. Each file (by name+size+mtime
     /// fingerprint) is attempted at most once per five minutes, so a
     /// still-downloading or corrupt file is retried later, not hammered.
-    private func runExtractInstallPass(manager: DownloadManager, movedDestinationsByRoot: [URL: [URL]]) async {
-        let defaults = UserDefaults.standard
+    private func runExtractInstallPass(manager: DownloadManager, movedDestinations: [URL]) async {
         let extractOn = defaults.bool(forKey: Self.autoExtractArchivesKey)
         let installOn = defaults.bool(forKey: Self.autoInstallDMGsKey)
         guard extractOn || installOn else { return }
@@ -492,11 +496,8 @@ public final class OrganizerModel {
         let runningBundleIDs = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.bundleIdentifier))
         let fm = FileManager.default
         for root in watchedRoots(for: manager) {
-            var candidates: Set<URL> = Set(movedDestinationsByRoot[root] ?? [])
-            if let top = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) {
-                candidates.formUnion(top.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == false })
-            }
-            for url in candidates.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let candidates = AutomationCandidates.collect(root: root, movedDestinations: movedDestinations)
+            for url in candidates {
                 guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
                       let size = values.fileSize, let modified = values.contentModificationDate else { continue }
                 let fingerprint = "\(url.lastPathComponent)|\(size)|\(modified.timeIntervalSince1970)"
@@ -535,7 +536,6 @@ public final class OrganizerModel {
         guard !busy, !scanInProgress else { message = "A file check is running. Please retry in a moment."; return }
         guard let plan else { return }
         busy = true
-        let planRoot = plan.rootURL
         let result = await planner.apply(plan, approvedExistingFolders: approvals)
         showRestoreAction = !result.moved.isEmpty
         let pruned = await pruneJournal()
@@ -544,7 +544,7 @@ public final class OrganizerModel {
         self.plan = nil
         busy = false
         if let manager = automationManager {
-            await runExtractInstallPass(manager: manager, movedDestinationsByRoot: [planRoot: result.moved.map(\.destinationURL)])
+            await runExtractInstallPass(manager: manager, movedDestinations: result.moved.map(\.destinationURL))
         }
     }
 

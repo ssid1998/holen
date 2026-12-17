@@ -11,6 +11,38 @@ final class OrganizerModelTests: XCTestCase {
         XCTAssertEqual(OrganizerModel.classifier(enabled: true) != nil, AppleClassificationEngine.isAvailable)
     }
 
+    func testAutomationPreferencesUseInjectedDefaultsSuite() throws {
+        // Regression: Settings writes to the injected suite (isolated in
+        // test mode); the model must read automation prefs from there.
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("StowAppTests-" + UUID().uuidString)
+        let support = root.appendingPathComponent("Support", isDirectory: true)
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        try fm.createDirectory(at: downloads, withIntermediateDirectories: true)
+        let suiteName = "com.siddhanth.stow.apptests." + UUID().uuidString
+        let suite = UserDefaults(suiteName: suiteName)!
+        suite.removePersistentDomain(forName: suiteName)
+        suite.set(downloads.path, forKey: "downloadDirectory")
+        suite.set(true, forKey: OrganizerModel.autoExtractArchivesKey)
+        defer {
+            suite.removePersistentDomain(forName: suiteName)
+            try? fm.removeItem(at: root)
+        }
+        let manager = DownloadManager(supportDirectory: support, defaults: suite)
+        let safety = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0, noEvidenceCooldown: 0, stabilityInterval: 0, stabilitySamples: 1
+        ))
+        let metadata = SourceMetadataStore(storageURL: support.appendingPathComponent("source-metadata.json"))
+        let organizer = OrganizerModel(support: support, safety: safety, metadata: metadata, manager: manager, testRoot: root, defaults: suite)
+        XCTAssertTrue(organizer.defaults.bool(forKey: OrganizerModel.autoExtractArchivesKey))
+
+        let custom = [CategoryAgingRule(folder: "Installers", untouchedDays: 7, action: .trash)]
+        organizer.saveAgingRules(custom)
+        let reloaded = OrganizerModel(support: support, safety: safety, metadata: metadata, manager: manager, testRoot: root, defaults: suite)
+        XCTAssertEqual(reloaded.agingRules, custom)
+    }
+
     func testDeleteDownloadsTrashesFileAndDropsRecentLink() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("StowAppTests-" + UUID().uuidString)

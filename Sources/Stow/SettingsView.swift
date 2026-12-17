@@ -163,6 +163,8 @@ struct SettingsView: View {
             Section("Automation (optional)") {
                 Toggle("Auto-extract archives", isOn: $autoExtractEnabled)
                     .onChange(of: autoExtractEnabled) { Task { await organizer.runAutomationSweep() } }
+                Text("When on, a downloaded archive is extracted into a new folder next to it as soon as it is sorted. Path-safety checks block anything that would escape that folder.")
+                    .font(.callout).foregroundStyle(.secondary)
                 if autoExtractEnabled {
                     Toggle("Move archive to Trash after extracting", isOn: $autoExtractTrash)
                     Text("Extraction always lands in a new folder next to the archive, with path-safety checks.")
