@@ -52,7 +52,9 @@ struct OnboardingView: View {
     @State private var working = false
     @State private var error: String?
     @State private var watchDesktop = false
-    @State private var configureDock = false
+    // Dock default ON for new users (live gate passed on 33d2b09,
+    // quality QA 17 Dec 2026); turn-off in Settings still restores.
+    @State private var configureDock = true
     @State private var aiEnabled = true
     @State private var connected = false
     @State private var skipSorting = false
