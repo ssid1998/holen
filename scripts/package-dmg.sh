@@ -5,9 +5,12 @@
 # Legacy Stow.zip/Stow.dmg names are retired; build-app.sh emits Holen.zip.
 #
 # Branded drag-to-Applications layout (rooh handoff,
-# design/dmg/DMG_AND_MOVE_TO_APPS_HANDOFF.md): 660x400 Finder window with
-# the multi-res TIFF in .background/, Holen.app at {172, 146} and the
-# Applications shortcut at {488, 146}, converted to compressed UDZO.
+# design/dmg/DMG_AND_MOVE_TO_APPS_HANDOFF.md): 920x400 Finder window with
+# the multi-res TIFF in .background/, Holen.app at {302, 146} and the
+# Applications shortcut at {618, 146}, converted to compressed UDZO.
+# Width is 920 (not 660): Finder on macOS 27 enforces a 920pt minimum
+# window width on open regardless of the stored bounds, so a 660-wide
+# canvas left a white strip on the right (verified live 18 Dec).
 set -eu
 
 dir="${1:?Pass a fresh Holen build directory}"
@@ -112,9 +115,9 @@ tell application "Finder"
         set icon size of opts to 112
         set text size of opts to 13
         set background picture of opts to POSIX file "/Volumes/$name/.background/holen-dmg-bg.tiff"
-        set the bounds of container window to {200 + $bounds_inset, 140, 860 + $bounds_inset, 568}
-        set position of item "Holen.app" of container window to {172, 146}
-        set position of item "Applications" of container window to {488, 146}
+        set the bounds of container window to {200 + $bounds_inset, 140, 1120 + $bounds_inset, 568}
+        set position of item "Holen.app" of container window to {302, 146}
+        set position of item "Applications" of container window to {618, 146}
         delay 2
         close
         open
@@ -172,15 +175,15 @@ hdiutil attach -quiet -nobrowse -readonly "$image" -mountpoint "$verify_mount"
 ds_store="$verify_mount/.DS_Store"
 layout_ok=1
 grep -a -F -q 'holen-dmg-bg.tiff' "$ds_store" || layout_ok=0
-grep -a -F -q '{660, 428}' "$ds_store" || layout_ok=0
+grep -a -F -q '{920, 428}' "$ds_store" || layout_ok=0
 hdiutil detach -quiet "$verify_mount" >/dev/null 2>&1 || hdiutil detach -quiet -force "$verify_mount" >/dev/null 2>&1 || true
 rmdir "$verify_mount" 2>/dev/null || true
 if [ "$layout_ok" != 1 ]; then
-  echo "Branded DMG layout verification failed: .DS_Store does not reference holen-dmg-bg.tiff in a 660x428 window. Finder may have been busy or in a bad state; fix that and re-run packaging." >&2
+  echo "Branded DMG layout verification failed: .DS_Store does not reference holen-dmg-bg.tiff in a 920x428 window. Finder may have been busy or in a bad state; fix that and re-run packaging." >&2
   rm -f "$image"
   exit 1
 fi
-echo "Verified branded DMG layout (.DS_Store references holen-dmg-bg.tiff, 660x428 window)."
+echo "Verified branded DMG layout (.DS_Store references holen-dmg-bg.tiff, 920x428 window)."
 
 if [ "$name" = Holen ]; then
   codesign --timestamp --sign "${HOLEN_SIGN_IDENTITY:?Signing identity required}" "$image"
