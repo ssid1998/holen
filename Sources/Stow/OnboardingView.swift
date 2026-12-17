@@ -161,7 +161,11 @@ struct OnboardingView: View {
                             .keyboardShortcut(.defaultAction)
                     }.controlSize(.large).disabled(working)
                 }
-                .frame(maxWidth: 470, maxHeight: min(415, max(0, proxy.size.height - 80)))
+                // No fixed height cap: at the default window size the sort
+                // proposal (heading + intro + every census row + notes) must
+                // fit above the button bar without scrolling (QA 17 Dec:
+                // the old 415pt cap pushed Others/Add-folder below the fold).
+                .frame(maxWidth: 470, maxHeight: max(0, proxy.size.height - 80))
                 .padding(.horizontal, 34)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -433,7 +437,7 @@ struct OnboardingView: View {
     private func fileWord(_ count: Int) -> String { count == 1 ? "file" : "files" }
 
     private var proposalStep: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             if let census {
                 Text("\(census.sortableCount) of \(census.totalFoundCount) \(fileWord(census.totalFoundCount)) can be sorted. Untick any folder to keep its files in Downloads.")
                     .font(.system(size: 16)).lineSpacing(3)
@@ -903,6 +907,10 @@ private struct ArrivalArt: View {
             let w = proxy.size.width
             let h = proxy.size.height
             let end = CGPoint(x: w * (0.36 + 0.13 * CGFloat(stage)), y: h * (0.46 - 0.04 * CGFloat(stage)))
+            let planeWidth = min(96, w * 0.22)
+            // Keep the plane inside the pane at later stages (it used to
+            // clip at the seam once the window was enlarged).
+            let planeX = min(end.x + 25, w - planeWidth / 2 - 8)
             ZStack {
                 LinearGradient(colors: [Color(hex: "F9EBD5"), Color(hex: "FFB05A")], startPoint: .top, endPoint: .bottom)
                 Circle().fill(Color(hex: "FFF4CE")).frame(width: w * 0.49).position(x: w * 0.76, y: h * 0.62)
@@ -928,8 +936,8 @@ private struct ArrivalArt: View {
                 }.stroke(.black.opacity(0.52), style: StrokeStyle(lineWidth: 1.6, dash: [5, 6]))
                 Image(systemName: "paperplane.fill").resizable().scaledToFit()
                     .foregroundStyle(.white).shadow(color: .brown.opacity(0.35), radius: 5, y: 6)
-                    .frame(width: min(96, w * 0.22))
-                    .rotationEffect(.degrees(14)).position(x: end.x + 25, y: end.y - 20)
+                    .frame(width: planeWidth)
+                    .rotationEffect(.degrees(14)).position(x: planeX, y: end.y - 20)
                 HStack(spacing: 10) {
                     StowMarkShape().frame(width: 38, height: 38)
                     Text("Holen").font(Theme.wordmarkFont(size: 38))

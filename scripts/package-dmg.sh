@@ -89,6 +89,10 @@ ditto "$stage" "$mountpoint"
 chflags hidden "$mountpoint/.background"
 
 layout_script="$rw_dir/layout.applescript"
+# Absolute POSIX path for the background picture (relative colon paths are
+# unreliable), bounds set after the picture/positions, and a settle delay
+# before closing so Finder flushes .DS_Store. The final image is verified
+# below; a layout attempt that does not land in .DS_Store fails packaging.
 cat > "$layout_script" <<APPLESCRIPT
 tell application "Finder"
     tell disk "$name"
@@ -98,14 +102,15 @@ tell application "Finder"
         set toolbar visible of container window to false
         set statusbar visible of container window to false
         set sidebar width of container window to 0
-        set the bounds of container window to {200, 140, 860, 568}
         set opts to the icon view options of container window
         set arrangement of opts to not arranged
         set icon size of opts to 112
         set text size of opts to 13
-        set background picture of opts to file ".background:holen-dmg-bg.tiff"
+        set background picture of opts to POSIX file "/Volumes/$name/.background/holen-dmg-bg.tiff"
+        set the bounds of container window to {200, 140, 860, 568}
         set position of item "Holen.app" of container window to {172, 146}
         set position of item "Applications" of container window to {488, 146}
+        delay 2
         close
         open
         update without registering applications
@@ -130,6 +135,8 @@ done
   echo "Could not apply the Finder DMG layout after 6 attempts." >&2
   exit 1
 }
+# Give Finder a moment to flush .DS_Store before detaching the image.
+sleep 2
 
 attempt=0
 until [ ! -e "$mountpoint" ] || [ "$attempt" -ge 5 ]; do
@@ -146,6 +153,24 @@ mountpoint=""
 
 rm -f "$image"
 hdiutil convert -quiet "$rw_image" -format UDZO -o "$image"
+
+# Verify the branded layout actually landed in the finished image. (QA
+# 17 Dec: a contents-verified DMG once shipped with backgroundType=none
+# and a 920x466 window because nothing checked the .DS_Store.)
+verify_mount="$(mktemp -d "${TMPDIR:-/tmp}/${name}-verify.XXXXXX")"
+hdiutil attach -quiet -nobrowse -readonly "$image" -mountpoint "$verify_mount"
+ds_store="$verify_mount/.DS_Store"
+layout_ok=1
+grep -a -F -q 'holen-dmg-bg.tiff' "$ds_store" || layout_ok=0
+grep -a -F -q '{660, 428}' "$ds_store" || layout_ok=0
+hdiutil detach -quiet "$verify_mount" >/dev/null 2>&1 || hdiutil detach -quiet -force "$verify_mount" >/dev/null 2>&1 || true
+rmdir "$verify_mount" 2>/dev/null || true
+if [ "$layout_ok" != 1 ]; then
+  echo "Branded DMG layout verification failed: .DS_Store does not reference holen-dmg-bg.tiff in a 660x428 window. Finder may have been busy or in a bad state; fix that and re-run packaging." >&2
+  rm -f "$image"
+  exit 1
+fi
+echo "Verified branded DMG layout (.DS_Store references holen-dmg-bg.tiff, 660x428 window)."
 
 if [ "$name" = Holen ]; then
   codesign --timestamp --sign "${HOLEN_SIGN_IDENTITY:?Signing identity required}" "$image"
