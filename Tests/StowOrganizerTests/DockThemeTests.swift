@@ -326,6 +326,43 @@ final class DockThemeTests: XCTestCase {
         XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 0)
     }
 
+    func testHolenFolderIconIsCompleteNeedleOnAmberFolder() throws {
+        let image = try XCTUnwrap(DockStackManager.makeHolenFolderIcon())
+        XCTAssertEqual(image.size, NSSize(width: 512, height: 512))
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertEqual(cg.width, 1024)
+        XCTAssertEqual(cg.height, 1024)
+        let data = try XCTUnwrap(cg.dataProvider?.data) as Data
+        func pixel(x: Int, yFromTop: Int) -> (r: Int, g: Int, b: Int, a: Int) {
+            let offset = yFromTop * cg.bytesPerRow + x * 4
+            return (Int(data[offset]), Int(data[offset + 1]), Int(data[offset + 2]), Int(data[offset + 3]))
+        }
+        // Transparent corner outside the folder silhouette.
+        XCTAssertEqual(pixel(x: 10, yFromTop: 10).a, 0)
+        // Folder back tab (top-left, design 120,100): warm amber.
+        let back = pixel(x: 240, yFromTop: 200)
+        XCTAssertEqual(back.a, 255)
+        XCTAssertGreaterThan(back.r, 170)
+        XCTAssertTrue((80...150).contains(back.g))
+        XCTAssertLessThan(back.b, 60)
+        // Needle body (design 256,340): pure white, complete mark present.
+        let needle = pixel(x: 512, yFromTop: 680)
+        XCTAssertEqual(needle.a, 255)
+        XCTAssertGreaterThan(needle.r, 245)
+        XCTAssertGreaterThan(needle.g, 245)
+        XCTAssertGreaterThan(needle.b, 245)
+        // Tall center spike must reach design y~210 (row 420): still white there.
+        let spike = pixel(x: 512, yFromTop: 440)
+        XCTAssertGreaterThan(spike.r, 240)
+        XCTAssertGreaterThan(spike.g, 240)
+        // Front pocket below-left of the needle (design 110,380): deep amber.
+        let pocket = pixel(x: 220, yFromTop: 760)
+        XCTAssertEqual(pocket.a, 255)
+        XCTAssertTrue((140...210).contains(pocket.r))
+        XCTAssertTrue((60...125).contains(pocket.g))
+        XCTAssertLessThan(pocket.b, 50)
+    }
+
     func testEnableWritesHolenLabelAndAppliesFolderIcon() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

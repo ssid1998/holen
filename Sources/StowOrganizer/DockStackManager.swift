@@ -211,8 +211,9 @@ public actor DockStackManager {
         }
         // Custom restart handlers (tests/harness) skip the real folder
         // icon write unless a fake applier is injected; the production
-        // path stamps the Holen app icon on the Recent folder so the
-        // Dock tile wears it in front of the stack.
+        // path stamps the Holen folder icon (amber folder wearing the
+        // complete white needle) on the Recent folder so the Dock tile
+        // wears it in front of the stack.
         if let folderIconApplier {
             self.folderIconApplier = folderIconApplier
         } else if usesDefaultRestart {
@@ -280,16 +281,154 @@ public actor DockStackManager {
         return findTileIndex(in: items, matchingDirectoryPath: state.recentFolderPath) != nil
     }
 
-    /// Stamps the Holen app icon onto the Recent folder so the Dock
-    /// stack tile shows Holen's icon in front. The Recent store never
-    /// deletes untracked files, so the `Icon\r` file survives pruning.
+    /// Stamps the Holen folder icon onto the Recent folder so the Dock
+    /// stack tile shows it in front. The Recent store never deletes
+    /// untracked files, so the `Icon\r` file survives pruning.
     private static func applyHolenFolderIcon(to folder: URL) {
-        let appPath = Bundle.main.bundleURL.path.contains(".app")
-            ? Bundle.main.bundlePath
-            : "/Applications/Holen.app"
-        guard FileManager.default.fileExists(atPath: appPath) else { return }
-        let icon = NSWorkspace.shared.icon(forFile: appPath)
+        let icon: NSImage
+        if let folderIcon = makeHolenFolderIcon() {
+            icon = folderIcon
+        } else {
+            let appPath = Bundle.main.bundleURL.path.contains(".app")
+                ? Bundle.main.bundlePath
+                : "/Applications/Holen.app"
+            guard FileManager.default.fileExists(atPath: appPath) else { return }
+            icon = NSWorkspace.shared.icon(forFile: appPath)
+        }
         _ = NSWorkspace.shared.setIcon(icon, forFile: folder.path, options: [])
+    }
+
+    /// The Dock stack's folder icon: a native amber folder wearing the
+    /// complete white Needle Down Burst mark — exact Figma path (Logo
+    /// Exploration node 1:2697, unclipped: tall center spike, both side
+    /// spikes, wide wings, bottom point), scaled into the folder front.
+    /// Drawn in code at 1024px so every install stamps it without
+    /// bundling a raster asset. Design space is 512pt, top-left origin
+    /// (y down); points flip into the bitmap's bottom-left origin.
+    static func makeHolenFolderIcon() -> NSImage? {
+        let side = 1024
+        let scale = CGFloat(side) / 512
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: x * scale, y: CGFloat(side) - y * scale)
+        }
+        func npt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            // Needle local coords -> folder design coords (translate 150.6, 200; scale 1.32).
+            pt(150.6 + 1.32 * x, 200 + 1.32 * y)
+        }
+        func cgColor(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
+            CGColor(
+                red: CGFloat((hex >> 16) & 0xFF) / 255,
+                green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255,
+                alpha: alpha
+            )
+        }
+        func roundedRect(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ r: CGFloat) -> CGPath {
+            CGPath(
+                roundedRect: CGRect(x: x * scale, y: CGFloat(side) - (y + h) * scale, width: w * scale, height: h * scale),
+                cornerWidth: r * scale, cornerHeight: r * scale, transform: nil
+            )
+        }
+        guard let ctx = CGContext(
+            data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.setAllowsAntialiasing(true)
+        func gradientFill(_ path: CGPath, _ colors: [CGColor], locations: [CGFloat], from: CGPoint, to: CGPoint) {
+            ctx.saveGState()
+            ctx.addPath(path)
+            ctx.clip()
+            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors as CFArray, locations: locations) {
+                ctx.drawLinearGradient(gradient, start: from, end: to, options: [])
+            }
+            ctx.restoreGState()
+        }
+
+        // Folder back with tab (deeper amber gradient + soft drop shadow).
+        let back = CGMutablePath()
+        back.move(to: pt(44, 120))
+        back.addCurve(to: pt(87, 78), control1: pt(44, 96), control2: pt(63, 78))
+        back.addLine(to: pt(194, 78))
+        back.addCurve(to: pt(235, 99), control1: pt(211, 78), control2: pt(224, 86))
+        back.addLine(to: pt(254, 120))
+        back.addCurve(to: pt(285, 134), control1: pt(262, 129), control2: pt(273, 134))
+        back.addLine(to: pt(425, 134))
+        back.addCurve(to: pt(468, 177), control1: pt(449, 134), control2: pt(468, 153))
+        back.addLine(to: pt(468, 396))
+        back.addCurve(to: pt(421, 442), control1: pt(468, 422), control2: pt(447, 442))
+        back.addLine(to: pt(91, 442))
+        back.addCurve(to: pt(44, 396), control1: pt(65, 442), control2: pt(44, 422))
+        back.closeSubpath()
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -14 * scale), blur: 14 * scale, color: cgColor(0x000000, 0.34))
+        ctx.addPath(back)
+        ctx.setFillColor(cgColor(0x92400E))
+        ctx.fillPath()
+        ctx.restoreGState()
+        gradientFill(back, [cgColor(0xD97706), cgColor(0x92400E)], locations: [0, 1], from: pt(256, 76), to: pt(256, 220))
+
+        // Paper edge peeking above the front pocket.
+        let paper = roundedRect(64, 126, 384, 36, 12)
+        ctx.addPath(paper)
+        ctx.setFillColor(cgColor(0xFEF3C7, 0.35))
+        ctx.fillPath()
+
+        // Front pocket (rich Holen Amber gradient).
+        let front = roundedRect(44, 142, 424, 300, 34)
+        gradientFill(front, [cgColor(0xF59E0B), cgColor(0xD97706), cgColor(0xB45309)], locations: [0, 0.52, 1], from: pt(256, 138), to: pt(256, 444))
+
+        // Top specular sheen, clipped inside the front pocket.
+        let sheen = roundedRect(44, 142, 424, 44, 22)
+        ctx.saveGState()
+        ctx.addPath(front)
+        ctx.clip()
+        ctx.addPath(sheen)
+        ctx.clip()
+        if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [cgColor(0xFEF3C7, 0.55), cgColor(0xFEF3C7, 0)] as CFArray, locations: [0, 1]) {
+            ctx.drawLinearGradient(gradient, start: pt(256, 142), end: pt(256, 186), options: [])
+        }
+        ctx.restoreGState()
+
+        // Inner rim stroke.
+        ctx.addPath(roundedRect(45, 143, 422, 298, 33))
+        ctx.setStrokeColor(cgColor(0xFDE68A, 0.28))
+        ctx.setLineWidth(2 * scale)
+        ctx.strokePath()
+
+        // The complete needle: exact Figma path, white, soft brown shadow.
+        let needle = CGMutablePath()
+        needle.move(to: npt(79.8618, 0))
+        needle.addCurve(to: npt(83.4165, 8.125), control1: npt(82.147, 0), control2: npt(82.9087, 2.53907))
+        needle.addLine(to: npt(88.2407, 81.2499))
+        needle.addCurve(to: npt(95.604, 83.789), control1: npt(88.7485, 88.3593), control2: npt(92.3032, 89.6288))
+        needle.addLine(to: npt(110.077, 59.414))
+        needle.addCurve(to: npt(113.885, 61.4453), control1: npt(111.854, 56.3671), control2: npt(115.155, 58.1445))
+        needle.addLine(to: npt(104.237, 89.3749))
+        needle.addCurve(to: npt(110.331, 94.9609), control1: npt(102.459, 94.7069), control2: npt(104.998, 97.246))
+        needle.addLine(to: npt(155.526, 74.1406))
+        needle.addCurve(to: npt(158.065, 79.2187), control1: npt(159.334, 72.3632), control2: npt(161.366, 76.4257))
+        needle.addLine(to: npt(90.5259, 137.109))
+        needle.addCurve(to: npt(69.1978, 137.109), control1: npt(83.6704, 142.949), control2: npt(76.0532, 142.949))
+        needle.addLine(to: npt(1.65876, 79.2187))
+        needle.addCurve(to: npt(4.19782, 74.1406), control1: npt(-1.64201, 76.4257), control2: npt(0.389234, 72.3632))
+        needle.addLine(to: npt(49.3931, 94.9609))
+        needle.addCurve(to: npt(55.4868, 89.3749), control1: npt(54.7251, 97.246), control2: npt(57.2642, 94.7069))
+        needle.addLine(to: npt(45.8384, 61.4453))
+        needle.addCurve(to: npt(49.647, 59.414), control1: npt(44.5689, 58.1445), control2: npt(47.8697, 56.3671))
+        needle.addLine(to: npt(64.1196, 83.789))
+        needle.addCurve(to: npt(71.4829, 81.2499), control1: npt(67.4204, 89.6288), control2: npt(70.9751, 88.3593))
+        needle.addLine(to: npt(76.3071, 8.125))
+        needle.addCurve(to: npt(79.8618, 0), control1: npt(76.8149, 2.53907), control2: npt(77.5766, 0))
+        needle.closeSubpath()
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -3 * scale), blur: 4 * scale, color: cgColor(0x78350F, 0.42))
+        ctx.addPath(needle)
+        ctx.setFillColor(cgColor(0xFFFFFF))
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: 512, height: 512))
     }
 
     /// Backs up `com.apple.dock.plist` + original Downloads entry, swaps only the Downloads entry to `recentDirectory`,
@@ -302,8 +441,8 @@ public actor DockStackManager {
     /// is recovered from state (or, only when state was lost entirely,
     /// from the full backup) so disable can always restore it.
     ///
-    /// Stamps the Holen app icon onto the Recent folder so the Dock
-    /// tile shows Holen's icon in front (see `applyHolenFolderIcon`).
+    /// Stamps the Holen folder icon onto the Recent folder so the Dock
+    /// tile shows it in front (see `applyHolenFolderIcon`).
     @discardableResult
     public func enable() throws -> DockSwapMetadata {
         try FileManager.default.createDirectory(at: recentDirectory, withIntermediateDirectories: true)
