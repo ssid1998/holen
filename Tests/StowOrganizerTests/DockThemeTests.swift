@@ -508,6 +508,135 @@ final class DockThemeTests: XCTestCase {
         XCTAssertEqual(outcome, .removedAddedTile)
         XCTAssertEqual(spy.snapshot().count, 2)
     }
+
+    // MARK: - Post-restart revert race (live QA, 17 Dec 2026)
+
+    func testEnableRewritesAfterPostRestartRevertAndThenSticks() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let originalItems: [[String: Any]] = [directoryTile(downloads, "Downloads"), otherTile("Other")]
+        let spy = DockBackendSpy(items: originalItems)
+        let restarts = RestartCounter()
+        let race = RestartRaceRecorder()
+        let manager = DockStackManager(
+            backend: spy,
+            supportDirectory: root.appendingPathComponent("support", isDirectory: true),
+            downloadsDirectory: downloads,
+            recentDirectory: recent,
+            restartDock: {
+                restarts.increment()
+                if restarts.current == 1 {
+                    // Outgoing Dock writes its stale tiles back over the
+                    // fresh write as it dies (the live QA race).
+                    spy.replaceItems(originalItems)
+                }
+            },
+            bookmarkBuilder: { _ in Data([1]) },
+            dockProcessID: { race.nextPID() },
+            settleAfterRestart: { race.recordSettled($0) },
+            maxEnableRestartAttempts: 3
+        )
+
+        _ = try await manager.enable()
+        XCTAssertEqual(restarts.current, 2)
+        XCTAssertEqual(race.settled().map { $0 ?? -1 }, [1001, 1002])
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+        XCTAssertEqual(spy.snapshot().count, 2)
+        let otherData = try tileData(of: spy.snapshot()[1])
+        XCTAssertEqual(otherData["file-label"] as? String, "Other")
+
+        // Already enabled and intact: a clean no-op, no extra restart.
+        _ = try await manager.enable()
+        XCTAssertEqual(restarts.current, 2)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+        XCTAssertTrue((spy.snapshot() as NSArray).isEqual(originalItems as NSArray))
+        XCTAssertEqual(restarts.current, 3)
+    }
+
+    func testEnableRetryPreservesTilesChangedWhileDockRestarted() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let originalItems: [[String: Any]] = [directoryTile(downloads, "Downloads")]
+        let spy = DockBackendSpy(items: originalItems)
+        let addedWhileRestarting = otherTile("AddedWhileRestarting")
+        let restarts = RestartCounter()
+        let settles = RestartCounter()
+        let manager = DockStackManager(
+            backend: spy,
+            supportDirectory: root.appendingPathComponent("support", isDirectory: true),
+            downloadsDirectory: downloads,
+            recentDirectory: recent,
+            restartDock: {
+                restarts.increment()
+                if restarts.current == 1 { spy.replaceItems(originalItems) }
+            },
+            bookmarkBuilder: { _ in Data([1]) },
+            dockProcessID: { 2000 },
+            settleAfterRestart: { _ in
+                settles.increment()
+                if settles.current == 1 {
+                    spy.replaceItems(spy.snapshot() + [addedWhileRestarting])
+                }
+            },
+            maxEnableRestartAttempts: 3
+        )
+
+        _ = try await manager.enable()
+        XCTAssertEqual(restarts.current, 2)
+        XCTAssertEqual(settles.current, 2)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+        XCTAssertEqual(spy.snapshot().count, 2)
+        let addedData = try tileData(of: spy.snapshot()[1])
+        XCTAssertEqual(addedData["file-label"] as? String, "AddedWhileRestarting")
+    }
+
+    func testEnableThrowsAndRollsBackWhenEveryRestartReverts() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let originalItems: [[String: Any]] = [directoryTile(downloads, "Downloads")]
+        let spy = DockBackendSpy(items: originalItems)
+        let restarts = RestartCounter()
+        let reverting = BoolFlag(true)
+        let manager = DockStackManager(
+            backend: spy,
+            supportDirectory: root.appendingPathComponent("support", isDirectory: true),
+            downloadsDirectory: downloads,
+            recentDirectory: recent,
+            restartDock: {
+                restarts.increment()
+                if reverting.value { spy.replaceItems(originalItems) }
+            },
+            bookmarkBuilder: { _ in Data([1]) },
+            dockProcessID: { 3000 },
+            settleAfterRestart: { _ in },
+            maxEnableRestartAttempts: 3
+        )
+
+        do {
+            _ = try await manager.enable()
+            XCTFail("enable should give up after bounded post-restart reverts")
+        } catch let error as DockStackError {
+            XCTAssertEqual(error, .invalidDockPreferences)
+        }
+        XCTAssertEqual(restarts.current, 3)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 0)
+        XCTAssertTrue((spy.snapshot() as NSArray).isEqual(originalItems as NSArray))
+        let state = await manager.currentState()
+        XCTAssertNil(state)
+
+        reverting.value = false
+        _ = try await manager.enable()
+        XCTAssertEqual(restarts.current, 4)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+    }
 }
 
 private final class DockBackendSpy: DockPreferencesBackend, @unchecked Sendable {
@@ -547,6 +676,51 @@ private final class DockBackendSpy: DockPreferencesBackend, @unchecked Sendable 
         let data = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
+    }
+}
+
+private final class RestartRaceRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pidCounter = 0
+    private var settledPIDs: [Int32?] = []
+
+    func nextPID() -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        pidCounter += 1
+        return Int32(1000 + pidCounter)
+    }
+
+    func recordSettled(_ pid: Int32?) {
+        lock.lock()
+        defer { lock.unlock() }
+        settledPIDs.append(pid)
+    }
+
+    func settled() -> [Int32?] {
+        lock.lock()
+        defer { lock.unlock() }
+        return settledPIDs
+    }
+}
+
+private final class BoolFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Bool
+
+    init(_ value: Bool) { stored = value }
+
+    var value: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+        set {
+            lock.lock()
+            stored = newValue
+            lock.unlock()
+        }
     }
 }
 

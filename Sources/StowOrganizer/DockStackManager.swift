@@ -158,6 +158,10 @@ public actor DockStackManager {
     private let fullBackupURL: URL
     private let restartDockHandler: @Sendable () -> Void
     private let bookmarkBuilder: @Sendable (URL) -> Data?
+    private let dockProcessIDProvider: @Sendable () -> Int32?
+    private let settleAfterRestartHandler: @Sendable (Int32?) -> Void
+    private let maxEnableRestartAttempts: Int
+    private let adoptionGraceBeforeRestart: TimeInterval
 
     public init(
         backend: any DockPreferencesBackend = CFPreferencesDockBackend(),
@@ -165,8 +169,20 @@ public actor DockStackManager {
         downloadsDirectory: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0],
         recentDirectory: URL,
         restartDock: (@Sendable () -> Void)? = nil,
-        bookmarkBuilder: (@Sendable (URL) -> Data?)? = nil
+        bookmarkBuilder: (@Sendable (URL) -> Data?)? = nil,
+        dockProcessID: (@Sendable () -> Int32?)? = nil,
+        settleAfterRestart: (@Sendable (Int32?) -> Void)? = nil,
+        maxEnableRestartAttempts: Int = 3
     ) {
+        let usesDefaultRestart = restartDock == nil
+        let resolvedProcessIDProvider: @Sendable () -> Int32?
+        if let dockProcessID {
+            resolvedProcessIDProvider = dockProcessID
+        } else if usesDefaultRestart {
+            resolvedProcessIDProvider = { Self.defaultDockProcessID() }
+        } else {
+            resolvedProcessIDProvider = { nil }
+        }
         self.backend = backend
         self.supportDirectory = supportDirectory
         self.downloadsDirectory = downloadsDirectory
@@ -183,6 +199,53 @@ public actor DockStackManager {
         self.bookmarkBuilder = bookmarkBuilder ?? { url in
             try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         }
+        self.dockProcessIDProvider = resolvedProcessIDProvider
+        if let settleAfterRestart {
+            self.settleAfterRestartHandler = settleAfterRestart
+        } else if usesDefaultRestart {
+            self.settleAfterRestartHandler = { before in
+                Self.waitForNewDockProcess(before: before, provider: resolvedProcessIDProvider)
+            }
+        } else {
+            // Custom restart handlers (tests/harness) settle instantly;
+            // the post-restart readback in commitEnable still verifies.
+            self.settleAfterRestartHandler = { _ in }
+        }
+        self.maxEnableRestartAttempts = max(1, maxEnableRestartAttempts)
+        // Real Dock only: a brief pause between the verified write and
+        // the restart lets the running Dock adopt the new tiles into
+        // memory, so its exit-time preference write carries them
+        // instead of the stale set. Custom restart handlers skip it.
+        self.adoptionGraceBeforeRestart = usesDefaultRestart ? 0.75 : 0
+    }
+
+    /// Current Dock process ID via `pgrep -x Dock`, or nil when the Dock
+    /// is not running / cannot be identified.
+    private static func defaultDockProcessID() -> Int32? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        process.arguments = ["-x", "Dock"]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        guard (try? process.run()) != nil else { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text?.split(separator: "\n").first.flatMap { Int32($0) }
+    }
+
+    /// Waits until a *new* Dock process replaces `before` (bounded),
+    /// then a short grace period for the Dock to finish loading and
+    /// `cfprefsd` to settle before the caller reads preferences back.
+    private static func waitForNewDockProcess(before: Int32?, provider: @Sendable () -> Int32?) {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if let pid = provider(), pid != before { break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        Thread.sleep(forTimeInterval: 0.5)
     }
 
     public func currentState() -> DockSwapMetadata? {
@@ -197,7 +260,8 @@ public actor DockStackManager {
     }
 
     /// Backs up `com.apple.dock.plist` + original Downloads entry, swaps only the Downloads entry to `recentDirectory`,
-    /// preserving the user's Dock view style and Date Added sort order, and restarts the Dock once.
+    /// preserving the user's Dock view style and Date Added sort order, and restarts the Dock
+    /// (with a bounded post-restart verify/rewrite retry, see `commitEnable`).
     ///
     /// Idempotent and self-repairing: an intact swap is a no-op, a missing
     /// state file adopts the existing Recent tile instead of duplicating
@@ -471,29 +535,102 @@ public actor DockStackManager {
         return path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
     }
 
+    /// Merges the intended Recent tile into the *current* Dock items
+    /// for a retry: replaces the first Recent tile (collapsing any
+    /// duplicates), else swaps the Downloads tile in place, else
+    /// appends. Unrelated tiles in `current` are preserved exactly.
+    private func mergedEnableItems(current: [[String: Any]], desiredTile: [String: Any]) -> [[String: Any]] {
+        var result = current
+        let recentIndexes = findTileIndexes(in: result, matchingDirectoryPaths: [recentDirectory.path])
+        if let first = recentIndexes.first {
+            result[first] = desiredTile
+            for index in recentIndexes.dropFirst().reversed() {
+                result.remove(at: index)
+            }
+            return result
+        }
+        if let downloadsIndex = findTileIndex(in: result, matchingDirectoryPath: downloadsDirectory.path) {
+            result[downloadsIndex] = desiredTile
+        } else {
+            result.append(desiredTile)
+        }
+        return result
+    }
+
     /// Writes the new Dock value and state as one commit: state is saved
     /// first (so a crash cannot leave a tile with no restore info), the
     /// write is verified by reading back exactly one Recent tile, and
-    /// any failure rolls both the preferences and the state file back
-    /// before rethrowing. The Dock restarts only after a verified write.
+    /// the Dock restarts only after a verified write.
+    ///
+    /// Live QA (17 Dec 2026) caught a restart race: the outgoing Dock
+    /// process writes its stale in-memory `persistent-others` back over
+    /// the fresh write as it dies, so the pre-restart readback alone
+    /// does not prove the tile stuck. After each restart this therefore
+    /// settles (waits for the new Dock PID), reads back again, and if
+    /// the tile was reverted, rewrites it merged into the current items
+    /// and restarts once more, bounded by `maxEnableRestartAttempts`.
+    /// A write/readback failure before any restart rolls preferences
+    /// and state back immediately; exhausting the retries does the
+    /// same and throws.
     private func commitEnable(newItems: [[String: Any]], state: DockSwapMetadata, priorState: DockSwapMetadata?, originalItems: [[String: Any]]) throws {
+        guard let desiredIndex = findTileIndex(in: newItems, matchingDirectoryPath: recentDirectory.path) else {
+            throw DockStackError.invalidDockPreferences
+        }
+        let desiredTile = newItems[desiredIndex]
         try saveState(state)
-        do {
-            try backend.writePersistentOthers(newItems)
-            let readback = try backend.readPersistentOthers()
-            guard findTileIndexes(in: readback, matchingDirectoryPaths: [recentDirectory.path]).count == 1 else {
-                throw DockStackError.invalidDockPreferences
-            }
-        } catch {
+
+        func rollback() {
             try? backend.writePersistentOthers(originalItems)
             if let priorState {
                 try? saveState(priorState)
             } else {
                 try? removeState()
             }
-            throw error
         }
-        restartDockHandler()
+
+        var itemsToWrite = newItems
+        var attempt = 0
+        while attempt < maxEnableRestartAttempts {
+            attempt += 1
+            do {
+                try backend.writePersistentOthers(itemsToWrite)
+                let readback = try backend.readPersistentOthers()
+                guard findTileIndexes(in: readback, matchingDirectoryPaths: [recentDirectory.path]).count == 1 else {
+                    throw DockStackError.invalidDockPreferences
+                }
+            } catch {
+                rollback()
+                throw error
+            }
+
+            if adoptionGraceBeforeRestart > 0 {
+                Thread.sleep(forTimeInterval: adoptionGraceBeforeRestart)
+            }
+            let pidBeforeRestart = dockProcessIDProvider()
+            restartDockHandler()
+            settleAfterRestartHandler(pidBeforeRestart)
+
+            let postRestart: [[String: Any]]
+            do {
+                postRestart = try backend.readPersistentOthers()
+            } catch {
+                if attempt >= maxEnableRestartAttempts {
+                    rollback()
+                    throw error
+                }
+                itemsToWrite = newItems
+                continue
+            }
+            if findTileIndexes(in: postRestart, matchingDirectoryPaths: [recentDirectory.path]).count == 1 {
+                return
+            }
+            // The outgoing Dock overwrote the write with its stale
+            // tiles. Rewrite merged into what the Dock holds now and
+            // restart again, while attempts remain.
+            itemsToWrite = mergedEnableItems(current: postRestart, desiredTile: desiredTile)
+        }
+        rollback()
+        throw DockStackError.invalidDockPreferences
     }
 
     /// The Downloads tile to restore on disable. A tile currently in
