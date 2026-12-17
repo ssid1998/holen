@@ -93,8 +93,13 @@ layout_script="$rw_dir/layout.applescript"
 # unreliable), bounds set after the picture/positions, and a settle delay
 # before closing so Finder flushes .DS_Store. The final image is verified
 # below; a layout attempt that does not land in .DS_Store fails packaging.
+# The window origin varies per run: Finder only writes the bwsp bounds
+# record when the bounds actually change, and it remembers the last
+# bounds for /Volumes/$name across runs (verified live 17 Dec).
+bounds_inset=$(( $$ % 17 ))
 cat > "$layout_script" <<APPLESCRIPT
 tell application "Finder"
+    activate
     tell disk "$name"
         open
         delay 1
@@ -107,7 +112,7 @@ tell application "Finder"
         set icon size of opts to 112
         set text size of opts to 13
         set background picture of opts to POSIX file "/Volumes/$name/.background/holen-dmg-bg.tiff"
-        set the bounds of container window to {200, 140, 860, 568}
+        set the bounds of container window to {200 + $bounds_inset, 140, 860 + $bounds_inset, 568}
         set position of item "Holen.app" of container window to {172, 146}
         set position of item "Applications" of container window to {488, 146}
         delay 2
@@ -125,6 +130,11 @@ APPLESCRIPT
 finder_ok=0
 for attempt in 1 2 3 4 5 6; do
   if osascript "$layout_script"; then
+    # Finder occasionally drops either the background picture or the
+    # bwsp bounds record on a single pass (verified live 17 Dec);
+    # a second pass lands whichever the first missed, and records
+    # already written persist in the volume's .DS_Store.
+    osascript "$layout_script" || true
     finder_ok=1
     break
   fi
