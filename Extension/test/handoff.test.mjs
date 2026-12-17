@@ -1238,6 +1238,22 @@ test('Context menu image click downloads the image URL (srcUrl wins over linkUrl
   assert.equal(linkReq.body.fileName, 'report.pdf');
 });
 
+test('video overlay button is the Holen tile that auto-hides', () => {
+  // Icon: inline Holen tile (amber squircle + white needle), no old arrow glyph.
+  assert.match(contentSource, /class="tile-icon"/);
+  assert.match(contentSource, /url\(#holenTileGradient\)/);
+  assert.match(contentSource, /translate\(150\.6 200\) scale\(1\.32\)/);
+  assert.equal(contentSource.includes('const arrow'), false);
+  // Label collapses to icon-only and expands on hover/focus/menu-open.
+  assert.match(contentSource, /<span class="label">Download<\/span>/);
+  assert.match(contentSource, /\.action:hover \.label/);
+  assert.match(contentSource, /\.action\.expanded \.label/);
+  // Auto-hide: dim idle state after the pointer leaves, gone after the timeout.
+  assert.match(contentSource, /\.action\.idle \{ opacity:\.32/);
+  assert.match(contentSource, /classList\.add\('idle'\)/);
+  assert.match(contentSource, /setTimeout\(\(\) => \{ idleTimer = null; actionBtn\.classList\.remove\('idle'\); \}, 7000\)/);
+});
+
 if (process.env.STOW_TEST_PORT) {
   test('Pair and capture via the live Swift server', async () => {
     const port = Number(process.env.STOW_TEST_PORT);
