@@ -6,6 +6,13 @@ public struct RecentHardlinkEntry: Codable, Equatable, Sendable {
     public let linkPath: String
     public let fingerprint: FileFingerprint
     public let addedAt: Date
+
+    public init(originalPath: String, linkPath: String, fingerprint: FileFingerprint, addedAt: Date) {
+        self.originalPath = originalPath
+        self.linkPath = linkPath
+        self.fingerprint = fingerprint
+        self.addedAt = addedAt
+    }
 }
 
 public enum RecentStoreError: LocalizedError, Equatable {

@@ -94,7 +94,7 @@ struct SettingsView: View {
                 #if STOW_BETA
                 Text("Drag sorted files from Recent Downloads in the menu bar. Your Dock stays unchanged.").font(.callout)
                 #else
-                Toggle("Show Recent Downloads in the Dock", isOn: Binding(get: { dockEnabled }, set: { enabled in
+                Toggle("Show Holen in the Dock", isOn: Binding(get: { dockEnabled }, set: { enabled in
                     dockBusy = true
                     dockTurningOn = enabled
                     dockMessage = ""
@@ -110,7 +110,7 @@ struct SettingsView: View {
                         dockBusy = false
                     }
                 })).disabled(dockBusy || organizer.isIsolated)
-                Text("Newest downloads and sorted files, even after they leave Downloads. Replaces the Downloads stack; the Dock restarts briefly.")
+                Text("Your newest downloads in the Dock, even after they leave Downloads. Replaces the Downloads stack there; the Dock restarts briefly.")
                     .font(.callout).foregroundStyle(.secondary)
                 if dockBusy {
                     Text(dockTurningOn ? "Updating the Dock…" : "Putting your Downloads stack back…")
@@ -118,7 +118,7 @@ struct SettingsView: View {
                 } else if !dockMessage.isEmpty {
                     Text(dockMessage).font(.callout).foregroundStyle(.secondary)
                 } else if dockEnabled && dockCount > 0 {
-                    Text("\(dockCount) \(dockCount == 1 ? "file" : "files") in Recent Downloads. New downloads appear here automatically.")
+                    Text("\(dockCount) \(dockCount == 1 ? "file" : "files") in Holen. New downloads appear here automatically.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 #endif

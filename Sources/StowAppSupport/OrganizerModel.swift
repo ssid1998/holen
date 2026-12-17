@@ -127,19 +127,76 @@ public final class OrganizerModel {
         return roots
     }
 
+    /// The Recent folder lives at `Support/Holen`. Older builds used
+    /// `Support/Recent Downloads`; migrate by moving the contents into
+    /// a brand-new folder (not a rename): the Dock/IconServices icon
+    /// cache is keyed to the folder's identity, so a renamed folder
+    /// would keep showing the generic icon instead of Holen's. The
+    /// Dock tile rewrite to the new path happens through the normal
+    /// DockStackManager adoption path on the next enable. Same-volume
+    /// moves preserve the APFS hardlinks inside.
+    static func migratedRecentDirectory(support: URL) -> URL {
+        let fm = FileManager.default
+        let newDirectory = support.appendingPathComponent("Holen", isDirectory: true)
+        let oldDirectory = support.appendingPathComponent("Recent Downloads", isDirectory: true)
+        guard fm.fileExists(atPath: oldDirectory.path), !fm.fileExists(atPath: newDirectory.path) else {
+            return newDirectory
+        }
+        var movedNames: [String] = []
+        do {
+            try fm.createDirectory(at: newDirectory, withIntermediateDirectories: true)
+            let entries = try fm.contentsOfDirectory(at: oldDirectory, includingPropertiesForKeys: nil)
+            for entry in entries where entry.lastPathComponent != ".DS_Store" {
+                try fm.moveItem(at: entry, to: newDirectory.appendingPathComponent(entry.lastPathComponent))
+                movedNames.append(entry.lastPathComponent)
+            }
+            // Point the saved index at the new folder paths.
+            let indexURL = support.appendingPathComponent("recent-index.json")
+            if let data = try? Data(contentsOf: indexURL) {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                if var stored = try? decoder.decode([RecentHardlinkEntry].self, from: data) {
+                    let oldPrefix = oldDirectory.path + "/"
+                    stored = stored.map { entry in
+                        guard entry.linkPath.hasPrefix(oldPrefix) else { return entry }
+                        return RecentHardlinkEntry(
+                            originalPath: entry.originalPath,
+                            linkPath: newDirectory.path + "/" + String(entry.linkPath.dropFirst(oldPrefix.count)),
+                            fingerprint: entry.fingerprint,
+                            addedAt: entry.addedAt
+                        )
+                    }
+                    let encoder = JSONEncoder()
+                    encoder.dateEncodingStrategy = .iso8601
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    try? encoder.encode(stored).write(to: indexURL, options: .atomic)
+                }
+            }
+            return newDirectory
+        } catch {
+            // Roll back best-effort so a later launch retries cleanly.
+            for name in movedNames {
+                try? fm.moveItem(at: newDirectory.appendingPathComponent(name), to: oldDirectory.appendingPathComponent(name))
+            }
+            if movedNames.isEmpty { try? fm.removeItem(at: newDirectory) }
+            return oldDirectory
+        }
+    }
+
     public init(support: URL, safety: SafetyGate, metadata: SourceMetadataStore, manager: DownloadManager, testRoot: URL? = nil, defaults: UserDefaults = .standard) {
         self.testRoot = testRoot
         self.supportDirectory = support
         let journal = UndoJournal(fileURL: support.appendingPathComponent("undo.jsonl"))
+        let recentDirectory = Self.migratedRecentDirectory(support: support)
         let recent: RecentDownloadsHardlinkStore
         if let testRoot {
             let trash = testRoot.appendingPathComponent("TestTrash", isDirectory: true)
-            recent = RecentDownloadsHardlinkStore(recentDirectory: support.appendingPathComponent("Recent Downloads"), indexFileURL: support.appendingPathComponent("recent-index.json"), retireItem: { url in
+            recent = RecentDownloadsHardlinkStore(recentDirectory: recentDirectory, indexFileURL: support.appendingPathComponent("recent-index.json"), retireItem: { url in
                 try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
                 try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent))
             })
         } else {
-            recent = RecentDownloadsHardlinkStore(recentDirectory: support.appendingPathComponent("Recent Downloads"), indexFileURL: support.appendingPathComponent("recent-index.json"))
+            recent = RecentDownloadsHardlinkStore(recentDirectory: recentDirectory, indexFileURL: support.appendingPathComponent("recent-index.json"))
         }
         let mover = ExclusiveMover(journal: journal, safetyGate: safety, recentStore: recent)
         let rulesURL = support.appendingPathComponent("rules.json")
@@ -154,9 +211,9 @@ public final class OrganizerModel {
         }
         let dock: DockStackManager
         if let testRoot {
-            dock = DockStackManager(backend: PlistFileDockBackend(plistURL: testRoot.appendingPathComponent("test-dock.plist")), supportDirectory: support, downloadsDirectory: testRoot.appendingPathComponent("Downloads"), recentDirectory: support.appendingPathComponent("Recent Downloads"), restartDock: {})
+            dock = DockStackManager(backend: PlistFileDockBackend(plistURL: testRoot.appendingPathComponent("test-dock.plist")), supportDirectory: support, downloadsDirectory: testRoot.appendingPathComponent("Downloads"), recentDirectory: recentDirectory, restartDock: {})
         } else {
-            dock = DockStackManager(supportDirectory: support, recentDirectory: support.appendingPathComponent("Recent Downloads"))
+            dock = DockStackManager(supportDirectory: support, recentDirectory: recentDirectory)
         }
         self.dock = dock
         self.journal = journal

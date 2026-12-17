@@ -1,3 +1,4 @@
+import AppKit
 import CoreFoundation
 import Foundation
 
@@ -21,7 +22,7 @@ public enum DockStackError: LocalizedError, Equatable {
         case .bookmarkCreationFailed(let path):
             "Unable to create Dock bookmark for \(path)."
         case .recentTileAlreadyExists:
-            "Recent Downloads is already in your Dock."
+            "Holen is already in your Dock."
         }
     }
 }
@@ -148,6 +149,13 @@ public enum DockDisableOutcome: Equatable, Sendable {
 /// and selectively restoring only that single entry on disable (AD-22 / §6A.3).
 public actor DockStackManager {
     public static let enabledKey = "showRecentDownloadsInDock"
+    /// Display name of Holen's Dock stack tile. The folder on disk keeps
+    /// its internal name; only the Dock label (and folder icon) changed
+    /// when the tile was renamed from "Recent Downloads" to "Holen".
+    public static let tileLabel = "Holen"
+    /// `displayas` value that renders the folder icon in front of the
+    /// Dock tile (Folder display) instead of the newest file (Stack).
+    public static let folderDisplayValue = 1
 
     public let backend: any DockPreferencesBackend
     public let supportDirectory: URL
@@ -157,6 +165,7 @@ public actor DockStackManager {
     private let stateURL: URL
     private let fullBackupURL: URL
     private let restartDockHandler: @Sendable () -> Void
+    private let folderIconApplier: @Sendable (URL) -> Void
     private let bookmarkBuilder: @Sendable (URL) -> Data?
     private let dockProcessIDProvider: @Sendable () -> Int32?
     private let settleAfterRestartHandler: @Sendable (Int32?) -> Void
@@ -169,6 +178,7 @@ public actor DockStackManager {
         downloadsDirectory: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0],
         recentDirectory: URL,
         restartDock: (@Sendable () -> Void)? = nil,
+        folderIconApplier: (@Sendable (URL) -> Void)? = nil,
         bookmarkBuilder: (@Sendable (URL) -> Data?)? = nil,
         dockProcessID: (@Sendable () -> Int32?)? = nil,
         settleAfterRestart: (@Sendable (Int32?) -> Void)? = nil,
@@ -198,6 +208,17 @@ public actor DockStackManager {
         }
         self.bookmarkBuilder = bookmarkBuilder ?? { url in
             try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        }
+        // Custom restart handlers (tests/harness) skip the real folder
+        // icon write unless a fake applier is injected; the production
+        // path stamps the Holen app icon on the Recent folder so the
+        // Dock tile wears it in front of the stack.
+        if let folderIconApplier {
+            self.folderIconApplier = folderIconApplier
+        } else if usesDefaultRestart {
+            self.folderIconApplier = { folder in Self.applyHolenFolderIcon(to: folder) }
+        } else {
+            self.folderIconApplier = { _ in }
         }
         self.dockProcessIDProvider = resolvedProcessIDProvider
         if let settleAfterRestart {
@@ -259,6 +280,18 @@ public actor DockStackManager {
         return findTileIndex(in: items, matchingDirectoryPath: state.recentFolderPath) != nil
     }
 
+    /// Stamps the Holen app icon onto the Recent folder so the Dock
+    /// stack tile shows Holen's icon in front. The Recent store never
+    /// deletes untracked files, so the `Icon\r` file survives pruning.
+    private static func applyHolenFolderIcon(to folder: URL) {
+        let appPath = Bundle.main.bundleURL.path.contains(".app")
+            ? Bundle.main.bundlePath
+            : "/Applications/Holen.app"
+        guard FileManager.default.fileExists(atPath: appPath) else { return }
+        let icon = NSWorkspace.shared.icon(forFile: appPath)
+        _ = NSWorkspace.shared.setIcon(icon, forFile: folder.path, options: [])
+    }
+
     /// Backs up `com.apple.dock.plist` + original Downloads entry, swaps only the Downloads entry to `recentDirectory`,
     /// preserving the user's Dock view style and Date Added sort order, and restarts the Dock
     /// (with a bounded post-restart verify/rewrite retry, see `commitEnable`).
@@ -268,9 +301,13 @@ public actor DockStackManager {
     /// it, duplicates collapse to one, and the original Downloads entry
     /// is recovered from state (or, only when state was lost entirely,
     /// from the full backup) so disable can always restore it.
+    ///
+    /// Stamps the Holen app icon onto the Recent folder so the Dock
+    /// tile shows Holen's icon in front (see `applyHolenFolderIcon`).
     @discardableResult
     public func enable() throws -> DockSwapMetadata {
         try FileManager.default.createDirectory(at: recentDirectory, withIntermediateDirectories: true)
+        folderIconApplier(recentDirectory)
         try FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
 
         let priorState = loadState()
@@ -311,7 +348,14 @@ public actor DockStackManager {
             let priorPath = priorState?.recentFolderPath ?? recentDirectory.path
             let pathIsCurrent = canonicalDirPath(URL(fileURLWithPath: priorPath)) == canonicalDirPath(recentDirectory)
             let arrangement = (existingTile["tile-data"] as? [String: Any])?["arrangement"] as? Int
+            // A tile written by an older build may still say "Recent
+            // Downloads" or use Stack display: rewrite Holen's own
+            // active swap to the "Holen" label in Folder display. An
+            // adopted tile with no state is the user's own and is kept.
+            let existingLabel = (existingTile["tile-data"] as? [String: Any])?["file-label"] as? String
+            let existingDisplay = (existingTile["tile-data"] as? [String: Any])?["displayas"] as? Int
             let needsRewrite = recentIndexes.count > 1 || !pathIsCurrent || (priorState == nil && arrangement != 2)
+                || (priorState?.isActive == true && (existingLabel != Self.tileLabel || existingDisplay != Self.folderDisplayValue))
 
             if !needsRewrite {
                 if priorState?.isActive == true, downloadsIndex == nil {
@@ -524,13 +568,16 @@ public actor DockStackManager {
         ]
         guard let bookmark = bookmarkBuilder(recentURL) else { throw DockStackError.bookmarkCreationFailed(recentURL.path) }
         tileData["book"] = bookmark
-        tileData["file-label"] = "Recent Downloads"
-        // Date Added (2) is the feature's promise, so it is set outright;
-        // display/show preferences are preserved from the original tile.
+        tileData["file-label"] = Self.tileLabel
+        // Date Added (2) is the feature's promise, so it is set outright.
+        // Display is forced to Folder: in Stack mode the Dock puts the
+        // newest file's icon in front of the tile (a random ZIP or PDF),
+        // but Holen's own folder icon must stay in front instead.
+        // Verified live on macOS 26 (17 Dec 2026): displayas 1 renders
+        // the folder icon in front; 0 is Stack (newest file in front).
+        // The show-as popup style is preserved from the original tile.
         tileData["arrangement"] = 2
-        if tileData["displayas"] == nil {
-            tileData["displayas"] = 1 // Stack
-        }
+        tileData["displayas"] = 1 // Folder: Holen icon always in front
         if tileData["showas"] == nil {
             tileData["showas"] = 1 // Fan
         }

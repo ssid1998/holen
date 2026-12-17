@@ -132,13 +132,14 @@ final class DockThemeTests: XCTestCase {
         }.count
     }
 
-    private func makeManager(backend: any DockPreferencesBackend, root: URL, downloads: URL, recent: URL, restarts: RestartCounter) -> DockStackManager {
+    private func makeManager(backend: any DockPreferencesBackend, root: URL, downloads: URL, recent: URL, restarts: RestartCounter, folderIconApplier: (@Sendable (URL) -> Void)? = nil) -> DockStackManager {
         DockStackManager(
             backend: backend,
             supportDirectory: root.appendingPathComponent("support", isDirectory: true),
             downloadsDirectory: downloads,
             recentDirectory: recent,
             restartDock: { restarts.increment() },
+            folderIconApplier: folderIconApplier,
             bookmarkBuilder: { _ in Data([1]) }
         )
     }
@@ -220,7 +221,7 @@ final class DockThemeTests: XCTestCase {
         XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 0)
     }
 
-    func testEnableForcesDateAddedArrangementPreservingDisplayAndShow() async throws {
+    func testEnableForcesDateAddedArrangementAndFolderDisplayPreservingShow() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
@@ -231,7 +232,8 @@ final class DockThemeTests: XCTestCase {
         _ = try await manager.enable()
         let data = try tileData(of: XCTUnwrap(spy.snapshot().first))
         XCTAssertEqual(data["arrangement"] as? Int, 2)
-        XCTAssertEqual(data["displayas"] as? Int, 0)
+        // Folder display forced (was Stack=0): Holen icon stays in front.
+        XCTAssertEqual(data["displayas"] as? Int, DockStackManager.folderDisplayValue)
         XCTAssertEqual(data["showas"] as? Int, 0)
     }
 
@@ -322,6 +324,92 @@ final class DockThemeTests: XCTestCase {
         XCTAssertEqual(outcome, .removedAddedTile)
         XCTAssertEqual(spy.snapshot().count, 1)
         XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 0)
+    }
+
+    func testEnableWritesHolenLabelAndAppliesFolderIcon() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads")])
+        let restarts = RestartCounter()
+        let icons = URLRecorder()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts, folderIconApplier: { icons.record($0) })
+
+        _ = try await manager.enable()
+        let data = try tileData(of: XCTUnwrap(spy.snapshot().first))
+        XCTAssertEqual(data["file-label"] as? String, DockStackManager.tileLabel)
+        // Folder display: the Holen folder icon stays in front of the
+        // tile instead of the newest file's icon (source tile was a
+        // Stack, displayas 0, by default).
+        XCTAssertEqual(data["displayas"] as? Int, DockStackManager.folderDisplayValue)
+        XCTAssertEqual(icons.recorded.map(\.path), [recent.path])
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+    }
+
+    func testEnableMigratesLegacyRecentDownloadsLabelOnActiveSwap() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let original = directoryTile(downloads, "Downloads")
+        let spy = DockBackendSpy(items: [original])
+        let restarts = RestartCounter()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
+
+        _ = try await manager.enable()
+        XCTAssertEqual(restarts.current, 1)
+
+        // Simulate a tile + state written by an older build, when the
+        // swapped in tile was still named "Recent Downloads".
+        var legacyItems = spy.snapshot()
+        var legacyData = try tileData(of: legacyItems[0])
+        legacyData["file-label"] = "Recent Downloads"
+        legacyItems[0]["tile-data"] = legacyData
+        spy.replaceItems(legacyItems)
+        let stateURL = root.appendingPathComponent("support", isDirectory: true).appendingPathComponent("dock-swap-state.json")
+        let currentState = await manager.currentState()
+        var state = try XCTUnwrap(currentState)
+        var swappedTile = try XCTUnwrap(try PropertyListSerialization.propertyList(from: XCTUnwrap(state.swappedEntryPlistData), format: nil) as? [String: Any])
+        var swappedData = try tileData(of: swappedTile)
+        swappedData["file-label"] = "Recent Downloads"
+        swappedTile["tile-data"] = swappedData
+        state.swappedEntryPlistData = try PropertyListSerialization.data(fromPropertyList: swappedTile, format: .binary, options: 0)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(state).write(to: stateURL, options: .atomic)
+
+        _ = try await manager.enable()
+        XCTAssertEqual(restarts.current, 2) // exactly one migration restart
+        let migrated = try tileData(of: XCTUnwrap(spy.snapshot().first))
+        XCTAssertEqual(migrated["file-label"] as? String, DockStackManager.tileLabel)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+        XCTAssertTrue(NSDictionary(dictionary: try XCTUnwrap(spy.snapshot().first)) == NSDictionary(dictionary: original))
+    }
+
+    func testEnableAdoptsLegacyNamedTileWithoutRenamingWhenStateLost() async throws {
+        // A "Recent Downloads" stack with no Holen state is the user's
+        // own tile: adoption must not rename it.
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(recent, "Recent Downloads")])
+        let restarts = RestartCounter()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
+
+        _ = try await manager.enable()
+        XCTAssertEqual(restarts.current, 0)
+        let adopted = try tileData(of: XCTUnwrap(spy.snapshot().first))
+        XCTAssertEqual(adopted["file-label"] as? String, "Recent Downloads")
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .removedAddedTile)
+        XCTAssertTrue(spy.snapshot().isEmpty)
     }
 
     func testEnableThrowsWhenRecentAndDownloadsBothExistWithoutState() async throws {
@@ -839,6 +927,23 @@ private final class BoolFlag: @unchecked Sendable {
             stored = newValue
             lock.unlock()
         }
+    }
+}
+
+private final class URLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL] = []
+
+    func record(_ url: URL) {
+        lock.lock()
+        urls.append(url)
+        lock.unlock()
+    }
+
+    var recorded: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return urls
     }
 }
 

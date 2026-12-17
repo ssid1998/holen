@@ -6,6 +6,57 @@ import XCTest
 
 @MainActor
 final class OrganizerModelTests: XCTestCase {
+    func testRecentDirectoryMigrationMovesContentsIntoFreshHolenFolder() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("StowAppTests-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let support = root.appendingPathComponent("Support", isDirectory: true)
+        let old = support.appendingPathComponent("Recent Downloads", isDirectory: true)
+        try fm.createDirectory(at: old, withIntermediateDirectories: true)
+        for name in ["a.zip", "b.pdf", "Icon\r", ".DS_Store"] {
+            try Data(name.utf8).write(to: old.appendingPathComponent(name))
+        }
+        let unrelated = RecentHardlinkEntry(
+            originalPath: "/elsewhere/x.zip",
+            linkPath: "/elsewhere/Recent Downloads/x.zip",
+            fingerprint: FileFingerprint(volumeID: 1, inode: 9, size: 3, mtimeNanoseconds: 4),
+            addedAt: Date(timeIntervalSince1970: 1_700_000_002)
+        )
+        let entries = [
+            RecentHardlinkEntry(
+                originalPath: "/Downloads/a.zip",
+                linkPath: old.appendingPathComponent("a.zip").path,
+                fingerprint: FileFingerprint(volumeID: 1, inode: 2, size: 3, mtimeNanoseconds: 4),
+                addedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            ),
+            unrelated,
+        ]
+        let indexURL = support.appendingPathComponent("recent-index.json")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(entries).write(to: indexURL, options: .atomic)
+
+        let result = OrganizerModel.migratedRecentDirectory(support: support)
+        XCTAssertEqual(result.lastPathComponent, "Holen")
+        let moved = try fm.contentsOfDirectory(at: result, includingPropertiesForKeys: nil).map(\.lastPathComponent).sorted()
+        XCTAssertEqual(moved, ["Icon\r", "a.zip", "b.pdf"])
+        XCTAssertFalse(fm.fileExists(atPath: old.appendingPathComponent("a.zip").path))
+        XCTAssertTrue(fm.fileExists(atPath: old.appendingPathComponent(".DS_Store").path))
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let patched = try decoder.decode([RecentHardlinkEntry].self, from: Data(contentsOf: indexURL))
+        XCTAssertEqual(patched[0].linkPath, result.appendingPathComponent("a.zip").path)
+        XCTAssertEqual(patched[1].linkPath, unrelated.linkPath)
+
+        // Idempotent: a second pass leaves the new folder untouched.
+        let second = OrganizerModel.migratedRecentDirectory(support: support)
+        XCTAssertEqual(second, result)
+        let stillMoved = try fm.contentsOfDirectory(at: result, includingPropertiesForKeys: nil).map(\.lastPathComponent).sorted()
+        XCTAssertEqual(stillMoved, moved)
+    }
+
     func testSortingChoiceUsesOnlyAvailableAppleModel() {
         XCTAssertNil(OrganizerModel.classifier(enabled: false))
         XCTAssertEqual(OrganizerModel.classifier(enabled: true) != nil, AppleClassificationEngine.isAvailable)

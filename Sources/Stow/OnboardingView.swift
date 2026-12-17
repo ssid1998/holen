@@ -611,9 +611,14 @@ struct OnboardingView: View {
             Text("Two optional extras. Change them later in Settings.")
                 .font(.system(size: 16)).lineSpacing(3)
             if organizer.canOfferDockSetup {
-                Toggle("Show Recent Downloads in the Dock", isOn: $configureDock)
-                Text("Newest downloads and sorted files, even after they leave Downloads. Replaces the Downloads stack; the Dock restarts briefly.")
-                    .font(.callout).foregroundStyle(.secondary)
+                Toggle("Show Holen in the Dock", isOn: $configureDock)
+                if configureDock {
+                    dockGuideCard
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
+                } else {
+                    Text("Your newest downloads in the Dock, even after they leave Downloads. Replaces the Downloads stack there; the Dock restarts briefly.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 Divider()
             }
             Text("Torrent files and magnet links")
@@ -651,6 +656,52 @@ struct OnboardingView: View {
         }
         .onAppear { refreshTorrentDefaults() }
         .task { await torrentManager.refreshHelperAvailability() }
+    }
+
+    /// Presentify-style visual guide for the Dock swap: the Downloads
+    /// stack becomes the Holen tile (Holen icon in front). Shown only
+    /// while the Dock option is on.
+    private var dockGuideCard: some View {
+        HStack(alignment: .center, spacing: 16) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(spacing: 4) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.22))
+                        Image(systemName: "tray.and.arrow.down.fill")
+                            .font(.system(size: 17))
+                            .foregroundStyle(.secondary)
+                    }.frame(width: 40, height: 40)
+                    Text("Downloads").font(.caption2).foregroundStyle(.secondary)
+                }
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 13)
+                VStack(spacing: 4) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(LinearGradient(colors: [Color(hex: "F59E0B"), Color(hex: "E07B00")], startPoint: .top, endPoint: .bottom))
+                        StowMarkShape().fill(.white).frame(width: 20, height: 20)
+                    }
+                    .frame(width: 40, height: 40)
+                    .overlay { RoundedRectangle(cornerRadius: 10).stroke(Color(hex: "F59E0B"), lineWidth: 2) }
+                    .shadow(color: Color(hex: "F59E0B").opacity(0.45), radius: 6, y: 2)
+                    Text("Holen").font(.caption2.weight(.semibold))
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Your downloads live here now.").font(.system(size: 15, weight: .semibold))
+                Text("Click Holen in the Dock to see your newest downloads, sorted and ready.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .background { RoundedRectangle(cornerRadius: 14).fill(Color.primary.opacity(0.055)) }
+        .overlay { RoundedRectangle(cornerRadius: 14).stroke(Color.primary.opacity(0.12), lineWidth: 1) }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Holen replaces the Downloads stack in your Dock. Click Holen in the Dock to see your newest downloads.")
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: configureDock)
     }
 
     private func refreshTorrentDefaults() {
