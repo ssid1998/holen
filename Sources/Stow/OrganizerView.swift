@@ -307,6 +307,44 @@ struct OrganizerHistoryView: View {
     @Environment(OrganizerModel.self) private var organizer
     @Environment(DownloadManager.self) private var manager
     @State private var resolving: RecoveryIssue?
+    private var historyGroups: [(batchID: UUID, entries: [UndoJournalEntry])] {
+        var order: [UUID] = []
+        var grouped: [UUID: [UndoJournalEntry]] = [:]
+        for entry in organizer.history {
+            if grouped[entry.batchID] == nil { order.append(entry.batchID) }
+            grouped[entry.batchID, default: []].append(entry)
+        }
+        return order.map { (batchID: $0, entries: grouped[$0] ?? []) }
+    }
+
+    @ViewBuilder private func historyRow(_ entry: UndoJournalEntry) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(URL(fileURLWithPath: entry.sourcePath).lastPathComponent).font(Theme.filenameFont)
+                let dest = entry.destinationURL?.deletingLastPathComponent().lastPathComponent
+                let detail = [dest.map { "→ \($0)" }, entry.whyLine ?? entry.reason, entry.status == .completed ? nil : entry.status.rawValue.capitalized]
+                    .compactMap { $0 }
+                    .joined(separator: " · ")
+                Text(detail).font(Theme.captionFont).foregroundStyle(.secondary)
+                if entry.status == .failed, let error = entry.errorMessage {
+                    Text(error).font(Theme.captionFont).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            Spacer()
+            if entry.status == .completed, let url = entry.destinationURL {
+                Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    .accessibilityLabel("Reveal \(url.lastPathComponent) in Finder")
+                if entry.hasRecordedOriginalFolder {
+                    Button("Restore") { Task { await organizer.restore(entry, manager: manager) } }
+                        .accessibilityLabel("Restore \(url.lastPathComponent) to its original folder")
+                } else {
+                    Text("Older entry — can't restore safely")
+                        .font(Theme.captionFont).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -329,30 +367,29 @@ struct OrganizerHistoryView: View {
                 Text("No moved files recorded yet.").foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
-                List(organizer.history) { entry in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(URL(fileURLWithPath: entry.sourcePath).lastPathComponent).font(Theme.filenameFont)
-                            let dest = entry.destinationURL?.deletingLastPathComponent().lastPathComponent
-                            let detail = [dest.map { "→ \($0)" }, entry.whyLine ?? entry.reason, entry.status == .completed ? nil : entry.status.rawValue.capitalized]
-                                .compactMap { $0 }
-                                .joined(separator: " · ")
-                            Text(detail).font(Theme.captionFont).foregroundStyle(.secondary)
-                            if entry.status == .failed, let error = entry.errorMessage {
-                                Text(error).font(Theme.captionFont).foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
+                List {
+                    ForEach(historyGroups, id: \.batchID) { group in
+                        Section {
+                            ForEach(group.entries) { entry in
+                                historyRow(entry)
                             }
-                        }
-                        Spacer()
-                        if entry.status == .completed, let url = entry.destinationURL {
-                            Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                                .accessibilityLabel("Reveal \(url.lastPathComponent) in Finder")
-                            if entry.hasRecordedOriginalFolder {
-                                Button("Restore") { Task { await organizer.restore(entry, manager: manager) } }
-                                    .accessibilityLabel("Restore \(url.lastPathComponent) to its original folder")
-                            } else {
-                                Text("Older entry — can't restore safely")
-                                    .font(Theme.captionFont).foregroundStyle(.secondary)
+                        } header: {
+                            if group.entries.count > 1 {
+                                HStack {
+                                    Text("\(group.entries.count) files moved together")
+                                    Spacer()
+                                    if group.entries.contains(where: { $0.status == .completed }) {
+                                        Button("Undo sort") {
+                                            Task {
+                                                let outcome = await organizer.undoBatch(batchID: group.batchID, manager: manager)
+                                                if outcome.restored > 0 {
+                                                    organizer.message = "Restored \(outcome.restored) \(outcome.restored == 1 ? "file" : "files")." + (outcome.failures.isEmpty ? "" : " \(outcome.failures.count) could not be restored and were left in place.")
+                                                }
+                                            }
+                                        }
+                                        .disabled(organizer.busy)
+                                    }
+                                }
                             }
                         }
                     }

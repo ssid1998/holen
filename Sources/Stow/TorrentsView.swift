@@ -15,6 +15,12 @@ struct TorrentsListView: View {
     @State private var isDropTargeted = false
     @State private var copiedDiagnostics = false
     @State private var pendingRemoval: TorrentTask?
+    @State private var showArrivalNotice = false
+
+    private var arrivalTask: TorrentTask? {
+        guard let id = torrentManager.lastOpenedTaskID else { return nil }
+        return tasks.first { $0.id == id }
+    }
 
     private static let helperMissingMessage = "Torrents need the Holen transfer helper, which is not installed in this build."
 
@@ -25,6 +31,16 @@ struct TorrentsListView: View {
 
             if !tasks.isEmpty && !torrentManager.isHelperAvailable {
                 helperUnavailableBanner
+                Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
+            }
+
+            if showArrivalNotice, let arrivalTask, arrivalTask.state == .paused {
+                Text("Added paused from your browser. Press Resume when you're ready.")
+                    .font(Theme.captionFont)
+                    .foregroundStyle(Theme.textSecondary(scheme))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
                 Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
             }
 
@@ -46,6 +62,24 @@ struct TorrentsListView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bgPage(scheme))
         .task { await torrentManager.refreshHelperAvailability() }
+        .onAppear {
+            if let id = torrentManager.lastOpenedTaskID, tasks.contains(where: { $0.id == id }) {
+                selection = [id]
+                showArrivalNotice = arrivalTask?.state == .paused
+            }
+        }
+        .onChange(of: torrentManager.lastOpenedTaskID) { _, newID in
+            guard let newID else { return }
+            selection = [newID]
+            showArrivalNotice = true
+        }
+        .onChange(of: tasks) { _, updated in
+            if showArrivalNotice {
+                let current = updated.first { $0.id == torrentManager.lastOpenedTaskID }
+                if current?.state != .paused { showArrivalNotice = false }
+            }
+        }
+        .onDisappear { showArrivalNotice = false }
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 6)
@@ -268,7 +302,18 @@ struct TorrentsListView: View {
     @ViewBuilder
     private func statusCell(_ task: TorrentTask) -> some View {
         switch task.state {
-        case .downloading, .paused:
+        case .paused:
+            let pct = Int((task.pieceProgress.overallFraction * 100).rounded())
+            HStack(spacing: 6) {
+                Text("Paused \(pct)%")
+                    .font(.system(size: 11)).monospacedDigit()
+                    .foregroundStyle(Theme.textSecondary(scheme))
+                    .frame(width: 58, alignment: .leading)
+                    .lineLimit(1)
+                IDMProgressBar(value: task.pieceProgress.overallFraction, dimmed: true, compact: true)
+                    .frame(height: 4)
+            }
+        case .downloading:
             let pct = Int((task.pieceProgress.overallFraction * 100).rounded())
             HStack(spacing: 6) {
                 Text("\(pct)%")
@@ -277,7 +322,7 @@ struct TorrentsListView: View {
                     .frame(width: 32, alignment: .trailing)
                 IDMProgressBar(
                     value: task.pieceProgress.overallFraction,
-                    dimmed: task.state == .paused,
+                    dimmed: false,
                     compact: true
                 )
                 .frame(height: 4)

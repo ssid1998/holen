@@ -346,6 +346,40 @@ public actor ExclusiveMover {
         throw MoverError.tooManyCollisions(destinationDirectory.appendingPathComponent(desiredName))
     }
 
+    public struct BatchRestoreResult: Sendable {
+        public let batchID: UUID
+        public let restored: [RestoreResult]
+        public let failures: [(entryID: UUID, errorDescription: String)]
+        public init(batchID: UUID, restored: [RestoreResult], failures: [(entryID: UUID, errorDescription: String)]) {
+            self.batchID = batchID
+            self.restored = restored
+            self.failures = failures
+        }
+    }
+
+    /// Reverses every completed move in one journal batch (the first-run
+    /// onboarding sort is one batch) in reverse order, so a single
+    /// "Undo sort" restores the whole group. Each file keeps the
+    /// per-file safety checks of `restore(entryID:)`; a file changed
+    /// since the batch is left in place and reported, never forced.
+    /// The batch is read from the journal, so this also works after an
+    /// app restart.
+    public func restoreBatch(batchID: UUID) async -> BatchRestoreResult {
+        var restored: [RestoreResult] = []
+        var failures: [(entryID: UUID, errorDescription: String)] = []
+        let entries = ((try? await journal.entries()) ?? [])
+            .filter { $0.batchID == batchID && $0.status == .completed }
+        for entry in entries.reversed() {
+            if Task.isCancelled { break }
+            do {
+                restored.append(try await restore(entryID: entry.id))
+            } catch {
+                failures.append((entry.id, error.localizedDescription))
+            }
+        }
+        return BatchRestoreResult(batchID: batchID, restored: restored, failures: failures)
+    }
+
     /// Restores a previously moved file back to its original location if its fingerprint still matches.
     public func restore(entryID: UUID) async throws -> RestoreResult {
         try await restore(entryID: entryID, beforeRenameHook: nil)

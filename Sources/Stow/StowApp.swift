@@ -156,6 +156,7 @@ struct StowApp: App {
             SettingsView(authStore: delegate.authStore)
                 .environment(delegate.manager)
                 .environment(delegate.organizer)
+                .environment(delegate.torrentManager)
                 .defaultAppStorage(delegate.defaults)
                 .preferredColorScheme(preferredScheme)
         }
@@ -340,9 +341,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        if Bundle.main.bundleIdentifier != nil {
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-        }
         MainActor.assumeIsolated {
             // Files the watcher sorts (browser downloads that bypassed
             // capture, e.g. JS-triggered ones) get the same completion
@@ -427,9 +425,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let manager = torrentManager
         for url in torrentURLs {
             if url.scheme == TorrentDefaultHandler.magnetScheme {
-                Task { try? await manager.addMagnet(url.absoluteString, startPaused: true) }
+                Task {
+                    if let task = try? await manager.addMagnet(url.absoluteString, startPaused: true) {
+                        manager.lastOpenedTaskID = task.id
+                    }
+                }
             } else {
-                Task { try? await manager.addTorrentFile(url, startPaused: true) }
+                Task {
+                    if let task = try? await manager.addTorrentFile(url, startPaused: true) {
+                        manager.lastOpenedTaskID = task.id
+                    }
+                }
             }
         }
         MainActor.assumeIsolated {

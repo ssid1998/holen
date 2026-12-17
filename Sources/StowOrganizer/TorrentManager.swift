@@ -11,6 +11,10 @@ public final class TorrentManager {
     public private(set) var tasks: [TorrentTask] = []
     public private(set) var handedOffTaskIDs: Set<UUID> = []
     public private(set) var handedOffPaths: [UUID: [URL]] = [:]
+    /// Task most recently opened from the browser/Finder via the
+    /// system torrent handler (not watcher pickup). The Torrents list
+    /// auto-selects it and shows the added-paused notice.
+    public var lastOpenedTaskID: UUID?
     public private(set) var isHelperAvailable: Bool = true
     public private(set) var helperDiagnostics: String = ""
     public var lastError: String?

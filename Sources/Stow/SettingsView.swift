@@ -7,6 +7,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(DownloadManager.self) private var manager
     @Environment(OrganizerModel.self) private var organizer
+    @Environment(TorrentManager.self) private var torrentManager
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var scheme
     let authStore: BridgeAuthStore
@@ -27,9 +28,15 @@ struct SettingsView: View {
     @AppStorage(OrganizerModel.autoInstallTrashKey) private var autoInstallTrash = false
     @AppStorage(OrganizerModel.fileAgingEnabledKey) private var fileAgingEnabled = false
     @State private var dockEnabled = false
-    @State private var torrentIsDefault = false
     @State private var dockBusy = false
+    @State private var dockTurningOn = false
     @State private var dockMessage = ""
+    @State private var dockCount = 0
+    @State private var torrentMagnetInfo = TorrentDefaultHandler.HandlerInfo(bundleID: nil, displayName: nil)
+    @State private var torrentFileInfo = TorrentDefaultHandler.HandlerInfo(bundleID: nil, displayName: nil)
+    @State private var torrentBothDefault = false
+    @State private var torrentSetting = false
+    @State private var torrentFailed = false
     @State private var mediaStatus: MediaSetupStatus = .notSetUp
     @State private var mediaBusy = false
     @State private var mediaBinaryPresent = false
@@ -80,58 +87,128 @@ struct SettingsView: View {
                 #if !STOW_BETA
                 Toggle("Also watch ~/Desktop", isOn: $watchDesktop)
                 #endif
-                Button("Run Setup…") {
-                    organizer.requestMainAction(.showOnboarding)
-                    openWindow(id: "main")
-                    NSApp.activate(ignoringOtherApps: true)
-                }
-                Text("Existing subfolders are untouched. Browser downloads wait 5 s after finishing; script writes wait 120 s.").font(.caption).foregroundStyle(.secondary)
-                Button("Tidy Downloads…") {
-                    organizer.requestMainAction(.showTidy)
-                    openWindow(id: "main")
-                    NSApp.activate(ignoringOtherApps: true)
-                }
+                Stepper("Connections per download: \(manager.connectionsPerDownload)", value: $manager.connectionsPerDownload, in: 1...16)
+                Stepper("Simultaneous downloads: \(manager.maxActiveDownloads)", value: $manager.maxActiveDownloads, in: 1...8)
+            }
+            Section("Dock") {
                 #if STOW_BETA
                 Text("Drag sorted files from Recent Downloads in the menu bar. Your Dock stays unchanged.").font(.callout)
                 #else
-                Toggle("Show recent downloads in Dock", isOn: Binding(get: { dockEnabled }, set: { enabled in
+                Toggle("Show Recent Downloads in the Dock", isOn: Binding(get: { dockEnabled }, set: { enabled in
                     dockBusy = true
+                    dockTurningOn = enabled
+                    dockMessage = ""
                     Task {
-                        do { dockEnabled = try await organizer.setDockEnabled(enabled); dockMessage = "" }
-                        catch { dockMessage = "Could not update the Dock: \(error.localizedDescription)"; dockEnabled = await organizer.dockEnabled() }
+                        do {
+                            dockEnabled = try await organizer.setDockEnabled(enabled)
+                            dockMessage = ""
+                        } catch {
+                            dockMessage = "Holen couldn't update the Dock, so your Dock is unchanged. Try again."
+                            dockEnabled = await organizer.dockEnabled()
+                        }
+                        dockCount = await organizer.recentEntries().count
                         dockBusy = false
                     }
                 })).disabled(dockBusy || organizer.isIsolated)
-                if !dockMessage.isEmpty { Text(dockMessage).foregroundStyle(.secondary) }
-                Text("Swaps the Dock's Downloads stack for a date-ordered Recent Downloads folder. Your original Dock setup is backed up and restored when you turn this off, unless you changed the stack yourself meanwhile.").font(.caption).foregroundStyle(.secondary)
+                Text("Newest downloads and sorted files, even after they leave Downloads. Replaces the Downloads stack; the Dock restarts briefly.")
+                    .font(.callout).foregroundStyle(.secondary)
+                if dockBusy {
+                    Text(dockTurningOn ? "Updating the Dock…" : "Putting your Downloads stack back…")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else if !dockMessage.isEmpty {
+                    Text(dockMessage).font(.callout).foregroundStyle(.secondary)
+                } else if dockEnabled && dockCount > 0 {
+                    Text("\(dockCount) \(dockCount == 1 ? "file" : "files") in Recent Downloads. New downloads appear here automatically.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 #endif
-                if torrentIsDefault {
-                    Label("Holen is your default torrent app (magnet links and .torrent files).", systemImage: "checkmark.circle")
+            }
+            Section("Default apps") {
+                if !torrentManager.isHelperAvailable {
+                    Text("Torrents aren't available in this copy of Holen, so this can be skipped.")
                         .font(.callout).foregroundStyle(.secondary)
                 } else {
-                    Button("Make Holen my torrent app") {
-                        Task {
-                            _ = await TorrentDefaultHandler.makeDefault()
-                            torrentIsDefault = TorrentDefaultHandler.isDefaultNow()
+                    HStack {
+                        Text("Magnet links")
+                        Spacer()
+                        Text("Opened by \(TorrentDefaultHandler.handlerLabel(torrentMagnetInfo, ownBundleID: TorrentDefaultHandler.ownBundleID))")
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text(".torrent files")
+                        Spacer()
+                        Text("Opened by \(TorrentDefaultHandler.handlerLabel(torrentFileInfo, ownBundleID: TorrentDefaultHandler.ownBundleID))")
+                            .foregroundStyle(.secondary)
+                    }
+                    if torrentBothDefault {
+                        Label("Holen is your default torrent app.", systemImage: "checkmark.circle.fill")
+                        Text("Magnet links and .torrent files open in Holen, added paused.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Button(torrentSetting ? "Setting…" : "Set Holen as default") { makeDefaultTorrentApp() }
+                            .disabled(torrentSetting || organizer.isIsolated)
+                            .accessibilityLabel("Set Holen as the default torrent app")
+                        if torrentFailed {
+                            Text("macOS wouldn't let Holen change this. Move Holen to your Applications folder, then try again.")
+                                .font(.callout).foregroundStyle(.secondary)
                         }
                     }
+                    Text("Torrents open paused until you press Resume.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
-                Stepper("Connections per download: \(manager.connectionsPerDownload)", value: $manager.connectionsPerDownload, in: 1...16)
-                Stepper("Simultaneous downloads: \(manager.maxActiveDownloads)", value: $manager.maxActiveDownloads, in: 1...8)
             }
             Section("Pop-ups") {
                 Toggle("Ask before downloading", isOn: $askBeforeDownload)
                 Toggle("Show progress when a download starts", isOn: $showProgress)
                 Toggle("Show a completion dialog", isOn: $showComplete)
             }
+            Section("Setup") {
+                Button("Run Setup…") {
+                    organizer.requestMainAction(.showOnboarding)
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                Button("Tidy Downloads…") {
+                    organizer.requestMainAction(.showTidy)
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                Text("Existing subfolders are untouched. Browser downloads wait 5 s after finishing; script writes wait 120 s.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }.formStyle(.grouped).task {
-            #if !STOW_BETA
-            dockEnabled = await organizer.dockEnabled()
-            torrentIsDefault = TorrentDefaultHandler.isDefaultNow()
-            #endif
+            await refreshGeneralState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await refreshGeneralState() }
         }
     }
 
+    private func refreshGeneralState() async {
+        await torrentManager.refreshHelperAvailability()
+        refreshTorrentDefaults()
+        #if !STOW_BETA
+        dockEnabled = await organizer.dockEnabled()
+        dockCount = await organizer.recentEntries().count
+        #endif
+    }
+
+    private func refreshTorrentDefaults() {
+        torrentMagnetInfo = TorrentDefaultHandler.currentMagnetHandler()
+        torrentFileInfo = TorrentDefaultHandler.currentTorrentHandler()
+        torrentBothDefault = TorrentDefaultHandler.isDefaultNow()
+    }
+
+    private func makeDefaultTorrentApp() {
+        torrentSetting = true
+        torrentFailed = false
+        Task {
+            let outcome = await TorrentDefaultHandler.makeDefaultAndPoll()
+            refreshTorrentDefaults()
+            if !outcome.anySet && !torrentBothDefault { torrentFailed = true }
+            torrentSetting = false
+        }
+    }
     private var appearance: some View {
         Form {
             Picker("Theme", selection: $appearanceMode) {

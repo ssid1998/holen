@@ -199,6 +199,9 @@ public enum MatchSource: Equatable, Sendable {
     case filenamePattern(String)
     case fileExtension(String)
     case ai
+    /// Catch-all for files no specific rule matched (the onboarding
+    /// "Others" folder). Only used when the user confirmed that folder.
+    case other
 }
 
 public struct ClassificationMatch: Equatable, Sendable {
@@ -242,6 +245,8 @@ public struct ClassificationMatch: Equatable, Sendable {
             return "Extension .\(ext) \u{2192} \(destinationFolder)"
         case .ai:
             return "Apple AI suggestion"
+        case .other:
+            return "No matching rule — goes to \(destinationFolder)"
         }
     }
 }

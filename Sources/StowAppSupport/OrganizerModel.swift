@@ -171,8 +171,54 @@ public final class OrganizerModel {
     public func setDockEnabled(_ enabled: Bool) async throws -> Bool {
         if enabled { _ = try await dock.enable(); return true }
         let result = try await dock.disable()
-        if result == .leftUntouchedUserModified { message = "Your Dock stack was changed separately, so Holen left it untouched." }
+        if result == .leftUntouchedUserModified { message = "You changed the Downloads stack yourself, so Holen left it as you set it. Recent Downloads is still in the menu bar." }
         return false
+    }
+
+    /// First auto-sorted arrivals notice for the main window:
+    /// "Sorted report.pdf \u{2192} Documents" with Undo.
+    public struct AutoSortedNotice: Equatable, Sendable {
+        public let entryID: UUID
+        public let fileName: String
+        public let folderName: String
+        public init(entryID: UUID, fileName: String, folderName: String) {
+            self.entryID = entryID
+            self.fileName = fileName
+            self.folderName = folderName
+        }
+    }
+    public var autoSortedNotice: AutoSortedNotice?
+    public func dismissAutoSortedNotice() { autoSortedNotice = nil }
+    public func undoAutoSortedNotice(manager: DownloadManager) async {
+        guard let notice = autoSortedNotice else { return }
+        autoSortedNotice = nil
+        await restoreFile(id: notice.entryID, manager: manager)
+    }
+
+    /// Reverses a whole journal batch (one onboarding "Undo sort") in
+    /// one action. Returns the restored count and per-file failures;
+    /// files changed since the batch are left where they are.
+    @discardableResult
+    public func undoBatch(batchID: UUID, manager: DownloadManager) async -> (restored: Int, failures: [(entryID: UUID, errorDescription: String)]) {
+        guard historyRecovered else {
+            message = "Resolve the interrupted file operation before continuing."
+            return (0, [])
+        }
+        let outcome = await mover.restoreBatch(batchID: batchID)
+        for restored in outcome.restored {
+            _ = manager.syncMovedDownload(from: restored.fromURL, to: restored.restoredURL)
+        }
+        _ = await pruneJournal()
+        await refreshHistory()
+        return (outcome.restored.count, outcome.failures)
+    }
+
+    /// Seeds the Dock Recent Downloads store with the newest sorted
+    /// files (the initial onboarding sort calls this right after moving).
+    public func seedRecentDownloads(urls: [URL]) async {
+        let base = Date()
+        let items = urls.enumerated().map { (originalURL: $0.element, addedAt: base.addingTimeInterval(TimeInterval($0.offset))) }
+        _ = await recent.ensureLinked(items)
     }
 
     /// Delete means delete: removes the downloads and moves their finished files
@@ -477,6 +523,11 @@ public final class OrganizerModel {
         for root in watchedRoots(for: manager) {
             let results = await planner.autoSortNewFiles(in: root)
             for moved in results.flatMap(\.moved) {
+                autoSortedNotice = AutoSortedNotice(
+                    entryID: moved.entryID,
+                    fileName: moved.sourceURL.lastPathComponent,
+                    folderName: moved.destinationURL.deletingLastPathComponent().lastPathComponent
+                )
                 onAutoSorted?(moved.destinationURL)
             }
             if let failure = results.flatMap(\.failures).first {

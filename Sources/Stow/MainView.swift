@@ -156,6 +156,23 @@ struct MainView: View {
             VStack(spacing: 0) {
                 toolbar
                 Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
+                if let notice = organizer.autoSortedNotice {
+                    HStack(spacing: 8) {
+                        Text("Sorted \(notice.fileName) \u{2192} \(notice.folderName)")
+                            .font(Theme.captionFont)
+                            .foregroundStyle(Theme.textSecondary(scheme))
+                            .lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 8)
+                        Button("Undo") { Task { await organizer.undoAutoSortedNotice(manager: manager) } }
+                            .buttonStyle(.plain).font(Theme.captionFont)
+                        Button { organizer.dismissAutoSortedNotice() } label: {
+                            Image(systemName: "xmark")
+                        }.buttonStyle(.plain).font(Theme.captionFont)
+                        .accessibilityLabel("Dismiss")
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 5)
+                    Rectangle().fill(Theme.borderLine(scheme)).frame(height: 1)
+                }
                 if sidebar == .rules { OrganizerRulesView() }
                 else if sidebar == .undo { OrganizerHistoryView() }
                 else if sidebar == .torrents {

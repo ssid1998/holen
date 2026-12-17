@@ -156,6 +156,9 @@ public struct AutoSortPolicyState: Codable, Equatable, Sendable {
     fileprivate var baselineRootIDs: [String: String] = [:]
     fileprivate var baselineFileIDs: [String: Set<String>] = [:]
     fileprivate var categoryTargets: [String: [String: String]] = [:]
+    /// Confirmed catch-all folder per root (the onboarding "Others"),
+    /// keyed by canonical root path. Absent = unknown files stay put.
+    public var othersFolderByRoot: [String: String] = [:]
 
     public init(
         hasCompletedFirstPreviewSweep: Bool = false,
@@ -178,6 +181,7 @@ public struct AutoSortPolicyState: Codable, Equatable, Sendable {
         baselineRootIDs = try container.decodeIfPresent([String: String].self, forKey: .baselineRootIDs) ?? [:]
         baselineFileIDs = try container.decodeIfPresent([String: Set<String>].self, forKey: .baselineFileIDs) ?? [:]
         categoryTargets = try container.decodeIfPresent([String: [String: String]].self, forKey: .categoryTargets) ?? [:]
+        othersFolderByRoot = try container.decodeIfPresent([String: String].self, forKey: .othersFolderByRoot) ?? [:]
     }
 
     public func isRootApproved(_ canonicalRootPath: String) -> Bool {
@@ -344,6 +348,86 @@ public actor SweepPlanner {
         rulesRevision += 1
     }
 
+    /// Full-root, read-only census for the first-run sort step. Requires
+    /// the same baseline `enableNewArrivals` snapshot as category
+    /// discovery, so a denied folder read fails instead of guessing.
+    public func firstRunCensus(
+        in url: URL,
+        now: Date = Date(),
+        protectedPaths: Set<String> = []
+    ) throws -> FirstRunCensus {
+        let root = url.resolvingSymlinksInPath()
+        guard let rootID = Self.baselineIdentity(of: root, type: S_IFDIR),
+              policyState.baselineRootIDs[root.path] == rootID else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        var protected = Set(protectedPaths.map {
+            URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path
+        })
+        // Holen running from inside this folder must never sort itself
+        // or its own disk image away.
+        let bundlePath = Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath().path
+        if bundlePath.hasPrefix(root.path + "/") {
+            protected.insert(bundlePath)
+            for name in ["Holen.dmg", "Holen-Internal.dmg", "Holen.zip", "Holen.app"] {
+                protected.insert(root.appendingPathComponent(name).path)
+            }
+        }
+        var census = try FirstRunCensusBuilder.census(
+            in: root, configuration: configuration, now: now, protectedCanonicalPaths: protected
+        )
+        census.rootID = rootID
+        return census
+    }
+
+    /// Persists the first-run folder choices from the sort step:
+    /// classifier-destination -> chosen folder mappings, the confirmed
+    /// Others catch-all (nil removes it), and approval for ticked
+    /// folders that already exist in the root (ticking the row is the
+    /// approval). Validates against the census-time folder identities.
+    public func confirmFirstRunFolders(
+        census: FirstRunCensus,
+        mappings: [String: String],
+        othersFolderName: String?,
+        tickedExistingFolderNames: [String]
+    ) async throws {
+        let root = census.rootURL
+        var names = Array(mappings.values)
+        if let othersFolderName { names.append(othersFolderName) }
+        guard Self.baselineIdentity(of: root, type: S_IFDIR) == census.rootID,
+              policyState.baselineRootIDs[root.path] == census.rootID,
+              mappings.keys.allSatisfy({ Layer1Classifier.sanitizeFolderName($0) == $0 }),
+              CategorySuggestions.validated(names, limit: max(names.count, 1), allowTypeTitles: true).count == names.count,
+              names.allSatisfy({ Layer1Classifier.sanitizeFolderName($0) == $0 }) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        var approvals: [URL: ExclusiveMover.FolderIdentity] = [:]
+        for name in tickedExistingFolderNames {
+            let folder = root.appendingPathComponent(name, isDirectory: true)
+            let identity = census.existingFolderIdentities[name]
+                ?? census.existingFolderIdentities.first(where: { $0.key.caseInsensitiveCompare(name) == .orderedSame })?.value
+            guard let identity, ExclusiveMover.folderIdentity(folder) == identity else {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            approvals[folder] = identity
+        }
+        try await mover.approveReviewedFolders(approvals)
+        var updated = policyState
+        updated.categoryTargets[root.path] = mappings
+        if let othersFolderName {
+            updated.othersFolderByRoot[root.path] = othersFolderName
+        } else {
+            updated.othersFolderByRoot.removeValue(forKey: root.path)
+        }
+        try persistPolicyState(updated)
+        policyState = updated
+        rulesRevision += 1
+    }
+
+    public func othersFolderName(in root: URL) -> String? {
+        policyState.othersFolderByRoot[root.resolvingSymlinksInPath().path]
+    }
+
     private static func baselineIdentity(of url: URL, type: mode_t) -> String? {
         guard let (fp, info) = try? FileFingerprint.inspect(url), info.st_mode & S_IFMT == type else { return nil }
         return "\(fp.volumeID):\(fp.inode):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
@@ -370,10 +454,11 @@ public actor SweepPlanner {
     public func preview(
         in rootURL: URL,
         waitForStability: Bool = true,
-        now: Date? = nil
+        now: Date? = nil,
+        useAI: Bool = true
     ) async -> SweepPlan {
         let children = topLevelEntries(in: rootURL)
-        return await buildPlan(for: children, in: rootURL, waitForStability: waitForStability, now: now, useAI: true)
+        return await buildPlan(for: children, in: rootURL, waitForStability: waitForStability, now: now, useAI: useAI)
     }
 
     /// Plans a single arriving file after an explicit baseline snapshot or an approved sweep.
@@ -415,7 +500,8 @@ public actor SweepPlanner {
     public func apply(
         _ plan: SweepPlan,
         approvedExistingFolders: Set<URL> = [],
-        markFirstPreviewComplete: Bool = true
+        markFirstPreviewComplete: Bool = true,
+        onProgress: (@Sendable (_ completed: Int, _ total: Int, _ justMoved: String?) -> Void)? = nil
     ) async -> SweepApplyResult {
         for folder in approvedExistingFolders {
             guard let item = plan.items.first(where: { $0.destinationDirectory.path == folder.path && $0.requiresFolderApproval }),
@@ -428,6 +514,12 @@ public actor SweepPlanner {
         var skippedGateOrChanged: [SkippedPlanItem] = []
         var skippedAwaitingApproval: [SweepPlanItem] = []
         var failures: [SweepFailure] = []
+        let progressTotal = plan.items.count(where: \.isIncluded)
+        var progressCompleted = 0
+        func reportProgress(justMoved: String?) {
+            progressCompleted += 1
+            onProgress?(progressCompleted, progressTotal, justMoved)
+        }
 
         for item in plan.items {
             guard item.isIncluded else {
@@ -442,6 +534,7 @@ public actor SweepPlanner {
                     sourceURL: item.sourceURL,
                     reason: Self.describeDecision(decision)
                 ))
+                reportProgress(justMoved: nil)
                 continue
             }
             guard currentFP == item.fingerprint else {
@@ -449,6 +542,7 @@ public actor SweepPlanner {
                     sourceURL: item.sourceURL,
                     reason: "File changed after preview"
                 ))
+                reportProgress(justMoved: nil)
                 continue
             }
 
@@ -486,13 +580,16 @@ public actor SweepPlanner {
                     }
                     await onMovedCallback?(result)
                     moved.append(result)
+                    reportProgress(justMoved: "\(item.sourceURL.lastPathComponent) \u{2192} \(item.destinationFolderName)")
                 case .requiresFolderApproval:
                     skippedAwaitingApproval.append(item)
+                    reportProgress(justMoved: nil)
                 }
             } catch {
                 let needsRecovery: Bool
                 if case UndoJournalError.recoveryRequired = error { needsRecovery = true } else { needsRecovery = false }
                 failures.append(SweepFailure(item: item, errorDescription: error.localizedDescription, recoveryRequired: needsRecovery))
+                reportProgress(justMoved: nil)
             }
         }
 
@@ -706,7 +803,16 @@ public actor SweepPlanner {
                 folders = defaults
             }
             let suggestion = useAI ? await layer2?.classify(fileURL: url, metadata: metadata, layer1: layer1, folders: folders) : nil
-            guard let match = suggestion ?? layer1 else {
+            let match: ClassificationMatch
+            if let resolved = suggestion ?? layer1 {
+                match = resolved
+            } else if rulesMatch == nil,
+                      let othersFolder = policyState.othersFolderByRoot[rootURL.resolvingSymlinksInPath().path] {
+                // Confirmed catch-all: only files no rule recognized go to
+                // Others. Recognized-but-unticked (or unproposed) folders
+                // stay in place instead of being swept into Others.
+                match = ClassificationMatch(destinationFolder: othersFolder, reason: "Everything else", source: .other)
+            } else {
                 skipped.append(SkippedPlanItem(sourceURL: url, reason: "No matching rule"))
                 continue
             }

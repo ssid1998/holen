@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import MDMCore
 import StowAppSupport
 import StowOrganizer
@@ -8,23 +7,34 @@ import UserNotifications
 
 struct OnboardingView: View {
     enum Step: Int, CaseIterable {
-        case access, permissions, categories, browser, torrents
+        case access, permissions, categories, browser, finishing
 
         var heading: String {
             switch self {
             case .access: "Welcome to Holen"
             case .permissions: "Permissions"
-            case .categories: "Pick your folders"
+            case .categories: "Sort your Downloads"
             case .browser: "Connect your browser"
-            case .torrents: "Torrents"
+            case .finishing: "Finishing touches"
             }
         }
     }
 
-    struct CategoryDraft: Identifiable {
+    enum SortPhase {
+        case idle, scanning, proposal, noAccess, empty, sorting, result, undone, skipped, failed
+    }
+
+    struct ProposalDraft: Identifiable {
         let id: String
         var name: String
+        let originalName: String
         var selected = true
+        var count: Int
+        var examples: [String]
+        var isOthers = false
+        var isExisting = false
+        var classifierDestinations: [String] = []
+        var isAdded = false
     }
 
     let authStore: BridgeAuthStore
@@ -32,6 +42,7 @@ struct OnboardingView: View {
 
     @Environment(DownloadManager.self) private var manager
     @Environment(OrganizerModel.self) private var organizer
+    @Environment(TorrentManager.self) private var torrentManager
     @Environment(\.colorScheme) private var scheme
     @AppStorage(OrganizerModel.onboardingKey) private var completed = false
     @AppStorage(OrganizerModel.watchDesktopKey) private var watchDesktopPreference = false
@@ -43,19 +54,50 @@ struct OnboardingView: View {
     @State private var watchDesktop = false
     @State private var configureDock = false
     @State private var aiEnabled = true
-    @State private var review: CategoryReview?
-    @State private var categories: [CategoryDraft] = []
-    @State private var tidy = false
-    @AppStorage("skippedSortingSetup") private var skipped = false
     @State private var connected = false
     @State private var skipSorting = false
+    @AppStorage("skippedSortingSetup") private var skipped = false
+
     @State private var downloadsAccessGranted = false
-    @State private var accessibilityTrusted = false
-    @State private var torrentMagnetIsDefault = false
-    @State private var torrentFileIsDefault = false
-    @State private var notificationsBadge = "Checking…"
+    @State private var notificationsBadge = "Not asked yet"
     @State private var notificationsAskable = false
+
+    @State private var sortPhase: SortPhase = .idle
+    @State private var census: FirstRunCensus?
+    @State private var drafts: [ProposalDraft] = []
+    @State private var sortCompleted = 0
+    @State private var sortTotal = 0
+    @State private var justMoved: String?
+    @State private var sortResult: SweepApplyResult?
+    @State private var sortPlan: SweepPlan?
+    @State private var batchID: UUID?
+    @State private var stayedDisplayCount = 0
+    @State private var showStayedList = false
+    @State private var undoRestoredCount = 0
+    @State private var undoFailureCount = 0
+
+    @State private var torrentMagnetInfo = TorrentDefaultHandler.HandlerInfo(bundleID: nil, displayName: nil)
+    @State private var torrentFileInfo = TorrentDefaultHandler.HandlerInfo(bundleID: nil, displayName: nil)
+    @State private var torrentBothDefault = false
+    @State private var torrentSetting = false
+    @State private var torrentFailed = false
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var displayHeading: String {
+        if step == .categories {
+            switch sortPhase {
+            case .sorting: return "Sorting your Downloads"
+            case .result, .undone: return "Downloads sorted"
+            default: return "Sort your Downloads"
+            }
+        }
+        return step.heading
+    }
+
+    private var selectedSortCount: Int {
+        drafts.filter(\.selected).reduce(0) { $0 + $1.count }
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -73,13 +115,13 @@ struct OnboardingView: View {
                     }.accessibilityElement(children: .combine)
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
-                            Text(step.heading).font(Theme.headingFont(size: 32)).accessibilityAddTraits(.isHeader)
+                            Text(displayHeading).font(Theme.headingFont(size: 32)).accessibilityAddTraits(.isHeader)
                             switch step {
                             case .access: accessStep
                             case .permissions: permissionsStep
-                            case .categories: categoriesStep
+                            case .categories: sortStep
                             case .browser: browserStep
-                            case .torrents: torrentsStep
+                            case .finishing: finishingStep
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -90,26 +132,7 @@ struct OnboardingView: View {
                         Label(error, systemImage: "exclamationmark.circle").font(.callout)
                     }
                     HStack {
-                        if step == .access {
-                            Button("Skip sorting") {
-                                skipSorting = true
-                                error = nil
-                                step = .browser
-                            }
-                        } else {
-                            Button("Back") {
-                                error = nil
-                                if step == .torrents {
-                                    step = .browser
-                                } else if step == .browser {
-                                    step = skipSorting ? .access : .categories
-                                } else if step == .categories {
-                                    step = .permissions
-                                } else {
-                                    step = .access
-                                }
-                            }
-                        }
+                        leftAction
                         Spacer()
                         if working { ProgressView().controlSize(.small).accessibilityLabel("Working") }
                         nextAction.buttonStyle(.borderedProminent).tint(Color(hex: "254942"))
@@ -127,69 +150,119 @@ struct OnboardingView: View {
         .onAppear {
             watchDesktop = watchDesktopPreference
             aiEnabled = aiEnabledPreference
-            accessibilityTrusted = AXIsProcessTrusted()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if step == .permissions { refreshPermissions() }
+            if step == .finishing { refreshTorrentDefaults() }
         }
     }
 
-    /// macOS allowances Holen needs to run at full capacity. Every row is
-    /// optional: Continue and Skip for now are always enabled, so nobody is
-    /// ever trapped here. Statuses refresh on appear and via Refresh;
-    /// Files & Folders is re-checked by trying the same baseline read the
-    /// access step uses, Accessibility uses the live AX trust check, and
-    /// Full Disk Access has no public status API, so it honestly shows
-    /// as optional instead of guessing.
+    @ViewBuilder private var leftAction: some View {
+        if step == .categories && sortPhase == .sorting {
+            EmptyView()
+        } else if step == .access {
+            Button("Skip sorting") {
+                skipSorting = true
+                error = nil
+                step = .browser
+            }
+        } else if step == .categories && sortPhase == .result && batchID != nil {
+            Button("Undo sort") { undoInitialSort() }
+        } else if step == .categories && sortPhase == .proposal {
+            HStack(spacing: 16) {
+                Button("Back") { goBack() }
+                Button("Skip sorting") {
+                    skipSorting = true
+                    error = nil
+                    sortPhase = .skipped
+                }
+            }
+        } else {
+            Button("Back") { goBack() }
+        }
+    }
+
+    private func goBack() {
+        error = nil
+        switch step {
+        case .finishing: step = .browser
+        case .browser: step = skipSorting ? .access : .categories
+        case .categories: step = .permissions
+        case .permissions: step = .access
+        case .access: break
+        }
+    }
+
+    // MARK: - Step 1: Welcome
+
+    private var appLocationNotice: String? {
+        guard !organizer.isIsolated else { return nil }
+        let bundle = Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath()
+        let downloads = manager.downloadDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        if bundle.path.hasPrefix(downloads.path + "/") || bundle.path == downloads.path {
+            return "Holen is running from Downloads. Drag it into Applications first, then open it again — that keeps it, and lets it become your default torrent app."
+        }
+        if bundle.path.hasPrefix("/Volumes/") {
+            return "Holen is running from a disk image. Drag it into Applications first, then open it again — that keeps it, and lets it become your default torrent app."
+        }
+        return nil
+    }
+
+    private var accessStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Holen sorts your downloads into folders, on this Mac.")
+                .font(.system(size: 16)).lineSpacing(3)
+            Label(organizer.isIsolated ? "Downloads · Temporary files" : manager.downloadDirectory.path, systemImage: "folder")
+                .textSelection(.enabled)
+            if let appLocationNotice {
+                Label(appLocationNotice, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Divider()
+            #if !STOW_BETA
+            if !organizer.isIsolated { Toggle("Also watch Desktop", isOn: $watchDesktop) }
+            #endif
+        }
+    }
+
+    // MARK: - Step 2: Permissions (honest 3 rows, state-only badges)
+
     private var permissionsStep: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Holen runs best with a few macOS permissions. Each one is optional — you can continue without any of them and add them later if a feature needs it.")
+            Text("All optional. Change these later in System Settings.")
                 .font(.system(size: 16)).lineSpacing(3)
             permissionRow(
                 icon: "folder",
                 title: "Files & Folders",
-                detail: "Lets Holen read and sort your Downloads folder.",
-                badge: downloadsAccessGranted ? "Allowed" : "Not set yet",
+                detail: "Reads Downloads and sorts new files.",
+                badge: downloadsAccessGranted ? "Allowed" : "No access yet",
+                actionTitle: downloadsAccessGranted ? nil : "Open Settings",
                 pane: "Privacy_FilesAndFolders"
-            )
-            permissionRow(
-                icon: "lock.shield",
-                title: "Full Disk Access",
-                detail: "Optional. Helps Holen find downloads in more places.",
-                badge: "Optional",
-                pane: "Privacy_AllFiles"
-            )
-            permissionRow(
-                icon: "accessibility",
-                title: "Accessibility",
-                detail: "Lets Holen help with keyboard shortcuts and windows.",
-                badge: accessibilityTrusted ? "Allowed" : "Not granted",
-                pane: "Privacy_Accessibility"
             )
             permissionRow(
                 icon: "bell",
                 title: "Notifications",
-                detail: "Tells you when a download finishes, even with the pop-ups off.",
+                detail: "Alerts you when a download finishes.",
                 badge: notificationsBadge,
+                actionTitle: notificationsAskable ? "Turn On…" : (notificationsBadge == "Allowed" ? nil : "Open Settings"),
                 pane: "Privacy_Notifications",
-                actionTitle: notificationsAskable ? "Allow" : "Open Settings",
                 action: notificationsAskable ? { requestNotificationPermission() } : nil
             )
             permissionRow(
-                icon: "network",
-                title: "Local Network",
-                detail: "Optional. Torrent peers and trackers on your network need it; macOS asks automatically the first time a torrent runs.",
-                badge: "Asks automatically",
-                pane: "Privacy_LocalNetwork"
+                icon: "lock.shield",
+                title: "Full Disk Access",
+                detail: "For folders outside your home folder.",
+                badge: nil,
+                actionTitle: "Open Settings",
+                pane: "Privacy_AllFiles"
             )
-            HStack {
-                Button("Skip for now") { scanCategories() }
-                Spacer()
-                Button("Refresh") { refreshPermissions() }
-            }
+            Text("macOS may also ask for Local Network access for torrents.")
+                .font(Theme.captionFont).foregroundStyle(.secondary)
         }
         .onAppear { refreshPermissions() }
     }
 
-    private func permissionRow(icon: String, title: String, detail: String, badge: String, pane: String,
-                               actionTitle: String = "Open Settings", action: (() -> Void)? = nil) -> some View {
+    private func permissionRow(icon: String, title: String, detail: String, badge: String?, actionTitle: String?, pane: String, action: (() -> Void)? = nil) -> some View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: icon).frame(width: 22)
             VStack(alignment: .leading, spacing: 2) {
@@ -197,16 +270,23 @@ struct OnboardingView: View {
                 Text(detail).font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
-            Text(badge).font(Theme.captionFont).foregroundStyle(.secondary)
-            Button(actionTitle) {
-                if let action { action() } else { openSettingsPane(pane) }
+            if let badge {
+                Label(badge, systemImage: badge == "Allowed" ? "checkmark.circle.fill" : "circle")
+                    .labelStyle(.titleOnly)
+                    .font(Theme.captionFont).foregroundStyle(.secondary)
+            }
+            if let actionTitle {
+                Button(actionTitle) {
+                    if let action { action() } else { openSettingsPane(pane) }
+                }
+                .accessibilityLabel(actionTitle == "Turn On…" ? "Turn on notifications" : "Open Settings for \(title)")
             }
         }
     }
 
     private func requestNotificationPermission() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in
-            refreshPermissions()
+            DispatchQueue.main.async { refreshPermissions() }
         }
     }
 
@@ -216,14 +296,13 @@ struct OnboardingView: View {
     }
 
     private func refreshPermissions() {
-        accessibilityTrusted = AXIsProcessTrusted()
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             let status = settings.authorizationStatus
             Task { @MainActor in
                 notificationsAskable = status == .notDetermined
                 notificationsBadge = switch status {
                 case .authorized, .provisional, .ephemeral: "Allowed"
-                case .denied: "Not allowed"
+                case .denied: "Off"
                 default: "Not asked yet"
                 }
             }
@@ -236,94 +315,205 @@ struct OnboardingView: View {
         }
     }
 
-    private var torrentsStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Let Holen open magnet links and .torrent files from your browser and Finder. Opened torrents are added paused — nothing downloads until you press Resume in Torrents.")
-                .font(.system(size: 16)).lineSpacing(3)
-            Label(torrentMagnetIsDefault ? "Magnet links open in Holen" : "Magnet links: not set yet",
-                  systemImage: torrentMagnetIsDefault ? "checkmark.circle.fill" : "circle")
-            Label(torrentFileIsDefault ? ".torrent files open in Holen" : ".torrent files: not set yet",
-                  systemImage: torrentFileIsDefault ? "checkmark.circle.fill" : "circle")
-            HStack {
-                Button("Make Holen my torrent app") { makeDefaultTorrentApp() }
-                    .disabled((torrentMagnetIsDefault && torrentFileIsDefault) || organizer.isIsolated)
-                Spacer()
-                Button("Refresh") { refreshTorrentDefaults() }
+    // MARK: - Step 3: Sort your Downloads (real census, 1-click reversible)
+
+    @ViewBuilder private var sortStep: some View {
+        switch sortPhase {
+        case .idle, .scanning:
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("Looking through Downloads…").foregroundStyle(.secondary)
             }
-            if organizer.isIsolated {
-                Text("This setup is skipped in the temporary test copy.")
+        case .noAccess:
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Holen can’t read Downloads yet")
+                    .font(.system(size: 16, weight: .medium))
+                Text("Allow Files & Folders access in System Settings, then come back here.")
+                    .font(.system(size: 16)).lineSpacing(3)
+                Button("Open Settings") { openSettingsPane("Privacy_FilesAndFolders") }
+            }
+        case .empty:
+            Text("Downloads is empty. New downloads will be sorted as they arrive.")
+                .font(.system(size: 16)).lineSpacing(3)
+        case .proposal:
+            proposalStep
+        case .sorting:
+            sortingStep
+        case .result:
+            resultStep
+        case .undone:
+            undoneStep
+        case .skipped:
+            Text("Fine. Your files stay put, and new downloads are still sorted.")
+                .font(.system(size: 16)).lineSpacing(3)
+        case .failed:
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Holen couldn’t move these files.")
+                    .font(.system(size: 16, weight: .medium))
+                Text("Check Files & Folders access in System Settings, then try again.")
                     .font(.callout).foregroundStyle(.secondary)
-            }
-            Text("You can change this later in Settings. Skipping is fine — .torrent files that land in Downloads are still picked up paused.")
-                .font(.callout).foregroundStyle(.secondary)
-        }
-        .onAppear { refreshTorrentDefaults() }
-    }
-
-    private func refreshTorrentDefaults() {
-        let ownID = TorrentDefaultHandler.ownBundleID
-        torrentMagnetIsDefault = !ownID.isEmpty && TorrentDefaultHandler.currentMagnetHandlerBundleID() == ownID
-        torrentFileIsDefault = !ownID.isEmpty && TorrentDefaultHandler.currentTorrentHandlerBundleID() == ownID
-    }
-
-    private func makeDefaultTorrentApp() {
-        working = true
-        Task {
-            _ = await TorrentDefaultHandler.makeDefault()
-            working = false
-            refreshTorrentDefaults()
-        }
-    }
-
-    private var accessStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Holen can sort new downloads as they arrive. Your existing files stay put until you review and approve a move.")
-                .font(.system(size: 16)).lineSpacing(3)
-            Label(organizer.isIsolated ? "Downloads · Temporary files" : manager.downloadDirectory.path, systemImage: "folder")
-                .textSelection(.enabled)
-            Divider()
-            SortingChoice(enabled: $aiEnabled)
-            #if !STOW_BETA
-            if !organizer.isIsolated { Toggle("Also watch Desktop", isOn: $watchDesktop) }
-            #endif
-            if organizer.canOfferDockSetup {
-                Toggle("Show Recent Downloads in the Dock", isOn: $configureDock)
+                Button("Skip sorting") {
+                    skipSorting = true
+                    sortPhase = .skipped
+                }
             }
         }
     }
 
-    private var categoriesStep: some View {
+    private func fileWord(_ count: Int) -> String { count == 1 ? "file" : "files" }
+
+    private var proposalStep: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let review {
-                if categories.isEmpty {
-                    Text("Holen will sort by file type until you add a folder.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(review.usedModel
-                         ? "Apple Intelligence suggested these folders from file and folder names."
-                         : "These suggestions come from offline rules and the types of files already here.")
-                    Text("Selected folders are confirmed. Uncheck any you don’t want; you can change these later in Settings. Selected existing folders can receive new downloads.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    ForEach($categories) { $category in
-                        HStack {
-                            Toggle("Use \(category.name)", isOn: $category.selected).labelsHidden()
-                                .accessibilityLabel("Use \(category.name)")
-                            TextField("Folder name", text: $category.name).disabled(!category.selected)
-                            if review.isExistingFolder(category.name) {
-                                Text("Existing").font(Theme.captionFont).foregroundStyle(.secondary)
+            if let census {
+                Text("\(census.sortableCount) of \(census.totalFoundCount) \(fileWord(census.totalFoundCount)) can be sorted. Untick any folder to keep its files in Downloads.")
+                    .font(.system(size: 16)).lineSpacing(3)
+            }
+            ForEach($drafts) { $draft in
+                HStack(alignment: .top, spacing: 8) {
+                    Toggle("Use \(draft.name)", isOn: $draft.selected).labelsHidden()
+                        .accessibilityLabel("Include \(draft.name)")
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 8) {
+                            TextField("Folder name", text: $draft.name).disabled(!draft.selected)
+                                .accessibilityLabel("Folder name")
+                            Spacer()
+                            if !draft.isAdded {
+                                Text("\(draft.count) \(fileWord(draft.count))" + (draft.isExisting ? " · existing folder" : ""))
+                                    .font(Theme.captionFont).foregroundStyle(.secondary)
                             }
                         }
+                        if draft.isOthers {
+                            Text("Everything else. Rename or turn off.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        } else if !draft.examples.isEmpty {
+                            Text(draft.examples.joined(separator: ", "))
+                                .font(.callout).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
                     }
-                    Toggle("Preview existing files after setup", isOn: $tidy)
-                    Button("Scan Again", action: scanCategories).disabled(working)
                 }
-            } else if working {
-                Text("Reading file and folder names…").foregroundStyle(.secondary)
-            } else {
-                Button("Scan Folders", action: scanCategories)
+            }
+            Button("+ Add folder") {
+                let name = "New folder"
+                drafts.append(ProposalDraft(
+                    id: "added-" + UUID().uuidString, name: name, originalName: name,
+                    count: 0, examples: [], isAdded: true
+                ))
+            }
+            if let census {
+                if census.stayedCount > 0 {
+                    Text("\(census.stayedCount) \(fileWord(census.stayedCount)) stay: hidden, unfinished, or still being written.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                if census.existingFolderCount > 0 {
+                    Text("\(census.existingFolderCount) existing \(census.existingFolderCount == 1 ? "folder is" : "folders are") left as they are.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                if census.isTruncated {
+                    Text("Showing the first 20,000 files.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
         }
     }
+
+    private var sortingStep: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Moving files into folders. Nothing is deleted.")
+                .font(.system(size: 16)).lineSpacing(3)
+            Text("\(sortCompleted) of \(sortTotal) \(fileWord(sortTotal)) moved")
+                .font(.callout).foregroundStyle(.secondary)
+            ProgressView(value: Double(sortCompleted), total: Double(max(sortTotal, 1)))
+                .accessibilityValue("\(sortCompleted) of \(sortTotal) files moved")
+            if let justMoved {
+                Text("Just moved: \(justMoved)")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var movedFolderCounts: [(name: String, count: Int)] {
+        guard let result = sortResult else { return [] }
+        var counts: [String: Int] = [:]
+        for move in result.moved {
+            counts[move.destinationURL.deletingLastPathComponent().lastPathComponent, default: 0] += 1
+        }
+        let order = drafts.map { $0.name.lowercased() }
+        return counts.keys.sorted { a, b in
+            let ai = order.firstIndex(of: a.lowercased()) ?? Int.max
+            let bi = order.firstIndex(of: b.lowercased()) ?? Int.max
+            return ai != bi ? ai < bi : a.localizedStandardCompare(b) == .orderedAscending
+        }.map { (name: $0, count: counts[$0] ?? 0) }
+    }
+
+    private var resultStep: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let result = sortResult {
+                if result.failures.isEmpty && result.skippedGateOrChanged.isEmpty {
+                    Text("Nothing was deleted.")
+                        .font(.system(size: 16)).lineSpacing(3)
+                } else {
+                    Text("\(result.moved.count) sorted. \(result.failures.count + result.skippedGateOrChanged.count) couldn’t be moved.")
+                        .font(.system(size: 16)).lineSpacing(3)
+                }
+                ForEach(movedFolderCounts, id: \.name) { row in
+                    HStack {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.secondary)
+                        Text(row.name)
+                        Spacer()
+                        Text("\(row.count) \(fileWord(row.count))").foregroundStyle(.secondary)
+                    }
+                }
+                if stayedDisplayCount > 0 {
+                    Button("\(stayedDisplayCount) stayed in Downloads. See which") {
+                        showStayedList.toggle()
+                    }
+                    if showStayedList {
+                        let items = stayedListItems
+                        ForEach(Array(items.prefix(20).enumerated()), id: \.offset) { _, item in
+                            Text("\(item.fileName) — \(item.reason)")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        if items.count > 20 {
+                            Text("…and \(items.count - 20) more")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Text("New downloads will be sorted automatically.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private var stayedListItems: [FirstRunStayedItem] {
+        var items = census?.stayedItems ?? []
+        if let result = sortResult {
+            items += result.failures.map { FirstRunStayedItem(fileName: $0.item.sourceURL.lastPathComponent, reason: $0.errorDescription) }
+            items += result.skippedGateOrChanged.map { FirstRunStayedItem(fileName: $0.sourceURL.lastPathComponent, reason: $0.reason) }
+            items += result.skippedExcluded.map { FirstRunStayedItem(fileName: $0.sourceURL.lastPathComponent, reason: "Kept in Downloads") }
+        }
+        return items
+    }
+
+    private var undoneStep: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Sort undone.")
+                .font(.system(size: 16, weight: .medium))
+            Text("\(undoRestoredCount) \(fileWord(undoRestoredCount)) are back in Downloads.")
+                .font(.system(size: 16)).lineSpacing(3)
+            if undoFailureCount > 0 {
+                Text("\(undoFailureCount) \(fileWord(undoFailureCount)) changed since sorting and \(undoFailureCount == 1 ? "was" : "were") left in place.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Text("New downloads will still be sorted.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Step 4: Browser (unchanged)
 
     private var browserStep: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -340,6 +530,74 @@ struct OnboardingView: View {
         }
     }
 
+    // MARK: - Step 5: Finishing touches (Dock + default torrent app)
+
+    private var finishingStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Two optional extras. Change them later in Settings.")
+                .font(.system(size: 16)).lineSpacing(3)
+            if organizer.canOfferDockSetup {
+                Toggle("Show Recent Downloads in the Dock", isOn: $configureDock)
+                Text("Newest downloads and sorted files, even after they leave Downloads. Replaces the Downloads stack; the Dock restarts briefly.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Divider()
+            }
+            Text("Torrent files and magnet links")
+                .font(.system(size: 15, weight: .medium))
+            Text("Torrents open paused until you press Resume.")
+                .font(.system(size: 16)).lineSpacing(3)
+            if !torrentManager.isHelperAvailable {
+                Text("Torrents aren't available in this copy of Holen, so this can be skipped.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Text("Magnet links")
+                    Spacer()
+                    Text("Opened by \(TorrentDefaultHandler.handlerLabel(torrentMagnetInfo, ownBundleID: TorrentDefaultHandler.ownBundleID))")
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Text(".torrent files")
+                    Spacer()
+                    Text("Opened by \(TorrentDefaultHandler.handlerLabel(torrentFileInfo, ownBundleID: TorrentDefaultHandler.ownBundleID))")
+                        .foregroundStyle(.secondary)
+                }
+                if torrentBothDefault {
+                    Label("Holen is your default torrent app.", systemImage: "checkmark.circle.fill")
+                } else {
+                    Button(torrentSetting ? "Setting…" : "Set Holen as default") { makeDefaultTorrentApp() }
+                        .disabled(torrentSetting || organizer.isIsolated)
+                        .accessibilityLabel("Set Holen as the default torrent app")
+                    if torrentFailed {
+                        Text("macOS wouldn't let Holen change this. Move Holen to your Applications folder, then try again.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .onAppear { refreshTorrentDefaults() }
+        .task { await torrentManager.refreshHelperAvailability() }
+    }
+
+    private func refreshTorrentDefaults() {
+        torrentMagnetInfo = TorrentDefaultHandler.currentMagnetHandler()
+        torrentFileInfo = TorrentDefaultHandler.currentTorrentHandler()
+        torrentBothDefault = TorrentDefaultHandler.isDefaultNow()
+    }
+
+    private func makeDefaultTorrentApp() {
+        torrentSetting = true
+        torrentFailed = false
+        Task {
+            let outcome = await TorrentDefaultHandler.makeDefaultAndPoll()
+            refreshTorrentDefaults()
+            if !outcome.anySet && !torrentBothDefault { torrentFailed = true }
+            torrentSetting = false
+        }
+    }
+
+    // MARK: - Footer primary action
+
     @ViewBuilder private var nextAction: some View {
         switch step {
         case .access:
@@ -347,19 +605,38 @@ struct OnboardingView: View {
         case .permissions:
             Button("Continue") { scanCategories() }
         case .categories:
-            Button("Continue") {
-                error = nil
-                connected = false
-                step = .browser
-            }.disabled(review == nil)
+            categoriesAction
         case .browser:
-            Button("Continue") { step = .torrents }
-        case .torrents:
-            Button(connected || organizer.isIsolated ? "Open Holen" : "Finish") {
-                if skipSorting { skipped = true; close(false) } else { confirmCategories() }
-            }
+            Button("Continue") { step = .finishing }
+        case .finishing:
+            Button(connected || organizer.isIsolated ? "Open Holen" : "Finish") { finishOnboarding() }
         }
     }
+
+    @ViewBuilder private var categoriesAction: some View {
+        switch sortPhase {
+        case .idle, .scanning:
+            Button("Looking through Downloads…") {}.disabled(true)
+        case .proposal:
+            if selectedSortCount == 0 {
+                Button("Continue") { step = .browser }
+            } else {
+                Button("Sort \(selectedSortCount) \(fileWord(selectedSortCount))") { performInitialSort() }
+            }
+        case .empty, .noAccess, .skipped, .result, .undone:
+            Button("Continue") {
+                connected = false
+                if sortPhase == .noAccess || sortPhase == .skipped { skipSorting = true }
+                step = .browser
+            }
+        case .sorting:
+            Button("Sorting…") {}.disabled(true)
+        case .failed:
+            Button("Try again") { performInitialSort() }
+        }
+    }
+
+    // MARK: - Actions
 
     private func grantAccess() {
         error = nil
@@ -373,7 +650,11 @@ struct OnboardingView: View {
                 }
                 skipSorting = false
                 downloadsAccessGranted = true
-                accessibilityTrusted = AXIsProcessTrusted()
+                sortPhase = .idle
+                census = nil
+                drafts = []
+                sortResult = nil
+                batchID = nil
                 step = .permissions
             } catch {
                 self.error = "Holen couldn’t read or save access to the folder. Check Files & Folders access in System Settings and try again."
@@ -383,68 +664,156 @@ struct OnboardingView: View {
 
     private func scanCategories() {
         error = nil
+        sortPhase = .scanning
+        step = .categories
         working = true
         Task {
             defer { working = false }
-            await readCategories()
+            await readCensus()
         }
     }
 
-    private func readCategories() async {
-        step = .categories
-        review = nil
-        let model = OrganizerModel.classifier(enabled: aiEnabled)
+    private func readCensus() async {
         do {
-            let found = try await organizer.planner.discoverCategories(in: manager.downloadDirectory, using: model)
-            categories = found.suggestions.map { CategoryDraft(id: $0, name: $0) }
-            review = found
+            let found = try await organizer.planner.firstRunCensus(in: manager.downloadDirectory)
+            census = found
+            drafts = found.proposals.map {
+                ProposalDraft(
+                    id: $0.id, name: $0.name, originalName: $0.name,
+                    count: $0.count, examples: $0.examples,
+                    isOthers: $0.isOthers, isExisting: $0.isExistingFolder,
+                    classifierDestinations: $0.classifierDestinations
+                )
+            }
+            sortResult = nil
+            sortPlan = nil
+            batchID = nil
+            showStayedList = false
+            if found.totalFoundCount == 0 {
+                sortPhase = .empty
+            } else {
+                sortPhase = .proposal
+            }
         } catch {
-            self.error = "Holen couldn’t read this folder. Go back to check access, or scan again."
+            sortPhase = .noAccess
         }
     }
 
-    private func confirmCategories() {
-        guard let review else { return }
-        let choices = Dictionary(uniqueKeysWithValues: categories.filter(\.selected).map {
-            ($0.id, $0.name.trimmingCharacters(in: .whitespacesAndNewlines))
-        })
-        guard CategorySuggestions.validated(Array(choices.values), limit: choices.count, allowTypeTitles: true).count == choices.count else {
-            error = "Use a different, valid folder name for every selected row."
+    private func performInitialSort() {
+        guard let census else { return }
+        let selected = drafts.filter(\.selected)
+        let names = selected.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard CategorySuggestions.validated(names, limit: max(names.count, 1), allowTypeTitles: true).count == names.count,
+              names.allSatisfy({ Layer1Classifier.sanitizeFolderName($0) == $0 }) else {
+            error = "Folder names can’t be empty or contain “/”."
             return
         }
         error = nil
-        working = true
+        var mappings: [String: String] = [:]
+        var othersName: String?
+        for draft in selected {
+            let chosen = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if draft.isOthers {
+                othersName = chosen
+            } else if draft.isAdded {
+                mappings[chosen] = chosen
+            } else {
+                for destination in draft.classifierDestinations {
+                    mappings[destination] = chosen
+                }
+            }
+        }
+        let tickedExisting = selected
+            .filter { $0.isExisting && $0.name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare($0.originalName) == .orderedSame }
+            .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let tickedNames = Set(names.map { $0.lowercased() })
+
+        sortPhase = .sorting
+        sortCompleted = 0
+        justMoved = nil
+        showStayedList = false
         Task {
-            defer { working = false }
             do {
-                try await organizer.planner.confirmCategories(choices, from: review)
-                await finish()
+                try await organizer.planner.confirmFirstRunFolders(
+                    census: census, mappings: mappings, othersFolderName: othersName,
+                    tickedExistingFolderNames: tickedExisting
+                )
+                var plan = await organizer.planner.preview(in: manager.downloadDirectory, useAI: false)
+                for index in plan.items.indices where !tickedNames.contains(plan.items[index].destinationFolderName.lowercased()) {
+                    plan.items[index].isIncluded = false
+                }
+                sortTotal = plan.includedItems.count
+                sortCompleted = 0
+                let result = await organizer.planner.apply(
+                    plan,
+                    approvedExistingFolders: Set(tickedExisting.map { manager.downloadDirectory.appendingPathComponent($0) }),
+                    markFirstPreviewComplete: false,
+                    onProgress: { completed, total, just in
+                        Task { @MainActor in
+                            sortCompleted = completed
+                            sortTotal = total
+                            if let just { justMoved = just }
+                        }
+                    }
+                )
+                batchID = result.batchID
+                sortResult = result
+                sortPlan = plan
+                let union = census.totalFoundCount - result.moved.count
+                stayedDisplayCount = max(0, union)
+                await organizer.seedRecentDownloads(urls: result.moved.map(\.destinationURL))
+                skipSorting = false
+                sortPhase = result.moved.isEmpty && plan.includedItems.count > 0 ? .failed : .result
             } catch {
-                self.error = "Holen couldn’t save those folders. Check the names or scan again if a folder changed."
+                sortPhase = .failed
+                self.error = "Holen couldn’t sort those files. Check the names or scan again if a folder changed."
             }
         }
     }
 
-    private func finish() async {
-        aiEnabledPreference = aiEnabled
-        await organizer.configureAI(enabled: aiEnabled)
-        watchDesktopPreference = watchDesktop
-        organizer.watchDesktop = watchDesktop
-        organizer.onboardingComplete = true
-        // Record the watching request even if history recovery is still in
-        // flight; recoverAndStart arms watching as soon as recovery finishes,
-        // so finishing setup fast never silently skips watching this session.
-        organizer.requestAutomaticSorting(manager: manager)
-        if configureDock && organizer.canOfferDockSetup {
-            do { _ = try await organizer.setDockEnabled(true) }
-            catch { organizer.message = "Holen couldn’t update the Dock. Recent Downloads is available in the menu bar." }
+    private func undoInitialSort() {
+        guard let batchID else { return }
+        working = true
+        Task {
+            defer { working = false }
+            let outcome = await organizer.undoBatch(batchID: batchID, manager: manager)
+            if outcome.restored == 0 && outcome.failures.isEmpty {
+                error = "Holen couldn’t undo that sort. Check Undo Log in the main window."
+                return
+            }
+            undoRestoredCount = outcome.restored
+            undoFailureCount = outcome.failures.count
+            sortPhase = .undone
         }
-        skipped = false
-        completed = true
-        close(tidy)
+    }
+
+    private func finishOnboarding() {
+        working = true
+        Task {
+            defer { working = false }
+            aiEnabledPreference = aiEnabled
+            await organizer.configureAI(enabled: aiEnabled)
+            watchDesktopPreference = watchDesktop
+            organizer.watchDesktop = watchDesktop
+            if !downloadsAccessGranted {
+                _ = try? await organizer.planner.enableNewArrivals(in: manager.downloadDirectory)
+                downloadsAccessGranted = true
+                if watchDesktop {
+                    _ = try? await organizer.planner.enableNewArrivals(in: organizer.desktopDirectory)
+                }
+            }
+            organizer.onboardingComplete = true
+            organizer.requestAutomaticSorting(manager: manager)
+            if configureDock && organizer.canOfferDockSetup {
+                do { _ = try await organizer.setDockEnabled(true) }
+                catch { organizer.message = "Holen couldn't update the Dock, so your Dock is unchanged. You can try again in Settings → General." }
+            }
+            skipped = false
+            completed = true
+            close(false)
+        }
     }
 }
-
 /// A folded paper glider follows the user across the three steps.
 private struct ArrivalArt: View {
     let stage: Int
