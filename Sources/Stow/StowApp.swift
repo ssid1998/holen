@@ -421,7 +421,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the user presses Resume in Torrents.
     func application(_ app: NSApplication, open urls: [URL]) {
         let torrentURLs = urls.filter { $0.scheme == TorrentDefaultHandler.magnetScheme || $0.pathExtension.lowercased() == "torrent" }
-        guard !torrentURLs.isEmpty else { return }
+        // Ordinary files opened in Holen (Finder Quick Action via the
+        // `holen://open-file?path=` scheme, or `open -a Holen <file>`):
+        // front the downloads list with the matching downloads selected.
+        var filePaths: [String] = []
+        for url in urls where !torrentURLs.contains(url) {
+            if url.isFileURL {
+                filePaths.append(url.path)
+            } else if url.scheme == "holen", url.host == "open-file",
+                      let encoded = url.query?.split(separator: "=", maxSplits: 1).last,
+                      let path = String(encoded).removingPercentEncoding {
+                filePaths.append(path)
+            }
+        }
+        guard !torrentURLs.isEmpty || !filePaths.isEmpty else { return }
         let manager = torrentManager
         for url in torrentURLs {
             if url.scheme == TorrentDefaultHandler.magnetScheme {
@@ -439,7 +452,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         MainActor.assumeIsolated {
-            organizer.requestMainAction(.showTorrents)
+            if torrentURLs.isEmpty {
+                organizer.requestMainAction(.selectDownloads(paths: filePaths))
+            } else {
+                organizer.requestMainAction(.showTorrents)
+            }
         }
         NSApp.activate(ignoringOtherApps: true)
         if let window = NSApp.windows.first(where: { $0.level == .normal && $0.canBecomeMain }) {

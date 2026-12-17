@@ -10,6 +10,9 @@ public enum PendingMainAction: Equatable, Sendable {
     case showTidy
     case showOnboarding
     case showTorrents
+    /// Files opened in Holen (Finder Quick Action / `open -a`): front
+    /// the downloads list and select the matching downloads.
+    case selectDownloads(paths: [String])
 }
 
 @MainActor @Observable
@@ -44,6 +47,43 @@ public final class OrganizerModel {
     public func consumePendingMainAction() -> PendingMainAction? {
         defer { pendingMainAction = nil }
         return pendingMainAction
+    }
+
+    /// Maps opened file paths to tracked downloads: exact destination /
+    /// original path first, filename fallback second (Recent-folder
+    /// hardlinks and sorted copies share the file name, not the path).
+    public nonisolated static func matchingDownloadIDs(paths: [String], in downloads: [Download]) -> Set<UUID> {
+        let wanted = Set(paths)
+        var matched = downloads.filter { wanted.contains($0.destination.path) }
+        if matched.isEmpty {
+            let names = Set(paths.map { URL(fileURLWithPath: $0).lastPathComponent })
+            matched = downloads.filter { names.contains($0.fileName) }
+        }
+        return Set(matched.map(\.id))
+    }
+
+    static let openInHolenQuickActionVersionKey = "openInHolenQuickActionVersion"
+
+    /// Installs the bundled "Open in Holen" Finder Quick Action into
+    /// ~/Library/Services once per workflow version. Skipped silently
+    /// when the resource is absent (dev/CLI/test bundles). Deleting
+    /// the workflow manually is respected: the version stamp stays,
+    /// so Holen does not reinstall it until the workflow version bumps.
+    static func installOpenInHolenQuickAction(defaults: UserDefaults, version: Int = 1) {
+        guard defaults.integer(forKey: openInHolenQuickActionVersionKey) < version else { return }
+        let fm = FileManager.default
+        guard let source = Bundle.main.url(forResource: "Open in Holen", withExtension: "workflow", subdirectory: "QuickActions"),
+              fm.fileExists(atPath: source.path) else { return }
+        let services = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Services", isDirectory: true)
+        let destination = services.appendingPathComponent("Open in Holen.workflow", isDirectory: true)
+        do {
+            try fm.createDirectory(at: services, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+            try fm.copyItem(at: source, to: destination)
+            defaults.set(version, forKey: openInHolenQuickActionVersionKey)
+        } catch {
+            // The Quick Action is a nicety; never block launch on it.
+        }
     }
     public private(set) var showRestoreAction = false
     public var history: [UndoJournalEntry] = []
@@ -222,6 +262,9 @@ public final class OrganizerModel {
         self.planner = SweepPlanner(safetyGate: safety, mover: mover, metadataStore: metadata, configuration: config, policyStateURL: support.appendingPathComponent("sort-policy.json"), onMoved: { result in
             await MainActor.run { _ = manager.syncMovedDownload(from: result.sourceURL, to: result.destinationURL) }
         })
+        if testRoot == nil {
+            Self.installOpenInHolenQuickAction(defaults: defaults)
+        }
     }
 
     public func dockEnabled() async -> Bool { await dock.currentState()?.isActive ?? false }

@@ -81,6 +81,9 @@ cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 if [ -d Sources/Stow/Resources/Fonts ]; then
   cp -R Sources/Stow/Resources/Fonts/. "$APP/Contents/Resources/Fonts/"
 fi
+if [ -d Resources/QuickActions ]; then
+  cp -R Resources/QuickActions "$APP/Contents/Resources/"
+fi
 if [ -d "$BIN_DIR/Stow_Stow.bundle" ]; then
   cp -R "$BIN_DIR/Stow_Stow.bundle" "$APP/Contents/Resources/"
 fi
@@ -115,7 +118,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <array>
     <dict>
       <key>CFBundleURLName</key><string>com.siddhanth.stow</string>
-      <key>CFBundleURLSchemes</key><array><string>stow</string></array>
+      <key>CFBundleURLSchemes</key><array><string>stow</string><string>holen</string></array>
     </dict>
     <dict>
       <key>CFBundleURLName</key><string>com.siddhanth.stow.torrent</string>

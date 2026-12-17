@@ -57,6 +57,42 @@ final class OrganizerModelTests: XCTestCase {
         XCTAssertEqual(stillMoved, moved)
     }
 
+    func testMatchingDownloadIDsExactThenFilenameFallback() {
+        let dirA = URL(fileURLWithPath: "/tmp/holen-a", isDirectory: true)
+        let dirB = URL(fileURLWithPath: "/tmp/holen-b", isDirectory: true)
+        let first = Download(source: .direct(URL(string: "https://example.com/report.pdf")!, referrer: nil), fileName: "report.pdf", directory: dirA)
+        let second = Download(source: .direct(URL(string: "https://example.com/report.pdf")!, referrer: nil), fileName: "report.pdf", directory: dirB)
+        let other = Download(source: .direct(URL(string: "https://example.com/notes.txt")!, referrer: nil), fileName: "notes.txt", directory: dirA)
+        let downloads = [first, second, other]
+
+        // Exact destination path selects only that download.
+        XCTAssertEqual(OrganizerModel.matchingDownloadIDs(paths: [dirB.appendingPathComponent("report.pdf").path], in: downloads), [second.id])
+        // Unknown directory falls back to filename (Recent hardlink case).
+        XCTAssertEqual(OrganizerModel.matchingDownloadIDs(paths: ["/elsewhere/report.pdf"], in: downloads), [first.id, second.id])
+        // Unknown file matches nothing.
+        XCTAssertTrue(OrganizerModel.matchingDownloadIDs(paths: ["/elsewhere/nope.bin"], in: downloads).isEmpty)
+    }
+
+    func testOpenInHolenWorkflowTemplateIsValid() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let contents = root.appendingPathComponent("Resources/QuickActions/Open in Holen.workflow/Contents")
+        let infoObject = try PropertyListSerialization.propertyList(from: Data(contentsOf: contents.appendingPathComponent("Info.plist")), format: nil)
+        let info = try XCTUnwrap(infoObject as? [String: Any])
+        let services = try XCTUnwrap(info["NSServices"] as? [[String: Any]])
+        let menuItem = try XCTUnwrap(services.first?["NSMenuItem"] as? [String: Any])
+        XCTAssertEqual(menuItem["default"] as? String, "Open in Holen")
+
+        let docObject = try PropertyListSerialization.propertyList(from: Data(contentsOf: contents.appendingPathComponent("document.wflow")), format: nil)
+        let doc = try XCTUnwrap(docObject as? [String: Any])
+        let actions = try XCTUnwrap(doc["actions"] as? [[String: Any]])
+        let action = try XCTUnwrap(actions.first?["action"] as? [String: Any])
+        let params = try XCTUnwrap(action["ActionParameters"] as? [String: Any])
+        let command = try XCTUnwrap(params["COMMAND_STRING"] as? String)
+        XCTAssertTrue(command.contains("holen://open-file?path="))
+        XCTAssertEqual((params["inputMethod"] as? NSNumber)?.intValue, 1)
+    }
+
     func testSortingChoiceUsesOnlyAvailableAppleModel() {
         XCTAssertNil(OrganizerModel.classifier(enabled: false))
         XCTAssertEqual(OrganizerModel.classifier(enabled: true) != nil, AppleClassificationEngine.isAvailable)

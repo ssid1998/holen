@@ -112,6 +112,10 @@ struct MainView: View {
         case .showTidy: showingTidy = true
         case .showOnboarding: welcomeOverride = true
         case .showTorrents: sidebar = .torrents
+        case .selectDownloads(let paths):
+            sidebar = .all
+            let ids = OrganizerModel.matchingDownloadIDs(paths: paths, in: manager.downloads)
+            if !ids.isEmpty { selection = ids }
         }
     }
 
