@@ -1,5 +1,6 @@
 import AppKit
 import MDMCore
+import StowOrganizer
 import SwiftUI
 
 /// IDM's "Download File Info" dialog: where to save, what to call it, start now or later.
@@ -48,6 +49,15 @@ struct DownloadInfoView: View {
                                 .help("Choose download location")
                         }
                     }.disabled(Trial.enabled)
+                    if let suggestion = NameRecommendation.suggestedFileName(originalFileName: draft.fileName, sourceURL: draft.address, pageTitle: draft.pageTitle) {
+                        GridRow {
+                            Text("Suggested")
+                            Button("Use \(suggestion)") { draft.fileName = suggestion }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("Replace the generic filename with \(suggestion)")
+                        }
+                    }
                     GridRow {
                         Text("Description")
                         TextField("", text: $draft.note).textFieldStyle(.roundedBorder)

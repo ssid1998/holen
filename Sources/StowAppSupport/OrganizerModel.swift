@@ -44,6 +44,8 @@ public final class OrganizerModel {
     public var history: [UndoJournalEntry] = []
     public var recoveryIssues: [RecoveryIssue] = []
     public var rules: [ClassificationRule] = []
+    /// Opt-in file-aging rules, persisted as JSON in standard defaults.
+    public var agingRules: [CategoryAgingRule] = CategoryAgingRule.defaults
     public var watchDesktop = false
     public var onboardingComplete = false
     public var isWatching = false
@@ -68,6 +70,9 @@ public final class OrganizerModel {
         #endif
     }
     private var automaticTask: Task<Void, Never>?
+    private weak var automationManager: DownloadManager?
+    private var automationAttempts: [String: Date] = [:]
+    private var lastAgingSweep: Date?
     private var watcher: DirectoryWatcher?
     private var watchedRootsKey: [String] = []
     private var scanInProgress = false
@@ -82,6 +87,12 @@ public final class OrganizerModel {
     /// Builds the planner configuration from the user's saved rules and the
     /// current Media preference (Video/Audio Tier 1 homes follow it).
     public static let smartRenameKey = "smartRenameEnabled"
+    public static let autoExtractArchivesKey = "autoExtractArchivesEnabled"
+    public static let autoExtractTrashKey = "autoExtractArchiveToTrash"
+    public static let autoInstallDMGsKey = "autoInstallDMGsEnabled"
+    public static let autoInstallTrashKey = "autoInstallDMGToTrash"
+    public static let fileAgingEnabledKey = "fileAgingEnabled"
+    public static let fileAgingRulesKey = "fileAgingRules"
 
     static func makeConfiguration(userRules: [ClassificationRule]) -> Layer1Configuration {
         var config = Layer1Configuration.default
@@ -131,6 +142,10 @@ public final class OrganizerModel {
         let config = Self.makeConfiguration(userRules: rules)
         self.rulesURL = rulesURL
         self.rules = rules
+        if let data = UserDefaults.standard.data(forKey: Self.fileAgingRulesKey),
+           let decoded = try? JSONDecoder().decode([CategoryAgingRule].self, from: data) {
+            agingRules = decoded
+        }
         let dock: DockStackManager
         if let testRoot {
             dock = DockStackManager(backend: PlistFileDockBackend(plistURL: testRoot.appendingPathComponent("test-dock.plist")), supportDirectory: support, downloadsDirectory: testRoot.appendingPathComponent("Downloads"), recentDirectory: support.appendingPathComponent("Recent Downloads"), restartDock: {})
@@ -232,6 +247,22 @@ public final class OrganizerModel {
         let insertIndex = max(0, min(destination - removedBefore, remaining.count))
         remaining.insert(contentsOf: moving, at: insertIndex)
         await persistRules(remaining)
+    }
+
+    public func saveAgingRules(_ updated: [CategoryAgingRule]) {
+        agingRules = updated
+        if let data = try? JSONEncoder().encode(updated) {
+            UserDefaults.standard.set(data, forKey: Self.fileAgingRulesKey)
+        }
+    }
+
+    /// Runs the opt-in automation passes now (archive extraction, DMG
+    /// install, file aging) for the currently watched roots. No-op when
+    /// watching was never started or every feature is off.
+    public func runAutomationSweep() async {
+        guard let manager = automationManager else { return }
+        runFileAgingIfDue(manager: manager, force: true)
+        await runExtractInstallPass(manager: manager, movedDestinationsByRoot: [:])
     }
 
     public func refreshPlannerConfiguration() async {
@@ -369,6 +400,7 @@ public final class OrganizerModel {
     }
 
     public func startAutomaticSorting(manager: DownloadManager) {
+        automationManager = manager
         guard onboardingComplete else { return }
         watchingRequested = true
         guard historyRecovered else {
@@ -430,6 +462,64 @@ public final class OrganizerModel {
                 message = "Automatic sorting paused. \(failure.item.sourceURL.lastPathComponent): \(failure.errorDescription)"
                 return
             }
+            await runExtractInstallPass(manager: manager, movedDestinationsByRoot: [root: results.flatMap(\.moved).map(\.destinationURL)])
+        }
+        runFileAgingIfDue(manager: manager, force: false)
+    }
+
+    private func runFileAgingIfDue(manager: DownloadManager, force: Bool) {
+        guard UserDefaults.standard.bool(forKey: Self.fileAgingEnabledKey), !agingRules.isEmpty else { return }
+        if !force, let last = lastAgingSweep, Date().timeIntervalSince(last) < 86_400 { return }
+        lastAgingSweep = Date()
+        for root in watchedRoots(for: manager) {
+            let found = FileAging.candidates(in: root, rules: agingRules)
+            guard !found.isEmpty else { continue }
+            _ = FileAging.apply(found, root: root)
+        }
+    }
+
+    /// Opt-in post-sort automation: extract newly sorted archives and
+    /// install newly sorted DMGs. Each file (by name+size+mtime
+    /// fingerprint) is attempted at most once per five minutes, so a
+    /// still-downloading or corrupt file is retried later, not hammered.
+    private func runExtractInstallPass(manager: DownloadManager, movedDestinationsByRoot: [URL: [URL]]) async {
+        let defaults = UserDefaults.standard
+        let extractOn = defaults.bool(forKey: Self.autoExtractArchivesKey)
+        let installOn = defaults.bool(forKey: Self.autoInstallDMGsKey)
+        guard extractOn || installOn else { return }
+        let trashArchive = defaults.bool(forKey: Self.autoExtractTrashKey)
+        let trashDMG = defaults.bool(forKey: Self.autoInstallTrashKey)
+        let runningBundleIDs = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.bundleIdentifier))
+        let fm = FileManager.default
+        for root in watchedRoots(for: manager) {
+            var candidates: Set<URL> = Set(movedDestinationsByRoot[root] ?? [])
+            if let top = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) {
+                candidates.formUnion(top.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == false })
+            }
+            for url in candidates.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                      let size = values.fileSize, let modified = values.contentModificationDate else { continue }
+                let fingerprint = "\(url.lastPathComponent)|\(size)|\(modified.timeIntervalSince1970)"
+                if let attempted = automationAttempts[fingerprint], Date().timeIntervalSince(attempted) < 300 { continue }
+                let ext = url.pathExtension.lowercased()
+                if extractOn, ArchiveExtractor.isSupportedArchive(url) {
+                    automationAttempts[fingerprint] = Date()
+                    _ = try? await Task.detached(priority: .utility) {
+                        try ArchiveExtractor.extractArchive(url, moveSourceToTrash: trashArchive)
+                    }.value
+                } else if installOn, ext == "dmg" {
+                    automationAttempts[fingerprint] = Date()
+                    let appsDir = URL(fileURLWithPath: "/Applications", isDirectory: true)
+                    let outcome = try? await Task.detached(priority: .utility) {
+                        try DMGInstaller.installApps(fromDmg: url, to: appsDir) { bundleID in
+                            bundleID.map { runningBundleIDs.contains($0) } ?? false
+                        }
+                    }.value
+                    if let outcome, !outcome.installed.isEmpty, trashDMG {
+                        try? fm.trashItem(at: url, resultingItemURL: nil)
+                    }
+                }
+            }
         }
     }
 
@@ -445,6 +535,7 @@ public final class OrganizerModel {
         guard !busy, !scanInProgress else { message = "A file check is running. Please retry in a moment."; return }
         guard let plan else { return }
         busy = true
+        let planRoot = plan.rootURL
         let result = await planner.apply(plan, approvedExistingFolders: approvals)
         showRestoreAction = !result.moved.isEmpty
         let pruned = await pruneJournal()
@@ -452,6 +543,9 @@ public final class OrganizerModel {
         message = Self.applySummary(result: result, pruned: pruned)
         self.plan = nil
         busy = false
+        if let manager = automationManager {
+            await runExtractInstallPass(manager: manager, movedDestinationsByRoot: [planRoot: result.moved.map(\.destinationURL)])
+        }
     }
 
     /// Apply result text with concrete skip reasons, so a preview that

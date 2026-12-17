@@ -21,6 +21,11 @@ struct SettingsView: View {
     @AppStorage(OrganizerModel.watchDesktopKey) private var watchDesktop = false
     @AppStorage(OrganizerModel.aiSortingKey) private var aiEnabled = true
     @AppStorage(OrganizerModel.smartRenameKey) private var smartRenameEnabled = false
+    @AppStorage(OrganizerModel.autoExtractArchivesKey) private var autoExtractEnabled = false
+    @AppStorage(OrganizerModel.autoExtractTrashKey) private var autoExtractTrash = false
+    @AppStorage(OrganizerModel.autoInstallDMGsKey) private var autoInstallEnabled = false
+    @AppStorage(OrganizerModel.autoInstallTrashKey) private var autoInstallTrash = false
+    @AppStorage(OrganizerModel.fileAgingEnabledKey) private var fileAgingEnabled = false
     @State private var dockEnabled = false
     @State private var dockBusy = false
     @State private var dockMessage = ""
@@ -155,7 +160,71 @@ struct SettingsView: View {
                 Text("Preview Tidy lets you choose which existing files to move.")
                     .font(.callout).foregroundStyle(.secondary)
             }
+            Section("Automation (optional)") {
+                Toggle("Auto-extract archives", isOn: $autoExtractEnabled)
+                    .onChange(of: autoExtractEnabled) { Task { await organizer.runAutomationSweep() } }
+                if autoExtractEnabled {
+                    Toggle("Move archive to Trash after extracting", isOn: $autoExtractTrash)
+                    Text("Extraction always lands in a new folder next to the archive, with path-safety checks.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                Toggle("Auto-install apps from DMGs", isOn: $autoInstallEnabled)
+                    .onChange(of: autoInstallEnabled) { Task { await organizer.runAutomationSweep() } }
+                Text("When on, a downloaded DMG opens read-only, its app is copied to /Applications, and the disk image is ejected. Apps already installed or currently running are never overwritten.")
+                    .font(.callout).foregroundStyle(.secondary)
+                if autoInstallEnabled {
+                    Toggle("Move DMG to Trash after installing", isOn: $autoInstallTrash)
+                }
+            }
+            Section("File aging (optional)") {
+                Toggle("Move stale files automatically", isOn: $fileAgingEnabled)
+                    .onChange(of: fileAgingEnabled) { Task { await organizer.runAutomationSweep() } }
+                Text("Off by default. Each rule watches one folder under Downloads; files not touched for the chosen days are moved to Archive or to Trash. Trash always means macOS Trash, never a permanent delete.")
+                    .font(.callout).foregroundStyle(.secondary)
+                if fileAgingEnabled {
+                    ForEach(Array(organizer.agingRules.enumerated()), id: \.offset) { index, rule in
+                        HStack(spacing: 10) {
+                            TextField("Folder", text: Binding(
+                                get: { rule.folder },
+                                set: { newValue in updateAgingRule(at: index) { $0.folder = newValue } }
+                            )).frame(width: 130)
+                            Stepper("After \(rule.untouchedDays) days", value: Binding(
+                                get: { rule.untouchedDays },
+                                set: { newValue in updateAgingRule(at: index) { $0.untouchedDays = newValue } }
+                            ), in: 1...365, step: 1).frame(width: 180)
+                            Picker("Action", selection: Binding(
+                                get: { rule.action },
+                                set: { newValue in updateAgingRule(at: index) { $0.action = newValue } }
+                            )) {
+                                ForEach(CategoryAgingRule.Action.allCases, id: \.self) { action in
+                                    Text(action.label).tag(action)
+                                }
+                            }.labelsHidden().frame(width: 160)
+                            Button("Remove") { removeAgingRule(at: index) }
+                        }
+                    }
+                    Button("Add Aging Rule") { addAgingRule() }
+                }
+            }
         }.formStyle(.grouped)
+    }
+
+    private func updateAgingRule(at index: Int, _ modify: (inout CategoryAgingRule) -> Void) {
+        var rules = organizer.agingRules
+        guard rules.indices.contains(index) else { return }
+        modify(&rules[index])
+        organizer.saveAgingRules(rules)
+    }
+
+    private func addAgingRule() {
+        organizer.saveAgingRules(organizer.agingRules + [CategoryAgingRule(folder: "Documents", untouchedDays: 60, action: .archive)])
+    }
+
+    private func removeAgingRule(at index: Int) {
+        var rules = organizer.agingRules
+        guard rules.indices.contains(index) else { return }
+        rules.remove(at: index)
+        organizer.saveAgingRules(rules)
     }
 
     private var browsers: some View {

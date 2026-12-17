@@ -169,6 +169,7 @@ final class DownloadDraft {
     let request: IncomingDownload
     var directory: URL
     var fileName = ""
+    var pageTitle: String?
     var note = ""
     var sizeText = ""
     var quality = ""
@@ -204,6 +205,7 @@ final class DownloadDraft {
                 sizeText = option?.detail ?? ""
                 fileName = catalog.resolve(optionID: optionID)?.fileName ?? MediaCatalog.sanitize(catalog.info.title)
                 if let title, !title.isEmpty {
+                    pageTitle = title
                     fileName = MediaCatalog.sanitize(title) + "." + ((fileName as NSString).pathExtension.isEmpty ? "mp4" : (fileName as NSString).pathExtension)
                 }
             } catch {

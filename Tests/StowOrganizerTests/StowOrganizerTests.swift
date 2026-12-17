@@ -1851,3 +1851,251 @@ final class BinkyWave4Tests: XCTestCase {
         XCTAssertEqual(outcome.result.destinationURL.lastPathComponent, "mystery.zzz")
     }
 }
+
+final class BinkyWave45Tests: XCTestCase {
+
+    ///.zip bytes with stored (uncompressed) entries: local headers,
+    /// central directory, end record. Enough for `unzip -Z1` and ditto.
+    private func storedZip(entries: [(name: String, data: String)]) -> Data {
+        func le16(_ v: UInt16, into d: inout Data) { d.append(UInt8(v & 0xff)); d.append(UInt8((v >> 8) & 0xff)) }
+        func le32(_ v: UInt32, into d: inout Data) { for i in 0..<4 { d.append(UInt8((v >> (8 * i)) & 0xff)) } }
+        func crc32(_ data: Data) -> UInt32 {
+            var crc: UInt32 = 0xFFFF_FFFF
+            for byte in data {
+                crc ^= UInt32(byte)
+                for _ in 0..<8 { crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xEDB8_8320 : 0) }
+            }
+            return crc ^ 0xFFFF_FFFF
+        }
+        var out = Data()
+        var central = Data()
+        for entry in entries {
+            let nameData = Data(entry.name.utf8)
+            let payload = Data(entry.data.utf8)
+            let crc = crc32(payload)
+            let offset = UInt32(out.count)
+            le32(0x0403_4B50, into: &out); le16(20, into: &out); le16(0, into: &out); le16(0, into: &out)
+            le16(0, into: &out); le16(0, into: &out); le32(crc, into: &out)
+            le32(UInt32(payload.count), into: &out); le32(UInt32(payload.count), into: &out)
+            le16(UInt16(nameData.count), into: &out); le16(0, into: &out)
+            out.append(nameData); out.append(payload)
+            le32(0x0201_4B50, into: &central); le16(20, into: &central); le16(20, into: &central); le16(0, into: &central); le16(0, into: &central)
+            le16(0, into: &central); le16(0, into: &central); le32(crc, into: &central)
+            le32(UInt32(payload.count), into: &central); le32(UInt32(payload.count), into: &central)
+            le16(UInt16(nameData.count), into: &central); le16(0, into: &central); le16(0, into: &central)
+            le16(0, into: &central); le16(0, into: &central); le32(0, into: &central); le32(offset, into: &central)
+            central.append(nameData)
+        }
+        let cdStart = UInt32(out.count)
+        out.append(central)
+        le32(0x0605_4B50, into: &out); le16(0, into: &out); le16(0, into: &out)
+        le16(UInt16(entries.count), into: &out); le16(UInt16(entries.count), into: &out)
+        le32(UInt32(central.count), into: &out); le32(cdStart, into: &out); le16(0, into: &out)
+        return out
+    }
+
+    private func runTool(_ path: String, _ args: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = args
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "\(path) \(args) failed")
+    }
+
+    func testArchiveEntryValidationRejectsZipSlip() {
+        XCTAssertTrue(ArchiveExtractor.isUnsafeEntryName("../escape.txt"))
+        XCTAssertTrue(ArchiveExtractor.isUnsafeEntryName("a/../../escape.txt"))
+        XCTAssertTrue(ArchiveExtractor.isUnsafeEntryName("/absolute/path.txt"))
+        XCTAssertTrue(ArchiveExtractor.isUnsafeEntryName("a\\..\\escape.txt"))
+        XCTAssertFalse(ArchiveExtractor.isUnsafeEntryName("folder/file.txt"))
+        XCTAssertFalse(ArchiveExtractor.isUnsafeEntryName("file.txt"))
+    }
+
+    func testSafeZipExtractsAndZipSlipQuarantined() throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+
+        // Safe zip built with system ditto.
+        let srcDir = sandbox.support.appendingPathComponent("payload", isDirectory: true)
+        try fm.createDirectory(at: srcDir.appendingPathComponent("sub", isDirectory: true), withIntermediateDirectories: true)
+        try "hello holen".write(to: srcDir.appendingPathComponent("sub/hello.txt"), atomically: true, encoding: .utf8)
+        let zipURL = sandbox.downloads.appendingPathComponent("payload-\(UUID().uuidString).zip")
+        try runTool("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", srcDir.path, zipURL.path])
+
+        let extracted = try ArchiveExtractor.extractArchive(zipURL, moveSourceToTrash: false)
+        let hello = extracted.appendingPathComponent("sub/hello.txt")
+        XCTAssertEqual(try String(contentsOf: hello, encoding: .utf8), "hello holen")
+        XCTAssertTrue(fm.fileExists(atPath: zipURL.path), "source stays when trash option is off")
+
+        // Zip-slip archive crafted as raw stored-zip bytes (no external tools).
+        let slipZip = sandbox.downloads.appendingPathComponent("slip.zip")
+        try storedZip(entries: [("../escape.txt", "evil"), ("ok.txt", "ok")]).write(to: slipZip)
+        XCTAssertThrowsError(try ArchiveExtractor.extractArchive(slipZip, moveSourceToTrash: false)) { error in
+            guard case ArchiveExtractor.ExtractionError.unsafeEntry = error else {
+                return XCTFail("expected unsafeEntry, got \(error)")
+            }
+        }
+        XCTAssertFalse(fm.fileExists(atPath: sandbox.downloads.appendingPathComponent("escape.txt").path))
+        XCTAssertFalse(fm.fileExists(atPath: sandbox.support.appendingPathComponent("escape.txt").path))
+    }
+
+    func testExtractToTrashRemovesSourceOnlyAfterSuccess() throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let unique = "wav45-\(UUID().uuidString).zip"
+        let srcDir = sandbox.support.appendingPathComponent("p2", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try "data".write(to: srcDir.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        let zipURL = sandbox.downloads.appendingPathComponent(unique)
+        try runTool("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", srcDir.path, zipURL.path])
+
+        _ = try ArchiveExtractor.extractArchive(zipURL, moveSourceToTrash: true)
+        XCTAssertFalse(fm.fileExists(atPath: zipURL.path))
+        let trashed = fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").appendingPathComponent(unique)
+        XCTAssertTrue(fm.fileExists(atPath: trashed.path))
+        try fm.removeItem(at: trashed)
+    }
+
+    func testDMGSkipReasonGuards() {
+        XCTAssertEqual(
+            DMGInstaller.skipReason(appBundleID: "com.example.app", destinationExists: false) { _ in true },
+            .currentlyRunning)
+        XCTAssertEqual(
+            DMGInstaller.skipReason(appBundleID: "com.example.app", destinationExists: true) { _ in false },
+            .alreadyInstalled)
+        XCTAssertFalse(DMGInstaller.skipReason(appBundleID: nil, destinationExists: false) { _ in false } != nil)
+        // Running wins over existing: a running app must never be touched.
+        XCTAssertEqual(
+            DMGInstaller.skipReason(appBundleID: "com.example.app", destinationExists: true) { _ in true },
+            .currentlyRunning)
+    }
+
+    func testDMGInstallRoundTripInTempDestination() throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: "/usr/bin/hdiutil") else { throw XCTSkip("hdiutil unavailable") }
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+
+        let appURL = sandbox.support.appendingPathComponent("src/FakeApp.app", isDirectory: true)
+        try fm.createDirectory(at: appURL.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>com.holen.test.fake</string>
+        <key>CFBundleExecutable</key><string>FakeApp</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+        </dict></plist>
+        """
+        try plist.write(to: appURL.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+        try "".write(to: appURL.appendingPathComponent("Contents/MacOS/FakeApp"), atomically: true, encoding: .utf8)
+
+        let dmgURL = sandbox.support.appendingPathComponent("FakeApp.dmg")
+        let create = Process()
+        create.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        create.arguments = ["create", "-volname", "FakeApp", "-srcfolder", sandbox.support.appendingPathComponent("src").path, "-ov", dmgURL.path]
+        create.standardOutput = Pipe()
+        create.standardError = Pipe()
+        try create.run()
+        create.waitUntilExit()
+        guard create.terminationStatus == 0 else { throw XCTSkip("could not create test DMG") }
+
+        let appsDir = sandbox.support.appendingPathComponent("Applications", isDirectory: true)
+        let outcome = try DMGInstaller.installApps(fromDmg: dmgURL, to: appsDir) { _ in false }
+        XCTAssertEqual(outcome.installed.map(\.lastPathComponent), ["FakeApp.app"])
+        XCTAssertTrue(fm.fileExists(atPath: appsDir.appendingPathComponent("FakeApp.app/Contents/Info.plist").path))
+        XCTAssertFalse(fm.fileExists(atPath: "/Volumes/FakeApp"), "volume must be detached after install")
+
+        // Second install never overwrites: reported as already installed.
+        let second = try DMGInstaller.installApps(fromDmg: dmgURL, to: appsDir) { _ in false }
+        XCTAssertTrue(second.installed.isEmpty)
+        XCTAssertEqual(second.skipped.first?.reason, .alreadyInstalled)
+    }
+
+    func testFileAgingThresholdCandidatesAndApply() throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let now = Date()
+        let old = now.addingTimeInterval(-40 * 86_400)
+
+        let installers = sandbox.downloads.appendingPathComponent("Installers", isDirectory: true)
+        let archives = sandbox.downloads.appendingPathComponent("Archives", isDirectory: true)
+        try fm.createDirectory(at: installers, withIntermediateDirectories: true)
+        try fm.createDirectory(at: archives, withIntermediateDirectories: true)
+        let oldDMG = installers.appendingPathComponent("old.dmg")
+        let freshDMG = installers.appendingPathComponent("fresh.dmg")
+        let staleZIP = archives.appendingPathComponent("stale.zip")
+        for url in [oldDMG, freshDMG, staleZIP] {
+            try "x".write(to: url, atomically: true, encoding: .utf8)
+        }
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: oldDMG.path)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: staleZIP.path)
+
+        let trashRule = CategoryAgingRule(folder: "Installers", untouchedDays: 30, action: .trash)
+        let archiveRule = CategoryAgingRule(folder: "Archives", untouchedDays: 90, action: .archive)
+        XCTAssertTrue(FileAging.isStale(lastActivity: old, rule: trashRule, now: now))
+        XCTAssertFalse(FileAging.isStale(lastActivity: now, rule: trashRule, now: now))
+        XCTAssertFalse(FileAging.isStale(lastActivity: old, rule: CategoryAgingRule(folder: "X", untouchedDays: 0, action: .archive), now: now))
+
+        // Fresh files are never candidates (access/added dates are "now").
+        let found = FileAging.candidates(in: sandbox.downloads, rules: [trashRule, archiveRule], now: now)
+        XCTAssertTrue(found.isEmpty)
+
+        // Apply with fabricated stale candidates: archive lands in
+        // root/Archive/yyyy-MM, trash goes through the injected closure.
+        let fakeTrash = sandbox.support.appendingPathComponent("Trash", isDirectory: true)
+        try fm.createDirectory(at: fakeTrash, withIntermediateDirectories: true)
+        let candidates = [
+            FileAging.Candidate(url: oldDMG, rule: trashRule, lastActivity: old),
+            FileAging.Candidate(url: staleZIP, rule: archiveRule, lastActivity: old),
+        ]
+        let affected = FileAging.apply(candidates, root: sandbox.downloads, now: now) { url in
+            try fm.moveItem(at: url, to: fakeTrash.appendingPathComponent(url.lastPathComponent))
+        }
+        XCTAssertEqual(Set(affected), Set([oldDMG, staleZIP]))
+        XCTAssertTrue(fm.fileExists(atPath: fakeTrash.appendingPathComponent("old.dmg").path))
+        XCTAssertFalse(fm.fileExists(atPath: oldDMG.path))
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        let archived = sandbox.downloads.appendingPathComponent("Archive/\(formatter.string(from: now))/stale.zip")
+        XCTAssertTrue(fm.fileExists(atPath: archived.path), "expected \(archived.path)")
+        XCTAssertTrue(fm.fileExists(atPath: freshDMG.path), "fresh file untouched")
+
+        // Rules round-trip through Codable for persistence.
+        let decoded = try JSONDecoder().decode([CategoryAgingRule].self, from: JSONEncoder().encode(CategoryAgingRule.defaults))
+        XCTAssertEqual(decoded, CategoryAgingRule.defaults)
+    }
+
+    func testNameRecommendationForGenericNamesOnly() {
+        let stripe = NameRecommendation.suggestedFileName(
+            originalFileName: "document (3).pdf",
+            sourceURL: URL(string: "https://stripe.com/reports/monthly-invoice"),
+            pageTitle: nil)
+        XCTAssertEqual(stripe, "Monthly Invoice.pdf")
+
+        let named = NameRecommendation.suggestedFileName(
+            originalFileName: "Q4_Roadmap.pdf",
+            sourceURL: URL(string: "https://example.com/files/report.pdf"),
+            pageTitle: nil)
+        XCTAssertNil(named)
+
+        let photo = NameRecommendation.suggestedFileName(
+            originalFileName: "IMG_2041.jpg",
+            sourceURL: URL(string: "https://unsplash.com/photos/mountain-lake"),
+            pageTitle: nil)
+        XCTAssertEqual(photo, "Mountain Lake.jpg")
+
+        let titled = NameRecommendation.suggestedFileName(
+            originalFileName: "download.pdf",
+            sourceURL: URL(string: "https://example.com/x"),
+            pageTitle: "Acme Tax Summary 2026")
+        XCTAssertEqual(titled, "Acme Tax Summary.pdf")
+    }
+}
