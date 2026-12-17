@@ -259,7 +259,7 @@ public actor DockStackManager {
 
         guard let swappedData = state.swappedEntryPlistData,
               let swappedTile = try PropertyListSerialization.propertyList(from: swappedData, format: nil) as? [String: Any],
-              NSDictionary(dictionary: items[stowIdx]).isEqual(to: swappedTile) else {
+              isSameTile(items[stowIdx], swappedTile) else {
             state.isActive = false
             try saveState(state)
             return .leftUntouchedUserModified
@@ -319,14 +319,43 @@ public actor DockStackManager {
         let canonicalTarget = canonicalDirPath(URL(fileURLWithPath: targetPath))
         return items.firstIndex { item in
             guard (item["tile-type"] as? String) == "directory-tile",
-                  let tileData = item["tile-data"] as? [String: Any],
-                  let fileData = tileData["file-data"] as? [String: Any],
-                  let rawString = fileData["_CFURLString"] as? String else {
+                  let tileData = item["tile-data"] as? [String: Any] else {
                 return false
             }
-            let url = URL(string: rawString) ?? URL(fileURLWithPath: rawString)
-            return canonicalDirPath(url) == canonicalTarget
+            if let fileData = tileData["file-data"] as? [String: Any],
+               let rawString = fileData["_CFURLString"] as? String {
+                let url = URL(string: rawString) ?? URL(fileURLWithPath: rawString)
+                if canonicalDirPath(url) == canonicalTarget { return true }
+            }
+            // Fall back to the bookmark: Dock may rewrite or drop the
+            // path string, but the resolved bookmark still identifies
+            // the folder the tile points at.
+            if let book = tileData["book"] as? Data {
+                var stale = false
+                if let resolved = try? URL(resolvingBookmarkData: book, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
+                   canonicalDirPath(resolved) == canonicalTarget {
+                    return true
+                }
+            }
+            return false
         }
+    }
+
+    /// Tile identity for restore: everything must match EXCEPT the
+    /// bookmark bytes, which the Dock may regenerate on its own. Any
+    /// real change (label, path, arrangement, display style) still
+    /// counts as user-modified and is left untouched.
+    private func isSameTile(_ lhs: [String: Any], _ rhs: [String: Any]) -> Bool {
+        canonicalTile(lhs).isEqual(canonicalTile(rhs))
+    }
+
+    private func canonicalTile(_ tile: [String: Any]) -> NSDictionary {
+        var copy = tile
+        if var tileData = copy["tile-data"] as? [String: Any] {
+            tileData.removeValue(forKey: "book")
+            copy["tile-data"] = tileData
+        }
+        return NSDictionary(dictionary: copy)
     }
 
     private func canonicalDirPath(_ url: URL) -> String {

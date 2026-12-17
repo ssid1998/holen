@@ -9,6 +9,7 @@ import StowOrganizer
 public enum PendingMainAction: Equatable, Sendable {
     case showTidy
     case showOnboarding
+    case showTorrents
 }
 
 @MainActor @Observable

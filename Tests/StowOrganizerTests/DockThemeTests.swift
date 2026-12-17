@@ -55,4 +55,45 @@ final class DockThemeTests: XCTestCase {
         XCTAssertEqual(outcome, .leftUntouchedUserModified)
         XCTAssertTrue(NSDictionary(dictionary: try backend.readPersistentOthers()[0]).isEqual(to: items[0]))
     }
+
+    func testDisableRestoresWhenOnlyBookmarkBytesDiffer() async throws {
+        // The Dock may regenerate bookmark bytes on its own; that alone
+        // must not make the tile look user-modified.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads")
+        let backend = PlistFileDockBackend(plistURL: root.appendingPathComponent("dock-test.plist"))
+        let manager = DockStackManager(backend: backend, supportDirectory: root.appendingPathComponent("support"), downloadsDirectory: downloads, recentDirectory: root.appendingPathComponent("Recent"), restartDock: {}, bookmarkBuilder: { _ in Data([1]) })
+        _ = try await manager.enable()
+        var items = try backend.readPersistentOthers()
+        var data = try XCTUnwrap(items[0]["tile-data"] as? [String: Any])
+        data["book"] = Data([9, 9, 9])
+        items[0]["tile-data"] = data
+        try backend.writePersistentOthers(items)
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .removedAddedTile)
+        XCTAssertTrue(try backend.readPersistentOthers().isEmpty)
+    }
+
+    func testTileFoundByBookmarkWhenPathStringRemoved() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads")
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let backend = PlistFileDockBackend(plistURL: root.appendingPathComponent("dock-test.plist"))
+        // Real bookmark builder: the tile's book resolves to Recent.
+        let manager = DockStackManager(backend: backend, supportDirectory: root.appendingPathComponent("support"), downloadsDirectory: downloads, recentDirectory: recent, restartDock: {})
+        _ = try await manager.enable()
+        var items = try backend.readPersistentOthers()
+        var tileData = try XCTUnwrap(items[0]["tile-data"] as? [String: Any])
+        var fileData = try XCTUnwrap(tileData["file-data"] as? [String: Any])
+        fileData.removeValue(forKey: "_CFURLString")
+        tileData["file-data"] = fileData
+        items[0]["tile-data"] = tileData
+        try backend.writePersistentOthers(items)
+        let intact = try await manager.isSwappedTileIntact()
+        XCTAssertTrue(intact)
+    }
 }

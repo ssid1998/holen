@@ -264,6 +264,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             organizer.onWatchedRootsChanged = { [torrentManager] roots in
                 torrentManager.setAutoImportRoots(roots)
             }
+            // Keep the Dock Recent store in sync with finished downloads
+            // (hardlinks survive organizer moves; reconcile fixes paths).
+            Task { _ = try? await organizer.recent.reconcile(trackedDestinationPaths: Set(manager.downloads.map(\.destination.path))) }
             Task {
                 await organizer.configureAI(enabled: defaults.bool(forKey: OrganizerModel.aiSortingKey))
                 await organizer.recoverAndStart(manager: manager)
@@ -363,6 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         tag: download.tag
                     )
                 }
+                Task { try? await self.organizer.recent.add(originalURL: download.destination) }
                 popups.finished(download)
                 guard Bundle.main.bundleIdentifier != nil, !popupDefaults.bool(forKey: Popups.showCompleteKey) else { return }
                 let content = UNMutableNotificationContent()
@@ -411,6 +415,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let reference = candidates.first(where: \.isKeyWindow) ?? candidates.first(where: \.isVisible) ?? candidates.first
         guard let screen = reference?.screen ?? NSScreen.main else { return }
         window.setFrame(WindowPlacement.centeredFrame(size: window.frame.size, in: screen.visibleFrame), display: true)
+    }
+
+    /// Magnet links and .torrent files opened from the browser/Finder
+    /// (when Holen is the default torrent handler) are added PAUSED,
+    /// matching the auto-pickup safety rule: nothing downloads until
+    /// the user presses Resume in Torrents.
+    func application(_ app: NSApplication, open urls: [URL]) {
+        let torrentURLs = urls.filter { $0.scheme == TorrentDefaultHandler.magnetScheme || $0.pathExtension.lowercased() == "torrent" }
+        guard !torrentURLs.isEmpty else { return }
+        let manager = torrentManager
+        for url in torrentURLs {
+            if url.scheme == TorrentDefaultHandler.magnetScheme {
+                Task { try? await manager.addMagnet(url.absoluteString, startPaused: true) }
+            } else {
+                Task { try? await manager.addTorrentFile(url, startPaused: true) }
+            }
+        }
+        MainActor.assumeIsolated {
+            organizer.requestMainAction(.showTorrents)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = NSApp.windows.first(where: { $0.level == .normal && $0.canBecomeMain }) {
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

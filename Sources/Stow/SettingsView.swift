@@ -27,6 +27,7 @@ struct SettingsView: View {
     @AppStorage(OrganizerModel.autoInstallTrashKey) private var autoInstallTrash = false
     @AppStorage(OrganizerModel.fileAgingEnabledKey) private var fileAgingEnabled = false
     @State private var dockEnabled = false
+    @State private var torrentIsDefault = false
     @State private var dockBusy = false
     @State private var dockMessage = ""
     @State private var mediaStatus: MediaSetupStatus = .notSetUp
@@ -93,7 +94,7 @@ struct SettingsView: View {
                 #if STOW_BETA
                 Text("Drag sorted files from Recent Downloads in the menu bar. Your Dock stays unchanged.").font(.callout)
                 #else
-                Toggle("Show recent downloads in Dock (experimental)", isOn: Binding(get: { dockEnabled }, set: { enabled in
+                Toggle("Show recent downloads in Dock", isOn: Binding(get: { dockEnabled }, set: { enabled in
                     dockBusy = true
                     Task {
                         do { dockEnabled = try await organizer.setDockEnabled(enabled); dockMessage = "" }
@@ -102,8 +103,19 @@ struct SettingsView: View {
                     }
                 })).disabled(dockBusy || organizer.isIsolated)
                 if !dockMessage.isEmpty { Text(dockMessage).foregroundStyle(.secondary) }
-                Text("Turning this off restores the original Downloads stack when it has not been changed separately.").font(.caption).foregroundStyle(.secondary)
+                Text("Swaps the Dock's Downloads stack for a date-ordered Recent Downloads folder. Your original Dock setup is backed up and restored when you turn this off, unless you changed the stack yourself meanwhile.").font(.caption).foregroundStyle(.secondary)
                 #endif
+                if torrentIsDefault {
+                    Label("Holen is your default torrent app (magnet links and .torrent files).", systemImage: "checkmark.circle")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Button("Make Holen my torrent app") {
+                        Task {
+                            _ = await TorrentDefaultHandler.makeDefault()
+                            torrentIsDefault = TorrentDefaultHandler.isDefaultNow()
+                        }
+                    }
+                }
                 Stepper("Connections per download: \(manager.connectionsPerDownload)", value: $manager.connectionsPerDownload, in: 1...16)
                 Stepper("Simultaneous downloads: \(manager.maxActiveDownloads)", value: $manager.maxActiveDownloads, in: 1...8)
             }
@@ -115,6 +127,7 @@ struct SettingsView: View {
         }.formStyle(.grouped).task {
             #if !STOW_BETA
             dockEnabled = await organizer.dockEnabled()
+            torrentIsDefault = TorrentDefaultHandler.isDefaultNow()
             #endif
         }
     }

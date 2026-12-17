@@ -4,10 +4,11 @@ import MDMCore
 import StowAppSupport
 import StowOrganizer
 import SwiftUI
+import UserNotifications
 
 struct OnboardingView: View {
     enum Step: Int, CaseIterable {
-        case access, permissions, categories, browser
+        case access, permissions, categories, browser, torrents
 
         var heading: String {
             switch self {
@@ -15,6 +16,7 @@ struct OnboardingView: View {
             case .permissions: "Permissions"
             case .categories: "Pick your folders"
             case .browser: "Connect your browser"
+            case .torrents: "Torrents"
             }
         }
     }
@@ -49,6 +51,10 @@ struct OnboardingView: View {
     @State private var skipSorting = false
     @State private var downloadsAccessGranted = false
     @State private var accessibilityTrusted = false
+    @State private var torrentMagnetIsDefault = false
+    @State private var torrentFileIsDefault = false
+    @State private var notificationsBadge = "Checking…"
+    @State private var notificationsAskable = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -73,6 +79,7 @@ struct OnboardingView: View {
                             case .permissions: permissionsStep
                             case .categories: categoriesStep
                             case .browser: browserStep
+                            case .torrents: torrentsStep
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -92,7 +99,9 @@ struct OnboardingView: View {
                         } else {
                             Button("Back") {
                                 error = nil
-                                if step == .browser {
+                                if step == .torrents {
+                                    step = .browser
+                                } else if step == .browser {
                                     step = skipSorting ? .access : .categories
                                 } else if step == .categories {
                                     step = .permissions
@@ -154,6 +163,22 @@ struct OnboardingView: View {
                 badge: accessibilityTrusted ? "Allowed" : "Not granted",
                 pane: "Privacy_Accessibility"
             )
+            permissionRow(
+                icon: "bell",
+                title: "Notifications",
+                detail: "Tells you when a download finishes, even with the pop-ups off.",
+                badge: notificationsBadge,
+                pane: "Privacy_Notifications",
+                actionTitle: notificationsAskable ? "Allow" : "Open Settings",
+                action: notificationsAskable ? { requestNotificationPermission() } : nil
+            )
+            permissionRow(
+                icon: "network",
+                title: "Local Network",
+                detail: "Optional. Torrent peers and trackers on your network need it; macOS asks automatically the first time a torrent runs.",
+                badge: "Asks automatically",
+                pane: "Privacy_LocalNetwork"
+            )
             HStack {
                 Button("Skip for now") { scanCategories() }
                 Spacer()
@@ -163,7 +188,8 @@ struct OnboardingView: View {
         .onAppear { refreshPermissions() }
     }
 
-    private func permissionRow(icon: String, title: String, detail: String, badge: String, pane: String) -> some View {
+    private func permissionRow(icon: String, title: String, detail: String, badge: String, pane: String,
+                               actionTitle: String = "Open Settings", action: (() -> Void)? = nil) -> some View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: icon).frame(width: 22)
             VStack(alignment: .leading, spacing: 2) {
@@ -172,7 +198,15 @@ struct OnboardingView: View {
             }
             Spacer()
             Text(badge).font(Theme.captionFont).foregroundStyle(.secondary)
-            Button("Open Settings") { openSettingsPane(pane) }
+            Button(actionTitle) {
+                if let action { action() } else { openSettingsPane(pane) }
+            }
+        }
+    }
+
+    private func requestNotificationPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in
+            refreshPermissions()
         }
     }
 
@@ -183,11 +217,61 @@ struct OnboardingView: View {
 
     private func refreshPermissions() {
         accessibilityTrusted = AXIsProcessTrusted()
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let status = settings.authorizationStatus
+            Task { @MainActor in
+                notificationsAskable = status == .notDetermined
+                notificationsBadge = switch status {
+                case .authorized, .provisional, .ephemeral: "Allowed"
+                case .denied: "Not allowed"
+                default: "Not asked yet"
+                }
+            }
+        }
         guard !downloadsAccessGranted else { return }
         Task {
             if (try? await organizer.planner.enableNewArrivals(in: manager.downloadDirectory)) != nil {
                 downloadsAccessGranted = true
             }
+        }
+    }
+
+    private var torrentsStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Let Holen open magnet links and .torrent files from your browser and Finder. Opened torrents are added paused — nothing downloads until you press Resume in Torrents.")
+                .font(.system(size: 16)).lineSpacing(3)
+            Label(torrentMagnetIsDefault ? "Magnet links open in Holen" : "Magnet links: not set yet",
+                  systemImage: torrentMagnetIsDefault ? "checkmark.circle.fill" : "circle")
+            Label(torrentFileIsDefault ? ".torrent files open in Holen" : ".torrent files: not set yet",
+                  systemImage: torrentFileIsDefault ? "checkmark.circle.fill" : "circle")
+            HStack {
+                Button("Make Holen my torrent app") { makeDefaultTorrentApp() }
+                    .disabled((torrentMagnetIsDefault && torrentFileIsDefault) || organizer.isIsolated)
+                Spacer()
+                Button("Refresh") { refreshTorrentDefaults() }
+            }
+            if organizer.isIsolated {
+                Text("This setup is skipped in the temporary test copy.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Text("You can change this later in Settings. Skipping is fine — .torrent files that land in Downloads are still picked up paused.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        .onAppear { refreshTorrentDefaults() }
+    }
+
+    private func refreshTorrentDefaults() {
+        let ownID = TorrentDefaultHandler.ownBundleID
+        torrentMagnetIsDefault = !ownID.isEmpty && TorrentDefaultHandler.currentMagnetHandlerBundleID() == ownID
+        torrentFileIsDefault = !ownID.isEmpty && TorrentDefaultHandler.currentTorrentHandlerBundleID() == ownID
+    }
+
+    private func makeDefaultTorrentApp() {
+        working = true
+        Task {
+            _ = await TorrentDefaultHandler.makeDefault()
+            working = false
+            refreshTorrentDefaults()
         }
     }
 
@@ -203,7 +287,7 @@ struct OnboardingView: View {
             if !organizer.isIsolated { Toggle("Also watch Desktop", isOn: $watchDesktop) }
             #endif
             if organizer.canOfferDockSetup {
-                Toggle("Show Recent Downloads in the Dock (experimental)", isOn: $configureDock)
+                Toggle("Show Recent Downloads in the Dock", isOn: $configureDock)
             }
         }
     }
@@ -269,7 +353,9 @@ struct OnboardingView: View {
                 step = .browser
             }.disabled(review == nil)
         case .browser:
-            Button(connected || organizer.isIsolated ? "Open Holen" : "Continue without connecting") {
+            Button("Continue") { step = .torrents }
+        case .torrents:
+            Button(connected || organizer.isIsolated ? "Open Holen" : "Finish") {
                 if skipSorting { skipped = true; close(false) } else { confirmCategories() }
             }
         }

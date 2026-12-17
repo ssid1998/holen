@@ -106,11 +106,12 @@ struct MainView: View {
     /// onboarding finishes, instead of being lost or bypassing setup.
     private func consumePendingMainAction() {
         guard let action = organizer.pendingMainAction else { return }
-        if action == .showTidy && welcomeShowing { return }
+        if action != .showOnboarding && welcomeShowing { return }
         _ = organizer.consumePendingMainAction()
         switch action {
         case .showTidy: showingTidy = true
         case .showOnboarding: welcomeOverride = true
+        case .showTorrents: sidebar = .torrents
         }
     }
 

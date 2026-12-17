@@ -117,6 +117,23 @@ cat > "$APP/Contents/Info.plist" <<PLIST
       <key>CFBundleURLName</key><string>com.siddhanth.stow</string>
       <key>CFBundleURLSchemes</key><array><string>stow</string></array>
     </dict>
+    <dict>
+      <key>CFBundleURLName</key><string>com.siddhanth.stow.torrent</string>
+      <key>CFBundleURLSchemes</key><array><string>magnet</string></array>
+    </dict>
+  </array>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.siddhanth.stow.torrent</string>
+      <key>UTTypeDescription</key><string>BitTorrent torrent file</string>
+      <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key><array><string>torrent</string></array>
+        <key>public.mime-type</key><array><string>application/x-bittorrent</string></array>
+      </dict>
+    </dict>
   </array>
 </dict>
 </plist>
@@ -126,6 +143,7 @@ if [ "${STOW_TRIAL:-0}" = 1 ]; then
   plutil -replace CFBundleIdentifier -string com.siddhanth.stow.trial "$APP/Contents/Info.plist"
   plutil -replace CFBundleDisplayName -string "Holen Trial" "$APP/Contents/Info.plist"
   plutil -remove CFBundleURLTypes "$APP/Contents/Info.plist"
+  plutil -remove UTImportedTypeDeclarations "$APP/Contents/Info.plist"
   mv "$APP" "$OUTPUT_DIR/Holen Trial.app"
   APP="$OUTPUT_DIR/Holen Trial.app"
 fi
