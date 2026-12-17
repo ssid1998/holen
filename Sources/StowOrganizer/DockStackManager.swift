@@ -160,7 +160,7 @@ public actor DockStackManager {
     private let bookmarkBuilder: @Sendable (URL) -> Data?
     private let dockProcessIDProvider: @Sendable () -> Int32?
     private let settleAfterRestartHandler: @Sendable (Int32?) -> Void
-    private let maxEnableRestartAttempts: Int
+    private let maxRestartAttempts: Int
     private let adoptionGraceBeforeRestart: TimeInterval
 
     public init(
@@ -211,7 +211,7 @@ public actor DockStackManager {
             // the post-restart readback in commitEnable still verifies.
             self.settleAfterRestartHandler = { _ in }
         }
-        self.maxEnableRestartAttempts = max(1, maxEnableRestartAttempts)
+        self.maxRestartAttempts = max(1, maxEnableRestartAttempts)
         // Real Dock only: a brief pause between the verified write and
         // the restart lets the running Dock adopt the new tiles into
         // memory, so its exit-time preference write carries them
@@ -372,8 +372,31 @@ public actor DockStackManager {
         return state
     }
 
+    /// Merges a disable rewrite into the *current* Dock items for a
+    /// retry: every tile identical to Holen's swapped tile is removed,
+    /// or the first such slot is replaced with the restored original.
+    /// Unrelated tiles in `current` are preserved exactly.
+    private func mergedDisableItems(current: [[String: Any]], swappedTile: [String: Any], restoredTile: [String: Any]?) -> [[String: Any]] {
+        var result = current
+        let swappedIndexes = result.indices.filter { isSameTile(result[$0], swappedTile) }
+        guard let first = swappedIndexes.first else { return result }
+        if let restoredTile {
+            result[first] = restoredTile
+            for index in swappedIndexes.dropFirst().reversed() {
+                result.remove(at: index)
+            }
+        } else {
+            for index in swappedIndexes.reversed() {
+                result.remove(at: index)
+            }
+        }
+        return result
+    }
+
     /// Restores ONLY the saved original Downloads tile (or removes the added tile), preserving any unrelated
     /// Dock changes made while Stow was active. If the user altered/removed the tile themselves, leaves the Dock untouched.
+    /// The restore is verified after the Dock restart with bounded
+    /// rewrite/retry, mirroring `commitEnable` (see inline notes).
     @discardableResult
     public func disable() throws -> DockDisableOutcome {
         guard var state = loadState(), state.isActive else {
@@ -413,23 +436,74 @@ public actor DockStackManager {
         }
 
         let outcome: DockDisableOutcome
+        var restoredTileForVerify: [String: Any]?
         if state.addedNewTile || downloadsElsewhere {
             newItems.remove(at: stowIdx)
             outcome = .removedAddedTile
         } else if let data = state.originalEntryPlistData,
                   let restoredTile = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
             newItems[stowIdx] = restoredTile
+            restoredTileForVerify = restoredTile
             outcome = .restoredOriginal
         } else {
             newItems.remove(at: stowIdx)
             outcome = .removedAddedTile
         }
 
-        try backend.writePersistentOthers(newItems)
-        state.isActive = false
-        try saveState(state)
-        restartDockHandler()
-        return outcome
+        // Mirrors commitEnable's restart race handling (live QA:
+        // disable reverted on 1 of 4 runs when the outgoing Dock
+        // wrote its stale tiles back over the restore). The write is
+        // verified before the restart, the Dock settles (new PID)
+        // after it, and the result is read back: the swapped tile
+        // must be gone and, for a restore, the original tile present.
+        // A reverted write is merged into the current items and
+        // retried, bounded by maxRestartAttempts. State is marked
+        // inactive only after a verified post-restart readback; any
+        // failure leaves it active so the user can retry disable.
+        func disableIsVerified(in items: [[String: Any]]) -> Bool {
+            if items.contains(where: { isSameTile($0, swappedTile) }) { return false }
+            if outcome == .restoredOriginal, let restoredTileForVerify {
+                return items.contains { isSameTile($0, restoredTileForVerify) }
+            }
+            return true
+        }
+
+        var itemsToWrite = newItems
+        var attempt = 0
+        while attempt < maxRestartAttempts {
+            attempt += 1
+            try backend.writePersistentOthers(itemsToWrite)
+            let preRestart = try backend.readPersistentOthers()
+            guard disableIsVerified(in: preRestart) else {
+                throw DockStackError.invalidDockPreferences
+            }
+            if adoptionGraceBeforeRestart > 0 {
+                Thread.sleep(forTimeInterval: adoptionGraceBeforeRestart)
+            }
+            let pidBeforeRestart = dockProcessIDProvider()
+            restartDockHandler()
+            settleAfterRestartHandler(pidBeforeRestart)
+
+            let postRestart: [[String: Any]]
+            do {
+                postRestart = try backend.readPersistentOthers()
+            } catch {
+                if attempt >= maxRestartAttempts { throw error }
+                itemsToWrite = newItems
+                continue
+            }
+            if disableIsVerified(in: postRestart) {
+                state.isActive = false
+                try saveState(state)
+                return outcome
+            }
+            itemsToWrite = mergedDisableItems(
+                current: postRestart,
+                swappedTile: swappedTile,
+                restoredTile: outcome == .restoredOriginal ? restoredTileForVerify : nil
+            )
+        }
+        throw DockStackError.invalidDockPreferences
     }
 
     // MARK: - Tile Helpers
@@ -568,7 +642,7 @@ public actor DockStackManager {
     /// does not prove the tile stuck. After each restart this therefore
     /// settles (waits for the new Dock PID), reads back again, and if
     /// the tile was reverted, rewrites it merged into the current items
-    /// and restarts once more, bounded by `maxEnableRestartAttempts`.
+    /// and restarts once more, bounded by `maxRestartAttempts`.
     /// A write/readback failure before any restart rolls preferences
     /// and state back immediately; exhausting the retries does the
     /// same and throws.
@@ -590,7 +664,7 @@ public actor DockStackManager {
 
         var itemsToWrite = newItems
         var attempt = 0
-        while attempt < maxEnableRestartAttempts {
+        while attempt < maxRestartAttempts {
             attempt += 1
             do {
                 try backend.writePersistentOthers(itemsToWrite)
@@ -614,7 +688,7 @@ public actor DockStackManager {
             do {
                 postRestart = try backend.readPersistentOthers()
             } catch {
-                if attempt >= maxEnableRestartAttempts {
+                if attempt >= maxRestartAttempts {
                     rollback()
                     throw error
                 }
