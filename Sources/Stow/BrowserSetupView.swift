@@ -2,52 +2,35 @@ import AppKit
 import MDMCore
 import SwiftUI
 
+enum BrowserSetupVariant {
+    case settings, onboarding
+}
+
 struct BrowserSetupView: View {
     let authStore: BridgeAuthStore
+    var variant: BrowserSetupVariant = .settings
     var connectionChanged: (Bool) -> Void = { _ in }
 
+    @Environment(\.colorScheme) private var scheme
     @State private var rows: [BrowserRowModel] = []
     @State private var isChecking = false
     @State private var connectTarget: InstalledBrowser?
     @State private var manageTargetID: String?
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if rows.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("No supported browsers found in Applications.")
-                        .foregroundStyle(.secondary)
-                    if extensionInstalled {
-                        HStack(spacing: 8) {
-                            Button("Show Extension Folder") {
-                                NSWorkspace.shared.activateFileViewerSelecting([ExtensionInstaller.installedURL])
-                            }
-                            Button("Copy Path") { copy(ExtensionInstaller.installedURL.path) }
-                        }
-                    }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                        if index > 0 {
-                            Divider()
-                        }
-                        browserRow(row)
-                    }
-                }
-            }
+    private var surfaceColor: Color {
+        scheme == .dark ? Color(hex: "262626") : Color(hex: "F6F6F6")
+    }
 
-            HStack(alignment: .firstTextBaseline) {
-                Text("Connect Holen in each browser you use.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 12)
-                Button("Refresh") {
-                    Task { await refresh(showChecking: true) }
-                }
-                .buttonStyle(.borderless)
-                .font(.callout)
-                .accessibilityLabel("Refresh browsers")
+    private let hairlineColor = Color.primary.opacity(0.08)
+    private var accentTint: Color { scheme == .dark ? Color(hex: "F59E0B") : Color(hex: "B45309") }
+    private var successTint: Color { scheme == .dark ? Color(hex: "30D158") : Color(hex: "1F883D") }
+
+    var body: some View {
+        Group {
+            if variant == .onboarding {
+                onboardingBody
+            } else {
+                settingsBody
             }
         }
         .font(.callout)
@@ -86,6 +69,152 @@ struct BrowserSetupView: View {
                     onDismiss: { manageTargetID = nil }
                 )
             }
+        }
+    }
+
+    private var settingsBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if rows.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No supported browsers found in Applications.")
+                        .foregroundStyle(.secondary)
+                    if extensionInstalled {
+                        HStack(spacing: 8) {
+                            Button("Show Extension Folder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([ExtensionInstaller.installedURL])
+                            }
+                            Button("Copy Path") { copy(ExtensionInstaller.installedURL.path) }
+                        }
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        if index > 0 {
+                            Divider()
+                        }
+                        browserRow(row)
+                    }
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline) {
+                Text("Connect Holen in each browser you use.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 12)
+                Button("Refresh") {
+                    Task { await refresh(showChecking: true) }
+                }
+                .buttonStyle(.borderless)
+                .font(.callout)
+                .accessibilityLabel("Refresh browsers")
+            }
+        }
+    }
+
+    private var onboardingBody: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if rows.isEmpty {
+                HStack(spacing: 12) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("No supported browsers found")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text("You can connect one later in Settings.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10).fill(surfaceColor))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(hairlineColor, lineWidth: 1))
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        if index > 0 {
+                            Rectangle().fill(hairlineColor).frame(height: 1)
+                        }
+                        onboardingBrowserRow(row)
+                    }
+                }
+                .background(RoundedRectangle(cornerRadius: 10).fill(surfaceColor))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(hairlineColor, lineWidth: 1))
+            }
+
+            HStack(alignment: .firstTextBaseline) {
+                Button("Refresh browsers") {
+                    Task { await refresh(showChecking: true) }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(accentTint)
+                .accessibilityLabel("Refresh browsers")
+                Spacer(minLength: 10)
+                Text("Skipping is fine — ~/Downloads is always watched")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func onboardingBrowserRow(_ row: BrowserRowModel) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            browserIcon(for: row)
+                .frame(width: 32, height: 32)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                Text(onboardingSubtitle(for: row))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            if isConnected(row.state) {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                    Text("Connected")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .foregroundStyle(successTint)
+            } else {
+                rowAction(for: row)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    private func isConnected(_ state: BrowserConnectionState) -> Bool {
+        if case .connected = state { return true }
+        return false
+    }
+
+    private func onboardingSubtitle(for row: BrowserRowModel) -> String {
+        switch row.state {
+        case .connected:
+            if row.title == "Search" {
+                return "Native right-click “Download with Holen” active"
+            }
+            return "Extension ready · Leave “Capture browser downloads” on"
+        case .pairedInactive:
+            return row.state.statusText
+        case .checking:
+            return "Checking…"
+        case .notConnected:
+            return "Not connected yet"
+        case .setupUnavailable:
+            return row.state.statusText
         }
     }
 

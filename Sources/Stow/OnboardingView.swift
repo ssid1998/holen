@@ -5,6 +5,8 @@ import StowOrganizer
 import SwiftUI
 import UserNotifications
 
+// MARK: - Onboarding v2 (620 × 520 single-window setup)
+
 struct OnboardingView: View {
     enum Step: Int, CaseIterable {
         case access, permissions, categories, browser, finishing
@@ -15,12 +17,12 @@ struct OnboardingView: View {
             case .permissions: "Permissions"
             case .categories: "Sort your Downloads"
             case .browser: "Connect your browser"
-            case .finishing: "Finishing touches"
+            case .finishing: "Start from your Dock"
             }
         }
     }
 
-    enum SortPhase {
+    enum SortPhase: Equatable {
         case idle, scanning, proposal, noAccess, empty, sorting, result, undone, skipped, failed
     }
 
@@ -35,6 +37,20 @@ struct OnboardingView: View {
         var isExisting = false
         var classifierDestinations: [String] = []
         var isAdded = false
+    }
+
+    struct DropJob: Equatable {
+        let fileName: String
+        let folder: String
+        let bucketIndex: Int
+    }
+
+    struct ActiveDrop: Identifiable {
+        let id = UUID()
+        let fileName: String
+        let folder: String
+        let bucketIndex: Int
+        var flying = false
     }
 
     let authStore: BridgeAuthStore
@@ -78,6 +94,17 @@ struct OnboardingView: View {
     @State private var undoRestoredCount = 0
     @State private var undoFailureCount = 0
 
+    // Sorting stage animation state (confirmed moves only).
+    @State private var bucketNames: [String] = []
+    @State private var bucketCounts: [String: Int] = [:]
+    @State private var pendingDropJobs: [DropJob] = []
+    @State private var activeDrops: [ActiveDrop] = []
+    @State private var dropPumpRunning = false
+    @State private var animatedDropCount = 0
+    @State private var pulseFolder: String?
+    @State private var latestMovedFileName = ""
+    @State private var showAllTidyToast = false
+
     @State private var torrentMagnetInfo = TorrentDefaultHandler.HandlerInfo(bundleID: nil, displayName: nil)
     @State private var torrentFileInfo = TorrentDefaultHandler.HandlerInfo(bundleID: nil, displayName: nil)
     @State private var torrentBothDefault = false
@@ -90,6 +117,8 @@ struct OnboardingView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var palette: OnbPalette { OnbPalette(scheme: scheme) }
+
     private var relocationReason: AppLaunchLocation.Reason? {
         guard !organizer.isIsolated else { return nil }
         return AppLaunchLocation.relocationReason(bundlePath: Bundle.main.bundlePath, homeDirectoryPath: NSHomeDirectory())
@@ -99,80 +128,103 @@ struct OnboardingView: View {
         relocationReason != nil && !relocationDismissed
     }
 
-    private var displayHeading: String {
-        if showRelocation { return "Move Holen to Applications" }
-        if step == .categories {
-            switch sortPhase {
-            case .sorting: return "Sorting your Downloads"
-            case .result, .undone: return "Downloads sorted"
-            default: return "Sort your Downloads"
-            }
-        }
-        return step.heading
-    }
-
     private var selectedSortCount: Int {
         drafts.filter(\.selected).reduce(0) { $0 + $1.count }
     }
 
     var body: some View {
         GeometryReader { proxy in
-            HStack(spacing: 0) {
-                ArrivalArt(stage: step.rawValue)
-                    .frame(width: proxy.size.width * 0.41)
-                    .clipped()
-                VStack(alignment: .leading, spacing: 18) {
-                    if !showRelocation {
-                        HStack(spacing: 6) {
-                            ForEach(Step.allCases, id: \.self) { item in
-                                Capsule().fill(item.rawValue <= step.rawValue ? Color.primary : .secondary.opacity(0.25))
-                                    .frame(width: 26, height: 4)
-                            }
-                            Text("\(step.rawValue + 1) of \(Step.allCases.count)").font(.callout).foregroundStyle(.secondary)
-                        }.accessibilityElement(children: .combine)
-                    }
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
-                            Text(displayHeading).font(Theme.headingFont(size: 32)).accessibilityAddTraits(.isHeader)
-                            if showRelocation {
-                                relocationStep
-                            } else {
-                                switch step {
-                                case .access: accessStep
-                                case .permissions: permissionsStep
-                                case .categories: sortStep
-                                case .browser: browserStep
-                                case .finishing: finishingStep
-                                }
-                            }
+        ZStack(alignment: .bottom) {
+            palette.bg.ignoresSafeArea()
+
+            if step == .access && !showRelocation {
+                RadialGradient(
+                    colors: [palette.amber.opacity(scheme == .dark ? 0.20 : 0.10), .clear],
+                    center: .center, startRadius: 0, endRadius: 260
+                )
+                .frame(width: 540, height: 320)
+                .blur(radius: 18)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .offset(y: -86)
+                .allowsHitTesting(false)
+            }
+
+            if showRelocation {
+                relocationPage
+            } else {
+                switch step {
+                case .access:
+                    standardPage(stepNumber: 1) {
+                        accessPageContent
+                    } leading: {
+                        Button("Skip sorting") {
+                            skipSorting = true
+                            error = nil
+                            step = .browser
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(4)
-                        .disabled(working)
-                    }.id(step)
-                    if let error {
-                        Label(error, systemImage: "exclamationmark.circle").font(.callout)
-                    }
-                    HStack {
-                        leftAction
-                        Spacer()
-                        if working { ProgressView().controlSize(.small).accessibilityLabel("Working") }
-                        nextAction.buttonStyle(.borderedProminent).tint(Color(hex: "254942"))
+                        .buttonStyle(OnbQuietButtonStyle(palette: palette))
+                    } trailing: {
+                        Button("Allow folder access", action: grantAccess)
+                            .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
                             .keyboardShortcut(.defaultAction)
-                    }.controlSize(.large).disabled(working)
+                    }
+                case .permissions:
+                    standardPage(stepNumber: 2) {
+                        permissionsPageContent
+                    } leading: {
+                        Button("Back") { goBack() }
+                            .buttonStyle(OnbSecondaryButtonStyle(palette: palette))
+                    } trailing: {
+                        Button("Continue") { scanCategories() }
+                            .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
+                            .keyboardShortcut(.defaultAction)
+                    }
+                case .categories:
+                    standardPage(stepNumber: 3) {
+                        sortPageContent
+                    } leading: {
+                        sortLeadingActions
+                    } trailing: {
+                        sortPrimaryAction
+                    }
+                case .browser:
+                    standardPage(stepNumber: 4) {
+                        browserPageContent
+                    } leading: {
+                        Button("Back") { goBack() }
+                            .buttonStyle(OnbSecondaryButtonStyle(palette: palette))
+                    } trailing: {
+                        Button("Continue") { step = .finishing }
+                            .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
+                            .keyboardShortcut(.defaultAction)
+                    }
+                case .finishing:
+                    finishingPage
                 }
-                // No fixed height cap: at the default window size the sort
-                // proposal (heading + intro + every census row + notes) must
-                // fit above the button bar without scrolling (QA 17 Dec:
-                // the old 415pt cap pushed Others/Add-folder below the fold).
-                .frame(maxWidth: 470, maxHeight: max(0, proxy.size.height - 80))
-                .padding(.horizontal, 34)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if showAllTidyToast {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(palette.success)
+                    Text("All tidy.")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(palette.primary)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+                .background(Capsule().fill(palette.surface))
+                .overlay(Capsule().stroke(palette.hairline, lineWidth: 1))
+                .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+                .padding(.bottom, 74)
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                .accessibilityElement(children: .combine)
             }
         }
-        .background(Theme.bgPage(scheme))
+        .frame(width: proxy.size.width, height: proxy.size.height)
+        }
         .ignoresSafeArea(.container, edges: .top)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: step)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: step)
         .onAppear {
             watchDesktop = watchDesktopPreference
             aiEnabled = aiEnabledPreference
@@ -183,38 +235,107 @@ struct OnboardingView: View {
         }
     }
 
-    @ViewBuilder private var leftAction: some View {
-        if showRelocation {
-            if relocationFailed {
-                Button("Open Applications") {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true))
-                }
-            } else {
-                Button("Not now") { relocationDismissed = true }
-            }
-        } else if step == .categories && sortPhase == .sorting {
+    // MARK: - Shared page chrome
+
+    @ViewBuilder
+    private var sortLeadingActions: some View {
+        if case .sorting = sortPhase {
             EmptyView()
-        } else if step == .access {
+        } else if case .result = sortPhase, batchID != nil {
+            Button("Undo sort") { undoInitialSort() }
+                .buttonStyle(OnbSecondaryButtonStyle(palette: palette))
+        } else if case .proposal = sortPhase {
+            Button("Back") { goBack() }
+                .buttonStyle(OnbSecondaryButtonStyle(palette: palette))
             Button("Skip sorting") {
                 skipSorting = true
                 error = nil
-                step = .browser
+                sortPhase = .skipped
             }
-        } else if step == .categories && sortPhase == .result && batchID != nil {
-            Button("Undo sort") { undoInitialSort() }
-        } else if step == .categories && sortPhase == .proposal {
-            HStack(spacing: 16) {
-                Button("Back") { goBack() }
-                Button("Skip sorting") {
-                    skipSorting = true
-                    error = nil
-                    sortPhase = .skipped
-                }
-            }
+            .buttonStyle(OnbQuietButtonStyle(palette: palette))
         } else {
             Button("Back") { goBack() }
+                .buttonStyle(OnbSecondaryButtonStyle(palette: palette))
         }
     }
+
+    @ViewBuilder
+    private var sortPrimaryAction: some View {
+        switch sortPhase {
+        case .idle, .scanning:
+            Button("Looking through Downloads…") {}
+                .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
+                .disabled(true)
+        case .proposal:
+            if selectedSortCount == 0 {
+                Button("Continue") { step = .browser }
+                    .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
+                    .keyboardShortcut(.defaultAction)
+            } else {
+                Button("Sort \(selectedSortCount) \(fileWord(selectedSortCount))") { performInitialSort() }
+                    .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
+                    .keyboardShortcut(.defaultAction)
+            }
+        case .sorting:
+            Text("Sorting…")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(palette.muted)
+        case .failed:
+            Button("Try again") { performInitialSort() }
+                .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
+                .keyboardShortcut(.defaultAction)
+        case .empty, .noAccess, .skipped, .result, .undone:
+            Button("Continue") {
+                connected = false
+                if sortPhase == .noAccess || sortPhase == .skipped { skipSorting = true }
+                step = .browser
+            }
+            .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
+            .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    private func standardPage<Content: View, Leading: View, Trailing: View>(
+        stepNumber: Int,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder leading: () -> Leading,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        VStack(spacing: 0) {
+            content()
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if let error {
+                Label(error, systemImage: "exclamationmark.circle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color(hex: "F87171"))
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Rectangle().fill(palette.hairline).frame(height: 1)
+            HStack(spacing: 10) {
+                ProgressDots(current: stepNumber, total: Step.allCases.count, palette: palette)
+                Spacer(minLength: 8)
+                leading()
+                if working {
+                    ProgressView().controlSize(.small).accessibilityLabel("Working")
+                }
+                trailing()
+            }
+            .padding(.horizontal, 24)
+            .frame(height: 58)
+        }
+    }
+
+    private func pageTitle(_ text: String, size: CGFloat = 22) -> some View {
+        Text(text)
+            .font(Theme.headingFont(size: size))
+            .foregroundStyle(palette.primary)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func fileWord(_ count: Int) -> String { count == 1 ? "file" : "files" }
+    private func folderWord(_ count: Int) -> String { count == 1 ? "folder" : "folders" }
 
     private func goBack() {
         error = nil
@@ -242,38 +363,184 @@ struct OnboardingView: View {
         return nil
     }
 
-    private var accessStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Holen sorts your downloads into folders, on this Mac.")
-                .font(.system(size: 16)).lineSpacing(3)
-            Label(organizer.isIsolated ? "Downloads · Temporary files" : manager.downloadDirectory.path, systemImage: "folder")
-                .textSelection(.enabled)
+    private var accessPageContent: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            OnbAppIcon(size: 68)
+                .padding(.bottom, 14)
+            pageTitle("Welcome to Holen", size: 26)
+            Text("A Mac download manager with torrents built in.\nYour Downloads folder stays tidy.")
+                .font(.system(size: 13))
+                .foregroundStyle(palette.secondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(2)
+                .padding(.top, 6)
+
+            HStack(spacing: 0) {
+                featureCell(icon: "arrow.down.circle", label: "Download manager")
+                Rectangle().fill(palette.hairline).frame(width: 1, height: 22)
+                featureCell(icon: "arrow.up.arrow.down.circle", label: "Torrents, built in")
+                Rectangle().fill(palette.hairline).frame(width: 1, height: 22)
+                featureCell(icon: "folder", label: "Auto-sort")
+            }
+            .frame(maxWidth: 470)
+            .frame(height: 40)
+            .background(RoundedRectangle(cornerRadius: 10).fill(palette.surface))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.hairline, lineWidth: 1))
+            .padding(.top, 20)
+
+            HStack(spacing: 7) {
+                Image(systemName: "folder")
+                    .font(.system(size: 11, weight: .medium))
+                Text("Watches ~/Downloads · Existing folders untouched · 1-click Undo")
+                    .font(.system(size: 11.5))
+            }
+            .foregroundStyle(palette.secondary)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(RoundedRectangle(cornerRadius: 8).fill(palette.surface.opacity(0.7)))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.hairline, lineWidth: 1))
+            .padding(.top, 8)
+
+            #if !STOW_BETA
+            if !organizer.isIsolated {
+                Toggle("Also watch Desktop", isOn: $watchDesktop)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.muted)
+                    .padding(.top, 10)
+            }
+            #endif
+
             if let appLocationNotice {
                 Label(appLocationNotice, systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 8)
             }
-            Divider()
-            #if !STOW_BETA
-            if !organizer.isIsolated { Toggle("Also watch Desktop", isOn: $watchDesktop) }
-            #endif
+            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, 28)
+        .padding(.top, 34)
+    }
+
+    private func featureCell(icon: String, label: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.amber)
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(palette.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Step 0: Move to Applications (pre-Welcome safety screen)
 
-    private var relocationStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath))
-                .resizable().interpolation(.high)
-                .frame(width: 64, height: 64)
-                .accessibilityHidden(true)
-            Text("Move Holen to your Applications folder so permissions and default-app settings stick.")
-                .font(.system(size: 16)).lineSpacing(3)
+    private var relocationMessage: String {
+        switch relocationReason {
+        case .downloadsFolder:
+            return "Holen is running from Downloads. Moving it to Applications keeps it there and lets permissions and default-app settings stick."
+        case .appTranslocation:
+            return "macOS opened Holen from a temporary location. Moving it to Applications prevents macOS from resetting your folder permissions on restart."
+        default:
+            return "Holen is running from a disk image. Moving it to Applications prevents macOS from resetting your folder permissions on restart."
+        }
+    }
+
+    private var relocationPage: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            HStack(spacing: 16) {
+                OnbAppIcon(size: 64)
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(palette.amber)
+                Image(nsImage: NSWorkspace.shared.icon(forFile: "/Applications"))
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 68, height: 68)
+                    .accessibilityHidden(true)
+            }
+            pageTitle("Move Holen to Applications", size: 26)
+                .padding(.top, 14)
+            Text(relocationFailed
+                 ? "Couldn't move automatically. Drag Holen into Applications, then open it from there."
+                 : relocationMessage)
+                .font(.system(size: 13))
+                .foregroundStyle(palette.secondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(2)
+                .frame(maxWidth: 430)
+                .padding(.top, 6)
+
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.shield")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.secondary)
+                Text("Copies to /Applications/Holen.app")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.primary)
+                Spacer(minLength: 8)
+                Text("Relaunches cleanly")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.muted)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .frame(maxWidth: 390)
+            .background(RoundedRectangle(cornerRadius: 9).fill(palette.surface))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.hairline, lineWidth: 1))
+            .padding(.top, 16)
+            Spacer(minLength: 0)
+
+            Rectangle().fill(palette.hairline).frame(height: 1)
+            HStack(spacing: 10) {
+                Text("Pre-setup check")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.muted)
+                Spacer()
+                relocationLeadingButton
+                if working {
+                    ProgressView().controlSize(.small).accessibilityLabel("Working")
+                }
+                relocationPrimaryButton
+            }
+            .padding(.horizontal, 24)
+            .frame(height: 58)
+        }
+        .padding(.top, 34)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder private var relocationLeadingButton: some View {
+        if relocationFailed {
+            Button("Open Applications") {
+                NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true))
+            }
+            .buttonStyle(OnbQuietButtonStyle(palette: palette))
+        } else {
+            Button("Skip for now") { relocationDismissed = true }
+                .buttonStyle(OnbQuietButtonStyle(palette: palette))
+        }
+    }
+
+    @ViewBuilder private var relocationPrimaryButton: some View {
+        Button(relocationFailed ? "Continue for now" : (relocationWorking ? "Moving…" : "Move & Relaunch")) {
             if relocationFailed {
-                Text("Couldn't move automatically. Drag Holen into Applications, then open it from there.")
-                    .font(.callout).foregroundStyle(.secondary)
+                relocationDismissed = true
+            } else {
+                moveToApplications()
             }
         }
+        .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
+        .keyboardShortcut(.defaultAction)
+        .disabled(relocationWorking)
     }
 
     private func moveToApplications() {
@@ -299,63 +566,109 @@ struct OnboardingView: View {
         }
     }
 
-    // MARK: - Step 2: Permissions (honest 3 rows, state-only badges)
+    // MARK: - Step 2: Permissions (honest 3 rows, grouped list)
 
-    private var permissionsStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("All optional. Change these later in System Settings.")
-                .font(.system(size: 16)).lineSpacing(3)
-            permissionRow(
-                icon: "folder",
-                title: "Files & Folders",
-                detail: "Reads Downloads and sorts new files.",
-                badge: downloadsAccessGranted ? "Allowed" : "No access yet",
-                actionTitle: downloadsAccessGranted ? nil : "Open Settings",
-                pane: "Privacy_FilesAndFolders"
-            )
-            permissionRow(
-                icon: "bell",
-                title: "Notifications",
-                detail: "Alerts you when a download finishes.",
-                badge: notificationsBadge,
-                actionTitle: notificationsAskable ? "Turn On…" : (notificationsBadge == "Allowed" ? nil : "Open Settings"),
-                pane: "Privacy_Notifications",
-                action: notificationsAskable ? { requestNotificationPermission() } : nil
-            )
-            permissionRow(
-                icon: "lock.shield",
-                title: "Full Disk Access",
-                detail: "For folders outside your home folder.",
-                badge: nil,
-                actionTitle: "Open Settings",
-                pane: "Privacy_AllFiles"
-            )
-            Text("macOS may also ask for Local Network access for torrents.")
-                .font(Theme.captionFont).foregroundStyle(.secondary)
+    private var permissionsPageContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            pageTitle("Permissions")
+            Text("All optional. You can change any of these later in System Settings.")
+                .font(.system(size: 13))
+                .foregroundStyle(palette.secondary)
+                .padding(.top, 4)
+
+            VStack(spacing: 0) {
+                permissionRow(
+                    icon: "folder.fill", tint: palette.success,
+                    title: "Files & Folders",
+                    detail: "Reads Downloads and moves finished files into folders you approve."
+                ) {
+                    if downloadsAccessGranted {
+                        Label("Allowed", systemImage: "checkmark")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.success)
+                    } else {
+                        Button("Open Settings") { openSettingsPane("Privacy_FilesAndFolders") }
+                            .buttonStyle(OnbSmallButtonStyle(palette: palette))
+                            .accessibilityLabel("Open Settings for Files & Folders")
+                    }
+                }
+                Rectangle().fill(palette.hairline).frame(height: 1)
+                permissionRow(
+                    icon: "bell.fill", tint: palette.amber,
+                    title: "Notifications",
+                    detail: "Quiet alert when a download finishes, with one-click Undo."
+                ) {
+                    if notificationsBadge == "Allowed" {
+                        Label("Allowed", systemImage: "checkmark")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.success)
+                    } else {
+                        HStack(spacing: 8) {
+                            Text(notificationsBadge)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.muted)
+                            Button(notificationsAskable ? "Turn On…" : "Open Settings") {
+                                if notificationsAskable { requestNotificationPermission() }
+                                else { openSettingsPane("Privacy_Notifications") }
+                            }
+                            .buttonStyle(OnbSmallButtonStyle(palette: palette))
+                            .accessibilityLabel(notificationsAskable ? "Turn on notifications" : "Open Settings for Notifications")
+                        }
+                    }
+                }
+                Rectangle().fill(palette.hairline).frame(height: 1)
+                permissionRow(
+                    icon: "checkmark.shield.fill", tint: palette.secondary,
+                    title: "Full Disk Access",
+                    detail: "Only needed if you sort into folders outside your home folder."
+                ) {
+                    Button("Open Settings") { openSettingsPane("Privacy_AllFiles") }
+                        .buttonStyle(OnbSmallButtonStyle(palette: palette))
+                        .accessibilityLabel("Open Settings for Full Disk Access")
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 10).fill(palette.surface))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.hairline, lineWidth: 1))
+            .padding(.top, 18)
+
+            Text("macOS may also ask for Local Network access if you use torrents.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.muted)
+                .padding(.top, 12)
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 28)
+        .padding(.top, 34)
         .onAppear { refreshPermissions() }
     }
 
-    private func permissionRow(icon: String, title: String, detail: String, badge: String?, actionTitle: String?, pane: String, action: (() -> Void)? = nil) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            Image(systemName: icon).frame(width: 22)
+    private func permissionRow<Trailing: View>(
+        icon: String, tint: Color, title: String, detail: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(alignment: .center, spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7).fill(tint.opacity(scheme == .dark ? 0.16 : 0.14))
+                Image(systemName: icon)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(tint)
+            }
+            .frame(width: 30, height: 30)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 15, weight: .medium))
-                Text(detail).font(.callout).foregroundStyle(.secondary)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(palette.primary)
+                Text(detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer()
-            if let badge {
-                Label(badge, systemImage: badge == "Allowed" ? "checkmark.circle.fill" : "circle")
-                    .labelStyle(.titleOnly)
-                    .font(Theme.captionFont).foregroundStyle(.secondary)
-            }
-            if let actionTitle {
-                Button(actionTitle) {
-                    if let action { action() } else { openSettingsPane(pane) }
-                }
-                .accessibilityLabel(actionTitle == "Turn On…" ? "Turn on notifications" : "Open Settings for \(title)")
-            }
+            Spacer(minLength: 10)
+            trailing()
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     private func requestNotificationPermission() {
@@ -391,120 +704,233 @@ struct OnboardingView: View {
 
     // MARK: - Step 3: Sort your Downloads (real census, 1-click reversible)
 
-    @ViewBuilder private var sortStep: some View {
+    private var sortHeadingTitle: String {
         switch sortPhase {
-        case .idle, .scanning:
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                Text("Looking through Downloads…").foregroundStyle(.secondary)
-            }
-        case .noAccess:
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Holen can’t read Downloads yet")
-                    .font(.system(size: 16, weight: .medium))
-                Text("Allow Files & Folders access in System Settings, then come back here.")
-                    .font(.system(size: 16)).lineSpacing(3)
-                Button("Open Settings") { openSettingsPane("Privacy_FilesAndFolders") }
-            }
-        case .empty:
-            Text("Downloads is empty. New downloads will be sorted as they arrive.")
-                .font(.system(size: 16)).lineSpacing(3)
-        case .proposal:
-            proposalStep
-        case .sorting:
-            sortingStep
-        case .result:
-            resultStep
-        case .undone:
-            undoneStep
-        case .skipped:
-            Text("Fine. Your files stay put, and new downloads are still sorted.")
-                .font(.system(size: 16)).lineSpacing(3)
-        case .failed:
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Holen couldn’t move these files.")
-                    .font(.system(size: 16, weight: .medium))
-                Text("Check Files & Folders access in System Settings, then try again.")
-                    .font(.callout).foregroundStyle(.secondary)
-                Button("Skip sorting") {
-                    skipSorting = true
-                    sortPhase = .skipped
-                }
-            }
+        case .sorting: "Sorting your Downloads"
+        case .result: "Downloads sorted"
+        case .undone: "Sort undone"
+        default: "Sort your Downloads"
         }
     }
 
-    private func fileWord(_ count: Int) -> String { count == 1 ? "file" : "files" }
+    @ViewBuilder private var sortStatusCapsule: some View {
+        switch sortPhase {
+        case .proposal:
+            statusCapsule("Preview · No files moved yet", icon: "eye", color: palette.amber)
+        case .result:
+            if let result = sortResult, result.failures.isEmpty && result.skippedGateOrChanged.isEmpty {
+                statusCapsule("Nothing was deleted", icon: "checkmark.circle.fill", color: palette.success)
+            } else {
+                statusCapsule("Some files stayed", icon: "exclamationmark.circle.fill", color: palette.amber)
+            }
+        default:
+            EmptyView()
+        }
+    }
 
-    private var proposalStep: some View {
+    private func statusCapsule(_ text: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 10, weight: .medium))
+            Text(text).font(.system(size: 11, weight: .medium))
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .background(Capsule().fill(color.opacity(0.10)))
+        .overlay(Capsule().stroke(color.opacity(0.30), lineWidth: 1))
+    }
+
+    private var sortPageContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                pageTitle(sortHeadingTitle)
+                Spacer(minLength: 6)
+                sortStatusCapsule
+            }
+            switch sortPhase {
+            case .idle, .scanning:
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Looking through Downloads…").foregroundStyle(palette.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .noAccess:
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Holen can’t read Downloads yet")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(palette.primary)
+                    Text("Allow Files & Folders access in System Settings, then come back here.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.secondary)
+                    Button("Open Settings") { openSettingsPane("Privacy_FilesAndFolders") }
+                        .buttonStyle(OnbSecondaryButtonStyle(palette: palette))
+                }
+                Spacer(minLength: 0)
+            case .empty:
+                Text("Downloads is empty. New downloads will be sorted as they arrive.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.secondary)
+                Spacer(minLength: 0)
+            case .proposal:
+                proposalContent
+            case .sorting:
+                SortingStageView(
+                    completed: sortCompleted,
+                    total: sortTotal,
+                    currentFile: latestMovedFileName,
+                    buckets: bucketNames,
+                    counts: bucketCounts,
+                    activeDrops: activeDrops,
+                    pulseFolder: pulseFolder,
+                    palette: palette,
+                    reduceMotion: reduceMotion
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .result:
+                resultContent
+            case .undone:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Sort undone.")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(palette.primary)
+                    Text("\(undoRestoredCount) \(fileWord(undoRestoredCount)) are back in Downloads.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.secondary)
+                    if undoFailureCount > 0 {
+                        Text("\(undoFailureCount) \(fileWord(undoFailureCount)) changed since sorting and \(undoFailureCount == 1 ? "was" : "were") left in place.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.muted)
+                    }
+                    Text("New downloads will still be sorted.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.muted)
+                }
+                Spacer(minLength: 0)
+            case .skipped:
+                Text("Fine. Your files stay put, and new downloads are still sorted.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.secondary)
+                Spacer(minLength: 0)
+            case .failed:
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Holen couldn’t move these files.")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(palette.primary)
+                    Text("Check Files & Folders access in System Settings, then try again.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 28)
+        .padding(.top, 34)
+        .padding(.bottom, 10)
+    }
+
+    private var proposalContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let census {
-                Text("\(census.sortableCount) of \(census.totalFoundCount) \(fileWord(census.totalFoundCount)) can be sorted. Untick any folder to keep its files in Downloads.")
-                    .font(.system(size: 16)).lineSpacing(3)
+                Text("\(census.sortableCount) of \(census.totalFoundCount) \(fileWord(census.totalFoundCount)) ready to sort. Click a folder name to rename, or untick to keep it in Downloads.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.secondary)
+                    .lineSpacing(1.5)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            ForEach($drafts) { $draft in
-                HStack(alignment: .top, spacing: 8) {
-                    Toggle("Use \(draft.name)", isOn: $draft.selected).labelsHidden()
-                        .accessibilityLabel("Include \(draft.name)")
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 8) {
-                            TextField("Folder name", text: $draft.name).disabled(!draft.selected)
-                                .accessibilityLabel("Folder name")
-                            Spacer()
-                            if !draft.isAdded {
-                                Text("\(draft.count) \(fileWord(draft.count))" + (draft.isExisting ? " · existing folder" : ""))
-                                    .font(Theme.captionFont).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(spacing: 0) {
+                        ForEach(Array($drafts.enumerated()), id: \.element.id) { index, $draft in
+                            if index > 0 {
+                                Rectangle().fill(palette.hairline).frame(height: 1)
                             }
+                            proposalRow($draft)
                         }
-                        if draft.isOthers {
-                            Text("Everything else. Rename or turn off.")
-                                .font(.callout).foregroundStyle(.secondary)
-                        } else if !draft.examples.isEmpty {
-                            Text(draft.examples.joined(separator: ", "))
-                                .font(.callout).foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle)
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.surface))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.hairline, lineWidth: 1))
+
+                    HStack(alignment: .firstTextBaseline) {
+                        Button("+ Add folder") {
+                            let name = "New folder"
+                            drafts.append(ProposalDraft(
+                                id: "added-" + UUID().uuidString, name: name, originalName: name,
+                                count: 0, examples: [], isAdded: true
+                            ))
                         }
+                        .buttonStyle(OnbLinkButtonStyle(palette: palette))
+                        Spacer(minLength: 8)
+                        if let census {
+                            Text(proposalSummary(census))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.muted)
+                                .multilineTextAlignment(.trailing)
+                        }
+                    }
+
+                    if let census, census.isTruncated {
+                        Text("Showing the first 20,000 files.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.muted)
                     }
                 }
             }
-            Button("+ Add folder") {
-                let name = "New folder"
-                drafts.append(ProposalDraft(
-                    id: "added-" + UUID().uuidString, name: name, originalName: name,
-                    count: 0, examples: [], isAdded: true
-                ))
-            }
-            if let census {
-                if census.stayedCount > 0 {
-                    Text("\(census.stayedCount) \(fileWord(census.stayedCount)) stay: hidden, unfinished, or still being written.")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                if census.existingFolderCount > 0 {
-                    Text("\(census.existingFolderCount) existing \(census.existingFolderCount == 1 ? "folder is" : "folders are") left as they are.")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                if census.isTruncated {
-                    Text("Showing the first 20,000 files.")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-            }
+            .scrollIndicators(.automatic)
         }
     }
 
-    private var sortingStep: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Moving files into folders. Nothing is deleted.")
-                .font(.system(size: 16)).lineSpacing(3)
-            Text("\(sortCompleted) of \(sortTotal) \(fileWord(sortTotal)) moved")
-                .font(.callout).foregroundStyle(.secondary)
-            ProgressView(value: Double(sortCompleted), total: Double(max(sortTotal, 1)))
-                .accessibilityValue("\(sortCompleted) of \(sortTotal) files moved")
-            if let justMoved {
-                Text("Just moved: \(justMoved)")
-                    .font(.callout).foregroundStyle(.secondary)
+    private func proposalRow(_ draft: Binding<ProposalDraft>) -> some View {
+        let value = draft.wrappedValue
+        return HStack(alignment: .top, spacing: 9) {
+            Toggle("Include \(value.name)", isOn: draft.selected)
+                .labelsHidden()
+                .toggleStyle(AmberCheckboxToggleStyle(palette: palette, showLabel: false))
+                .accessibilityLabel("Include \(value.name)")
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 8) {
+                    TextField("Folder name", text: draft.name)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(value.selected ? palette.primary : palette.muted)
+                        .disabled(!value.selected)
+                        .accessibilityLabel("Folder name")
+                    Spacer(minLength: 6)
+                    if !value.isAdded {
+                        Text("\(value.count) \(fileWord(value.count))" + (value.isExisting ? " · existing" : ""))
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(palette.muted)
+                            .fixedSize()
+                    }
+                }
+                if value.isOthers {
+                    Text("Everything else. Rename or turn off.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.muted)
+                } else if !value.examples.isEmpty {
+                    Text(value.examples.joined(separator: ", "))
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.muted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+
+    private func proposalSummary(_ census: FirstRunCensus) -> String {
+        var parts: [String] = []
+        if census.stayedCount > 0 {
+            let verb = census.stayedCount == 1 ? "stays" : "stay"
+            parts.append("\(census.stayedCount) \(fileWord(census.stayedCount)) \(verb) (hidden, unfinished, or still being written)")
+        }
+        if census.existingFolderCount > 0 {
+            parts.append("\(census.existingFolderCount) existing \(census.existingFolderCount == 1 ? "folder" : "folders") untouched")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var movedFolderCounts: [(name: String, count: Int)] {
@@ -521,45 +947,78 @@ struct OnboardingView: View {
         }.map { (name: $0, count: counts[$0] ?? 0) }
     }
 
-    private var resultStep: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let result = sortResult {
+    @ViewBuilder private var resultContent: some View {
+        if let result = sortResult {
+            VStack(alignment: .leading, spacing: 10) {
                 if result.failures.isEmpty && result.skippedGateOrChanged.isEmpty {
-                    Text("Nothing was deleted.")
-                        .font(.system(size: 16)).lineSpacing(3)
+                    Text("\(result.moved.count) \(fileWord(result.moved.count)) organized into \(movedFolderCounts.count) \(folderWord(movedFolderCounts.count)). New downloads will sort automatically.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.secondary)
+                        .lineSpacing(1.5)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("\(result.moved.count) sorted. \(result.failures.count + result.skippedGateOrChanged.count) couldn’t be moved.")
-                        .font(.system(size: 16)).lineSpacing(3)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.secondary)
+                    Text("New downloads will sort automatically.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.muted)
                 }
-                ForEach(movedFolderCounts, id: \.name) { row in
-                    HStack {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.secondary)
-                        Text(row.name)
-                        Spacer()
-                        Text("\(row.count) \(fileWord(row.count))").foregroundStyle(.secondary)
+
+                if !movedFolderCounts.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(movedFolderCounts.enumerated()), id: \.element.name) { index, row in
+                            if index > 0 {
+                                Rectangle().fill(palette.hairline).frame(height: 1)
+                            }
+                            HStack(spacing: 9) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(palette.success)
+                                Text(row.name)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(palette.primary)
+                                Spacer()
+                                Text("\(row.count) \(fileWord(row.count))")
+                                    .font(.system(size: 11.5).monospacedDigit())
+                                    .foregroundStyle(palette.muted)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                        }
                     }
+                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.surface))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.hairline, lineWidth: 1))
                 }
+
                 if stayedDisplayCount > 0 {
-                    Button("\(stayedDisplayCount) stayed in Downloads. See which") {
+                    Button("\(stayedDisplayCount) stayed in Downloads · See which") {
                         showStayedList.toggle()
                     }
+                    .buttonStyle(OnbLinkButtonStyle(palette: palette))
                     if showStayedList {
-                        let items = stayedListItems
-                        ForEach(Array(items.prefix(20).enumerated()), id: \.offset) { _, item in
-                            Text("\(item.fileName) — \(item.reason)")
-                                .font(.callout).foregroundStyle(.secondary)
-                        }
-                        if items.count > 20 {
-                            Text("…and \(items.count - 20) more")
-                                .font(.callout).foregroundStyle(.secondary)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                let items = stayedListItems
+                                ForEach(Array(items.prefix(20).enumerated()), id: \.offset) { _, item in
+                                    Text("\(item.fileName) — \(item.reason)")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.secondary)
+                                }
+                                if items.count > 20 {
+                                    Text("…and \(items.count - 20) more")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.muted)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
-                Text("New downloads will be sorted automatically.")
-                    .font(.callout).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
             }
+            .accessibilityElement(children: .contain)
         }
-        .accessibilityElement(children: .contain)
     }
 
     private var stayedListItems: [FirstRunStayedItem] {
@@ -572,136 +1031,161 @@ struct OnboardingView: View {
         return items
     }
 
-    private var undoneStep: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Sort undone.")
-                .font(.system(size: 16, weight: .medium))
-            Text("\(undoRestoredCount) \(fileWord(undoRestoredCount)) are back in Downloads.")
-                .font(.system(size: 16)).lineSpacing(3)
-            if undoFailureCount > 0 {
-                Text("\(undoFailureCount) \(fileWord(undoFailureCount)) changed since sorting and \(undoFailureCount == 1 ? "was" : "were") left in place.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Text("New downloads will still be sorted.")
-                .font(.callout).foregroundStyle(.secondary)
-        }
-    }
+    // MARK: - Step 4: Connect your browser
 
-    // MARK: - Step 4: Browser (unchanged)
-
-    private var browserStep: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Send supported downloads straight to Holen. Keep Holen running and leave “Capture browser downloads” on in the extension.")
-                .font(.system(size: 16)).lineSpacing(3)
+    private var browserPageContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            pageTitle("Connect your browser")
+            Text("Intercept supported downloads with a Save As popup before they start.")
+                .font(.system(size: 13))
+                .foregroundStyle(palette.secondary)
+                .padding(.top, 4)
             if organizer.isIsolated {
                 Label("Browser connections are off in this trial.", systemImage: "lock")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.secondary)
+                    .padding(.top, 18)
             } else {
-                BrowserSetupView(authStore: authStore) { connected = $0 }
+                BrowserSetupView(authStore: authStore, variant: .onboarding) { connected = $0 }
+                    .padding(.top, 16)
                 Text(connected ? "Try a download after setup and look for the file in Holen." :
                      "You can also connect later in Settings.")
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.muted)
+                    .padding(.top, 8)
             }
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 28)
+        .padding(.top, 34)
     }
 
-    // MARK: - Step 5: Finishing touches (Dock + default torrent app)
+    // MARK: - Step 5: Dock Spotlight finale + torrent options
 
-    private var finishingStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Two optional extras. Change them later in Settings.")
-                .font(.system(size: 16)).lineSpacing(3)
-            if organizer.canOfferDockSetup {
-                Toggle("Show Holen in the Dock", isOn: $configureDock)
-                if configureDock {
-                    dockGuideCard
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
-                } else {
-                    Text("Your newest downloads in the Dock, even after they leave Downloads. Replaces the Downloads stack there; the Dock restarts briefly.")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                Divider()
-            }
-            Text("Torrent files and magnet links")
-                .font(.system(size: 15, weight: .medium))
-            Text("Torrents open paused until you press Resume.")
-                .font(.system(size: 16)).lineSpacing(3)
-            if !torrentManager.isHelperAvailable {
-                Text("Torrents aren't available in this copy of Holen, so this can be skipped.")
-                    .font(.callout).foregroundStyle(.secondary)
-            } else {
-                HStack {
-                    Text("Magnet links")
-                    Spacer()
-                    Text("Opened by \(TorrentDefaultHandler.handlerLabel(torrentMagnetInfo, ownBundleID: TorrentDefaultHandler.ownBundleID))")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text(".torrent files")
-                    Spacer()
-                    Text("Opened by \(TorrentDefaultHandler.handlerLabel(torrentFileInfo, ownBundleID: TorrentDefaultHandler.ownBundleID))")
-                        .foregroundStyle(.secondary)
-                }
-                if torrentBothDefault {
-                    Label("Holen is your default torrent app.", systemImage: "checkmark.circle.fill")
-                } else {
-                    Button(torrentSetting ? "Setting…" : "Set Holen as default") { makeDefaultTorrentApp() }
-                        .disabled(torrentSetting || organizer.isIsolated)
-                        .accessibilityLabel("Set Holen as the default torrent app")
-                    if torrentFailed {
-                        Text("macOS wouldn't let Holen change this. Move Holen to your Applications folder, then try again.")
-                            .font(.callout).foregroundStyle(.secondary)
+    private var dockDescription: String {
+        if organizer.canOfferDockSetup && !configureDock {
+            return "Holen will leave your Downloads stack in the Dock. You can turn the Holen tile on anytime in Settings."
+        }
+        return "Holen replaces your Downloads stack in the Dock so every newly sorted file stays one click away. You can restore the original stack anytime in Settings."
+    }
+
+    private var finishingPage: some View {
+        VStack(spacing: 0) {
+            DockSpotlightStage(palette: palette, scheme: scheme)
+                .frame(height: 276)
+                .clipped()
+
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    ForEach(1...5, id: \.self) { index in
+                        Capsule()
+                            .fill(index == 5 ? palette.amber : Color.primary.opacity(0.18))
+                            .frame(width: index == 5 ? 20 : 6, height: 6)
                     }
                 }
+                .accessibilityHidden(true)
+                .padding(.bottom, 9)
+
+                Text("Start from your Dock")
+                    .font(Theme.headingFont(size: 24))
+                    .foregroundStyle(palette.primary)
+                    .accessibilityAddTraits(.isHeader)
+
+                Text(dockDescription)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(2)
+                    .frame(maxWidth: 470)
+                    .padding(.top, 5)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                finaleOptions
+                    .padding(.top, 9)
+
+                if let error {
+                    Label(error, systemImage: "exclamationmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(hex: "F87171"))
+                        .padding(.top, 4)
+                }
+
+                HStack(spacing: 10) {
+                    Button("Back") { goBack() }
+                        .buttonStyle(OnbPillSecondaryButtonStyle(palette: palette))
+                    if working {
+                        ProgressView().controlSize(.small).accessibilityLabel("Working")
+                    }
+                    Button("Open Holen") { finishOnboarding() }
+                        .buttonStyle(OnbPillPrimaryButtonStyle(palette: palette))
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(working)
+                }
+                .padding(.top, 10)
+                Spacer(minLength: 0)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 8)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { refreshTorrentDefaults() }
         .task { await torrentManager.refreshHelperAvailability() }
     }
 
-    /// Presentify-style visual guide for the Dock swap: the Downloads
-    /// stack becomes the Holen tile (Holen icon in front). Shown only
-    /// while the Dock option is on.
-    private var dockGuideCard: some View {
-        HStack(alignment: .center, spacing: 16) {
-            HStack(alignment: .top, spacing: 10) {
-                VStack(spacing: 4) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.22))
-                        Image(systemName: "tray.and.arrow.down.fill")
-                            .font(.system(size: 17))
-                            .foregroundStyle(.secondary)
-                    }.frame(width: 40, height: 40)
-                    Text("Downloads").font(.caption2).foregroundStyle(.secondary)
-                }
-                Image(systemName: "arrow.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 13)
-                VStack(spacing: 4) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(LinearGradient(colors: [Color(hex: "F59E0B"), Color(hex: "E07B00")], startPoint: .top, endPoint: .bottom))
-                        StowMarkShape().fill(.white).frame(width: 20, height: 20)
-                    }
-                    .frame(width: 40, height: 40)
-                    .overlay { RoundedRectangle(cornerRadius: 10).stroke(Color(hex: "F59E0B"), lineWidth: 2) }
-                    .shadow(color: Color(hex: "F59E0B").opacity(0.45), radius: 6, y: 2)
-                    Text("Holen").font(.caption2.weight(.semibold))
-                }
+    private var finaleOptions: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if organizer.canOfferDockSetup {
+                Toggle("Show Holen in the Dock", isOn: $configureDock)
+                    .toggleStyle(AmberCheckboxToggleStyle(palette: palette))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.primary)
+                    .accessibilityLabel("Show Holen in the Dock")
+                    .help("Holen replaces the Downloads stack in your Dock. Click Holen in the Dock to see your newest downloads.")
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Your downloads live here now.").font(.system(size: 15, weight: .semibold))
-                Text("Click Holen in the Dock to see your newest downloads, sorted and ready.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
+            torrentFinaleRow
         }
-        .padding(14)
-        .background { RoundedRectangle(cornerRadius: 14).fill(Color.primary.opacity(0.055)) }
-        .overlay { RoundedRectangle(cornerRadius: 14).stroke(Color.primary.opacity(0.12), lineWidth: 1) }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Holen replaces the Downloads stack in your Dock. Click Holen in the Dock to see your newest downloads.")
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: configureDock)
+        .frame(maxWidth: 470, alignment: .leading)
+    }
+
+    @ViewBuilder private var torrentFinaleRow: some View {
+        if !torrentManager.isHelperAvailable {
+            Text("Torrents aren’t available in this copy of Holen, so this can be skipped.")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.muted)
+        } else if torrentBothDefault {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                Text("Holen is your default torrent app.")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(palette.success)
+        } else {
+            HStack(spacing: 8) {
+                Text("Torrents open paused · Magnet: \(handlerText(torrentMagnetInfo)) · .torrent: \(handlerText(torrentFileInfo))")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Button(torrentSetting ? "Setting…" : "Set default") { makeDefaultTorrentApp() }
+                    .buttonStyle(OnbLinkButtonStyle(palette: palette))
+                    .disabled(torrentSetting || organizer.isIsolated)
+                    .accessibilityLabel("Set Holen as the default torrent app")
+                    .help("Set Holen as the default torrent app. Magnet links: \(handlerText(torrentMagnetInfo)); .torrent files: \(handlerText(torrentFileInfo)).")
+            }
+            .frame(maxWidth: 470)
+            if torrentFailed {
+                Text("macOS wouldn't let Holen change this. Move Holen to your Applications folder, then try again.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.muted)
+            }
+        }
+    }
+
+    private func handlerText(_ info: TorrentDefaultHandler.HandlerInfo) -> String {
+        TorrentDefaultHandler.handlerLabel(info, ownBundleID: TorrentDefaultHandler.ownBundleID)
     }
 
     private func refreshTorrentDefaults() {
@@ -718,56 +1202,6 @@ struct OnboardingView: View {
             refreshTorrentDefaults()
             if !outcome.anySet && !torrentBothDefault { torrentFailed = true }
             torrentSetting = false
-        }
-    }
-
-    // MARK: - Footer primary action
-
-    @ViewBuilder private var nextAction: some View {
-        if showRelocation {
-            Button(relocationFailed ? "Continue for now" : (relocationWorking ? "Moving\u{2026}" : "Move and continue")) {
-                if relocationFailed {
-                    relocationDismissed = true
-                } else {
-                    moveToApplications()
-                }
-            }
-        } else {
-        switch step {
-        case .access:
-            Button("Allow folder access", action: grantAccess)
-        case .permissions:
-            Button("Continue") { scanCategories() }
-        case .categories:
-            categoriesAction
-        case .browser:
-            Button("Continue") { step = .finishing }
-        case .finishing:
-            Button(connected || organizer.isIsolated ? "Open Holen" : "Finish") { finishOnboarding() }
-        }
-        }
-    }
-
-    @ViewBuilder private var categoriesAction: some View {
-        switch sortPhase {
-        case .idle, .scanning:
-            Button("Looking through Downloads…") {}.disabled(true)
-        case .proposal:
-            if selectedSortCount == 0 {
-                Button("Continue") { step = .browser }
-            } else {
-                Button("Sort \(selectedSortCount) \(fileWord(selectedSortCount))") { performInitialSort() }
-            }
-        case .empty, .noAccess, .skipped, .result, .undone:
-            Button("Continue") {
-                connected = false
-                if sortPhase == .noAccess || sortPhase == .skipped { skipSorting = true }
-                step = .browser
-            }
-        case .sorting:
-            Button("Sorting…") {}.disabled(true)
-        case .failed:
-            Button("Try again") { performInitialSort() }
         }
     }
 
@@ -866,7 +1300,17 @@ struct OnboardingView: View {
         sortPhase = .sorting
         sortCompleted = 0
         justMoved = nil
+        latestMovedFileName = ""
         showStayedList = false
+        showAllTidyToast = false
+        bucketNames = Array(names.filter { !$0.isEmpty }.prefix(7))
+        bucketCounts = [:]
+        pendingDropJobs = []
+        activeDrops = []
+        pulseFolder = nil
+        animatedDropCount = 0
+        dropPumpRunning = false
+
         Task {
             do {
                 try await organizer.planner.confirmFirstRunFolders(
@@ -887,10 +1331,25 @@ struct OnboardingView: View {
                         Task { @MainActor in
                             sortCompleted = completed
                             sortTotal = total
-                            if let just { justMoved = just }
+                            if let just { handleConfirmedMove(just) }
                         }
                     }
                 )
+
+                // Let the last confirmed cards land (capped so a large folder never stalls the result).
+                let deadline = Date().addingTimeInterval(2.8)
+                while (dropPumpRunning || !activeDrops.isEmpty || !pendingDropJobs.isEmpty) && Date() < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                if !pendingDropJobs.isEmpty || !activeDrops.isEmpty {
+                    for job in pendingDropJobs { bucketCounts[job.folder, default: 0] += 1 }
+                    for drop in activeDrops { bucketCounts[drop.folder, default: 0] += 1 }
+                    pendingDropJobs.removeAll()
+                    activeDrops.removeAll()
+                    pulseFolder = nil
+                    dropPumpRunning = false
+                }
+
                 batchID = result.batchID
                 sortResult = result
                 sortPlan = plan
@@ -898,12 +1357,101 @@ struct OnboardingView: View {
                 stayedDisplayCount = max(0, union)
                 await organizer.seedRecentDownloads(urls: result.moved.map(\.destinationURL))
                 skipSorting = false
-                sortPhase = result.moved.isEmpty && plan.includedItems.count > 0 ? .failed : .result
+                let succeeded = !(result.moved.isEmpty && plan.includedItems.count > 0)
+                sortPhase = succeeded ? .result : .failed
+                if succeeded {
+                    presentAllTidyToast(result)
+                }
             } catch {
+                pendingDropJobs = []
+                activeDrops = []
+                pulseFolder = nil
+                dropPumpRunning = false
                 sortPhase = .failed
                 self.error = "Holen couldn’t sort those files. Check the names or scan again if a folder changed."
             }
         }
+    }
+
+    private func presentAllTidyToast(_ result: SweepApplyResult) {
+        guard result.moved.count > 0, result.failures.isEmpty, result.skippedGateOrChanged.isEmpty else { return }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { showAllTidyToast = true }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2400))
+            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) { showAllTidyToast = false }
+        }
+    }
+
+    private func handleConfirmedMove(_ text: String) {
+        justMoved = text
+        let parts = text.components(separatedBy: " \u{2192} ")
+        guard parts.count == 2 else { return }
+        let fileName = parts[0]
+        let folder = parts[1]
+        latestMovedFileName = fileName
+        guard let index = bucketNames.firstIndex(of: folder) else { return }
+
+        if reduceMotion {
+            withAnimation(nil) { bucketCounts[folder, default: 0] += 1 }
+            pulseFolder = folder
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(240))
+                if pulseFolder == folder { pulseFolder = nil }
+            }
+            return
+        }
+
+        if animatedDropCount < 12 {
+            animatedDropCount += 1
+            pendingDropJobs.append(DropJob(fileName: fileName, folder: folder, bucketIndex: index))
+            if !dropPumpRunning {
+                dropPumpRunning = true
+                Task { @MainActor in await runDropPump() }
+            }
+        } else {
+            bucketCounts[folder, default: 0] += 1
+        }
+    }
+
+    @MainActor
+    private func runDropPump() async {
+        while !pendingDropJobs.isEmpty || !activeDrops.isEmpty {
+            if activeDrops.count < 2, !pendingDropJobs.isEmpty {
+                let job = pendingDropJobs.removeFirst()
+                let drop = ActiveDrop(fileName: job.fileName, folder: job.folder, bucketIndex: job.bucketIndex)
+                activeDrops.append(drop)
+                let dropID = drop.id
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(20))
+                    if let index = activeDrops.firstIndex(where: { $0.id == dropID }) {
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                            activeDrops[index].flying = true
+                        }
+                    }
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(390))
+                    if activeDrops.contains(where: { $0.id == dropID }) {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            activeDrops.removeAll { $0.id == dropID }
+                            bucketCounts[job.folder, default: 0] += 1
+                        }
+                        pulseFolder = job.folder
+                        let folder = job.folder
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(230))
+                            if pulseFolder == folder {
+                                withAnimation(.easeOut(duration: 0.2)) { pulseFolder = nil }
+                            }
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(170))
+            } else {
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+        }
+        dropPumpRunning = false
     }
 
     private func undoInitialSort() {
@@ -949,51 +1497,727 @@ struct OnboardingView: View {
         }
     }
 }
-/// A folded paper glider follows the user across the three steps.
-private struct ArrivalArt: View {
-    let stage: Int
+
+// MARK: - Palette and shared controls
+
+private struct OnbPalette {
+    let scheme: ColorScheme
+
+    var bg: Color { scheme == .dark ? Color(hex: "1A1A1C") : .white }
+    var surface: Color { scheme == .dark ? Color(hex: "262626") : Color(hex: "F6F6F6") }
+    var hairline: Color { scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08) }
+    var primary: Color { scheme == .dark ? Color(hex: "EAEAEA") : Color(hex: "1D1D1F") }
+    var secondary: Color { scheme == .dark ? Color(hex: "A0A0A0") : Color(hex: "5A5A5E") }
+    var muted: Color { scheme == .dark ? Color(hex: "757575") : Color(hex: "86868B") }
+    var amber: Color { scheme == .dark ? Color(hex: "F59E0B") : Color(hex: "B45309") }
+    var amberText: Color { scheme == .dark ? Color(hex: "18130B") : .white }
+    var success: Color { scheme == .dark ? Color(hex: "30D158") : Color(hex: "1F883D") }
+}
+
+private struct ProgressDots: View {
+    let current: Int
+    let total: Int
+    let palette: OnbPalette
 
     var body: some View {
-        GeometryReader { proxy in
-            let w = proxy.size.width
-            let h = proxy.size.height
-            let end = CGPoint(x: w * (0.36 + 0.13 * CGFloat(stage)), y: h * (0.46 - 0.04 * CGFloat(stage)))
-            let planeWidth = min(96, w * 0.22)
-            // Keep the plane inside the pane at later stages (it used to
-            // clip at the seam once the window was enlarged).
-            let planeX = min(end.x + 25, w - planeWidth / 2 - 8)
-            ZStack {
-                LinearGradient(colors: [Color(hex: "F9EBD5"), Color(hex: "FFB05A")], startPoint: .top, endPoint: .bottom)
-                Circle().fill(Color(hex: "FFF4CE")).frame(width: w * 0.49).position(x: w * 0.76, y: h * 0.62)
-                Canvas { context, size in
-                    for (i, color) in ["E89650", "B85836", "38625C", "163F3A"].enumerated() {
-                        let y = h * (0.59 + CGFloat(i) * 0.095)
-                        let dy = i.isMultiple(of: 2) ? h * 0.16 : -h * 0.15
-                        var ridge = Path()
-                        ridge.move(to: CGPoint(x: 0, y: y - dy / 2))
-                        ridge.addCurve(to: CGPoint(x: w, y: y + dy / 2),
-                                       control1: CGPoint(x: w * 0.38, y: y - dy),
-                                       control2: CGPoint(x: w * 0.62, y: y + dy))
-                        ridge.addLine(to: CGPoint(x: w, y: h))
-                        ridge.addLine(to: CGPoint(x: 0, y: h))
-                        ridge.closeSubpath()
-                        context.fill(ridge, with: .color(Color(hex: color)))
+        HStack(spacing: 6) {
+            ForEach(1...total, id: \.self) { index in
+                Capsule()
+                    .fill(index == current ? palette.amber : Color.primary.opacity(index < current ? 0.30 : 0.16))
+                    .frame(width: index == current ? 20 : 6, height: 6)
+            }
+            Text("\(current) of \(total)")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.muted)
+                .padding(.leading, 3)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Step \(current) of \(total)")
+    }
+}
+
+private struct OnbPrimaryButtonStyle: ButtonStyle {
+    let palette: OnbPalette
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13.5, weight: .semibold))
+            .foregroundStyle(palette.amberText)
+            .padding(.horizontal, 18)
+            .frame(height: 36)
+            .background(RoundedRectangle(cornerRadius: 9).fill(palette.amber))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.45)
+    }
+}
+
+private struct OnbSecondaryButtonStyle: ButtonStyle {
+    let palette: OnbPalette
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13.5, weight: .medium))
+            .foregroundStyle(palette.primary)
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .background(RoundedRectangle(cornerRadius: 9).fill(palette.surface))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.hairline, lineWidth: 1))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
+    }
+}
+
+private struct OnbPillPrimaryButtonStyle: ButtonStyle {
+    let palette: OnbPalette
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(palette.amberText)
+            .padding(.horizontal, 26)
+            .frame(height: 38)
+            .background(Capsule().fill(palette.amber))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.45)
+    }
+}
+
+private struct OnbPillSecondaryButtonStyle: ButtonStyle {
+    let palette: OnbPalette
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(palette.primary)
+            .padding(.horizontal, 20)
+            .frame(height: 38)
+            .background(Capsule().fill(palette.surface))
+            .overlay(Capsule().stroke(palette.hairline, lineWidth: 1))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
+    }
+}
+
+private struct OnbSmallButtonStyle: ButtonStyle {
+    let palette: OnbPalette
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(palette.primary)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(palette.scheme == .dark ? 0.10 : 0.06)))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.hairline, lineWidth: 1))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.72 : 1) : 0.45)
+    }
+}
+
+private struct OnbQuietButtonStyle: ButtonStyle {
+    let palette: OnbPalette
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(palette.secondary)
+            .padding(.horizontal, 6)
+            .frame(height: 36)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.45)
+    }
+}
+
+private struct OnbLinkButtonStyle: ButtonStyle {
+    let palette: OnbPalette
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(palette.amber)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.65 : 1) : 0.45)
+    }
+}
+
+private struct AmberCheckboxToggleStyle: ToggleStyle {
+    let palette: OnbPalette
+    var showLabel: Bool = true
+    let size: CGFloat = 16
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(alignment: .center, spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(configuration.isOn ? palette.amber : Color.clear)
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(configuration.isOn ? palette.amber : palette.muted.opacity(0.55), lineWidth: 1.3)
+                    if configuration.isOn {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(palette.amberText)
                     }
                 }
-                Path { path in
-                    path.move(to: CGPoint(x: -10, y: h * 0.31))
-                    path.addCurve(to: end, control1: CGPoint(x: 0.12 * w, y: h * 0.32),
-                                  control2: CGPoint(x: end.x - 0.24 * w, y: end.y + h * 0.14))
-                }.stroke(.black.opacity(0.52), style: StrokeStyle(lineWidth: 1.6, dash: [5, 6]))
-                Image(systemName: "paperplane.fill").resizable().scaledToFit()
-                    .foregroundStyle(.white).shadow(color: .brown.opacity(0.35), radius: 5, y: 6)
-                    .frame(width: planeWidth)
-                    .rotationEffect(.degrees(14)).position(x: planeX, y: end.y - 20)
-                HStack(spacing: 10) {
-                    StowMarkShape().frame(width: 38, height: 38)
-                    Text("Holen").font(Theme.wordmarkFont(size: 38))
-                }.foregroundStyle(Color(hex: "163F3A")).position(x: w / 2, y: h * 0.18)
+                .frame(width: size, height: size)
+                if showLabel {
+                    configuration.label
+                }
             }
-        }.accessibilityHidden(true)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct OnbAppIcon: View {
+    let size: CGFloat
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
+                .fill(LinearGradient(colors: [Color(hex: "D97706"), Color(hex: "B45309")], startPoint: .top, endPoint: .bottom))
+            StowMarkShape()
+                .fill(.white)
+                .frame(width: size * 0.52, height: size * 0.52)
+        }
+        .frame(width: size, height: size)
+        .shadow(color: Color(hex: "D97706").opacity(0.35), radius: 12, y: 6)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Sorting stage
+
+private struct SortingStageView: View {
+    let completed: Int
+    let total: Int
+    let currentFile: String
+    let buckets: [String]
+    let counts: [String: Int]
+    let activeDrops: [OnboardingView.ActiveDrop]
+    let pulseFolder: String?
+    let palette: OnbPalette
+    let reduceMotion: Bool
+
+    private var fraction: Double {
+        guard total > 0 else { return 0 }
+        return min(1, max(0, Double(completed) / Double(total)))
+    }
+
+    private var percent: Int { Int((fraction * 100).rounded()) }
+
+    private var headerText: String {
+        let file = currentFile.isEmpty ? "Starting…" : currentFile
+        if total > 0 {
+            return "\(completed) of \(total) — \(file)"
+        }
+        return "Sorting…"
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let count = buckets.count
+            let spacing: CGFloat = 12
+            let itemWidth: CGFloat = 68
+            let totalWidth = CGFloat(count) * itemWidth + CGFloat(max(count - 1, 0)) * spacing
+            let startX = (geo.size.width - totalWidth) / 2
+            let rowCenterY = geo.size.height - 42
+
+            ZStack(alignment: .topLeading) {
+                // Header card
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(headerText)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(palette.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 8)
+                        Text("\(percent)%")
+                            .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(palette.primary)
+                    }
+                    GeometryReader { bar in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.primary.opacity(0.08))
+                            Capsule().fill(palette.amber)
+                                .frame(width: max(0, bar.size.width * fraction))
+                        }
+                    }
+                    .frame(height: 6)
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 10).fill(palette.surface))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.hairline, lineWidth: 1))
+
+                // Destination buckets
+                if count > 0 {
+                    HStack(alignment: .top, spacing: spacing) {
+                        ForEach(Array(buckets.enumerated()), id: \.offset) { index, name in
+                            bucketTile(name: name, index: index)
+                                .frame(width: itemWidth)
+                        }
+                    }
+                    .frame(width: max(totalWidth, 0))
+                    .position(x: geo.size.width / 2, y: rowCenterY)
+                }
+
+                // Confirmed-move cards in flight
+                ForEach(activeDrops) { drop in
+                    if drop.bucketIndex < count {
+                        let targetX = startX + CGFloat(drop.bucketIndex) * (itemWidth + spacing) + itemWidth / 2
+                        let targetY = geo.size.height - 51
+                        DropCardView(fileName: drop.fileName, palette: palette)
+                            .rotationEffect(.degrees(drop.flying ? 7 : -6))
+                            .scaleEffect(drop.flying ? 0.72 : 0.95)
+                            .opacity(drop.flying ? 0.45 : 1)
+                            .position(drop.flying
+                                      ? CGPoint(x: targetX, y: targetY)
+                                      : CGPoint(x: geo.size.width / 2, y: 100))
+                    }
+                }
+            }
+        }
+    }
+
+    private func bucketTile(name: String, index: Int) -> some View {
+        let pulse = pulseFolder == name
+        let count = counts[name, default: 0]
+        return VStack(spacing: 4) {
+            ZStack(alignment: .topTrailing) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14).fill(palette.surface)
+                    RoundedRectangle(cornerRadius: 14).fill(palette.amber.opacity(pulse ? 0.12 : 0))
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(pulse ? palette.amber.opacity(0.8) : palette.hairline, lineWidth: pulse ? 1.5 : 1)
+                    Image(systemName: symbol(for: name))
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(palette.primary.opacity(0.85))
+                }
+                .frame(width: 52, height: 52)
+                .scaleEffect(pulse && !reduceMotion ? 1.07 : 1)
+                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.72), value: pulse)
+
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .foregroundStyle(palette.amberText)
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 18, minHeight: 18)
+                        .background(Capsule().fill(palette.amber))
+                        .overlay(Capsule().stroke(palette.bg, lineWidth: 1.5))
+                        .offset(x: 7, y: -6)
+                }
+            }
+            Text(name)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: 68)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(name), \(count) \(count == 1 ? "file" : "files")")
+    }
+
+    private func symbol(for name: String) -> String {
+        let lower = name.lowercased()
+        if lower.contains("doc") || lower.contains("invoice") { return "doc.text" }
+        if lower.contains("install") { return "shippingbox" }
+        if lower.contains("image") || lower.contains("photo") || lower.contains("picture") { return "photo" }
+        if lower.contains("archive") || lower.contains("zip") { return "archivebox" }
+        if lower.contains("code") || lower.contains("dev") { return "chevron.left.forwardslash.chevron.right" }
+        if lower.contains("video") || lower.contains("movie") { return "film" }
+        if lower.contains("music") || lower.contains("audio") { return "music.note" }
+        return "folder"
+    }
+}
+
+private struct DropCardView: View {
+    let fileName: String
+    let palette: OnbPalette
+
+    private var badgeText: String {
+        let ext = (fileName as NSString).pathExtension.uppercased()
+        return ext.isEmpty ? "FILE" : String(ext.prefix(4))
+    }
+
+    private var badgeColor: Color {
+        switch badgeText {
+        case "PDF": Color(hex: "DC2626")
+        case "PNG", "JPG", "JPEG", "GIF", "WEBP", "HEIC": Color(hex: "2563EB")
+        case "DMG", "ZIP", "PKG": Color(hex: "475569")
+        default: palette.amber
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 3) {
+            RoundedRectangle(cornerRadius: 1).fill(Color(hex: "C7C7CC")).frame(width: 22, height: 2.5)
+            RoundedRectangle(cornerRadius: 1).fill(Color(hex: "C7C7CC")).frame(width: 14, height: 2.5)
+            Spacer(minLength: 0)
+            Text(badgeText)
+                .font(.system(size: 7.5, weight: .heavy))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1.5)
+                .background(RoundedRectangle(cornerRadius: 2.5).fill(badgeColor))
+        }
+        .padding(6)
+        .frame(width: 46, height: 54)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color(hex: "F5F5F7")))
+        .shadow(color: .black.opacity(0.28), radius: 6, y: 3)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Dock Spotlight finale stage
+
+private struct DockSpotlightStage: View {
+    let palette: OnbPalette
+    let scheme: ColorScheme
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .topLeading) {
+                // Warm amber ambient backdrop
+                LinearGradient(
+                    stops: [
+                        .init(color: Color(hex: "2B1A09"), location: 0),
+                        .init(color: Color(hex: "1C140C"), location: 0.60),
+                        .init(color: palette.bg, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+                RadialGradient(colors: [Color(hex: "F59E0B").opacity(0.50), .clear], center: .center, startRadius: 0, endRadius: 250)
+                    .frame(width: 520, height: 300)
+                    .position(x: geo.size.width * 0.82, y: geo.size.height * 0.16)
+                RadialGradient(colors: [Color(hex: "B45309").opacity(0.34), .clear], center: .center, startRadius: 0, endRadius: 210)
+                    .frame(width: 420, height: 260)
+                    .position(x: geo.size.width * 0.18, y: geo.size.height * 0.08)
+
+                // Mac screen corner
+                macBezel
+                    .frame(width: max(geo.size.width + 22 - 30, 300), height: max(geo.size.height - 28 - 6, 200))
+                    .offset(x: -22, y: 28)
+
+                // Fanned recent sorted files + Dock, positioned in stage space
+                Color.clear
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .overlay(alignment: .topTrailing) {
+                        fanPopup
+                            .frame(width: 224)
+                            .padding(.trailing, 64)
+                            .padding(.top, 58)
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        macDock
+                            .padding(.trailing, 46)
+                            .padding(.bottom, 14)
+                    }
+
+                // Smooth blend into the copy area
+                LinearGradient(
+                    stops: [
+                        .init(color: palette.bg.opacity(0), location: 0),
+                        .init(color: palette.bg.opacity(0.35), location: 0.55),
+                        .init(color: palette.bg, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+                .frame(height: 22)
+                .frame(maxWidth: .infinity)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .allowsHitTesting(false)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var macBezel: some View {
+        ZStack(alignment: .topLeading) {
+            // Dusk wallpaper
+            LinearGradient(
+                stops: [
+                    .init(color: Color(hex: "0D1119"), location: 0),
+                    .init(color: Color(hex: "161820"), location: 0.55),
+                    .init(color: Color(hex: "1E1916"), location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom
+            )
+            RadialGradient(colors: [Color(hex: "F59E0B").opacity(0.16), .clear], center: .center, startRadius: 0, endRadius: 170)
+                .frame(width: 320, height: 260)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .offset(x: 40, y: 30)
+            RadialGradient(colors: [Color(hex: "38BDF8").opacity(0.08), .clear], center: .center, startRadius: 0, endRadius: 220)
+                .frame(width: 400, height: 300)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .offset(x: -80, y: -90)
+
+            // Mountain silhouette
+            Canvas { context, size in
+                var far = Path()
+                far.move(to: CGPoint(x: 0, y: size.height))
+                far.addLine(to: CGPoint(x: 0, y: size.height * 0.58))
+                far.addQuadCurve(to: CGPoint(x: size.width * 0.52, y: size.height * 0.66), control: CGPoint(x: size.width * 0.28, y: size.height * 0.30))
+                far.addQuadCurve(to: CGPoint(x: size.width, y: size.height * 0.54), control: CGPoint(x: size.width * 0.82, y: size.height * 0.48))
+                far.addLine(to: CGPoint(x: size.width, y: size.height))
+                far.closeSubpath()
+                context.fill(far, with: .color(Color(hex: "0B0D12").opacity(0.62)))
+
+                var near = Path()
+                near.move(to: CGPoint(x: 0, y: size.height))
+                near.addLine(to: CGPoint(x: 0, y: size.height * 0.78))
+                near.addQuadCurve(to: CGPoint(x: size.width * 0.70, y: size.height * 0.76), control: CGPoint(x: size.width * 0.35, y: size.height * 0.52))
+                near.addQuadCurve(to: CGPoint(x: size.width, y: size.height * 0.72), control: CGPoint(x: size.width * 0.88, y: size.height * 0.62))
+                near.addLine(to: CGPoint(x: size.width, y: size.height))
+                near.closeSubpath()
+                context.fill(near, with: .color(Color(hex: "07080B").opacity(0.72)))
+            }
+            .allowsHitTesting(false)
+
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(hex: "0B0C0E"))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color(hex: "1C1C1F"), lineWidth: 5)
+        )
+        .shadow(color: .black.opacity(0.55), radius: 22, y: 14)
+    }
+
+    private var fanPopup: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Holen")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(Color(hex: "F5F5F7"))
+                Spacer()
+                Text("Recent sorted files")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Color(hex: "A1A1A6"))
+            }
+            .padding(.horizontal, 2)
+            .padding(.bottom, 6)
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+            HStack(spacing: 4) {
+                fanItem(badge: "PDF", badgeColor: Color(hex: "DC2626"), name: "Invoice-2026.pdf") {
+                    VStack(spacing: 2.5) {
+                        RoundedRectangle(cornerRadius: 1).fill(Color(hex: "C7C7CC")).frame(width: 20, height: 2.5)
+                        RoundedRectangle(cornerRadius: 1).fill(Color(hex: "C7C7CC")).frame(width: 13, height: 2.5)
+                    }
+                }
+                fanItem(badge: nil, badgeColor: .clear, name: "mockup-v2.png") {
+                    Image(systemName: "photo")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white)
+                }
+                fanItem(badge: "DMG", badgeColor: Color(hex: "475569"), name: "Holen-1.0.dmg") {
+                    EmptyView()
+                }
+            }
+            .padding(.top, 7)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 13).fill(Color(hex: "222226").opacity(0.94)))
+        .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.white.opacity(0.16), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 12, y: 8)
+    }
+
+    private func fanItem<Art: View>(
+        badge: String?, badgeColor: Color, name: String, @ViewBuilder art: () -> Art
+    ) -> some View {
+        VStack(spacing: 4) {
+            ZStack {
+                if badge == "DMG" {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(LinearGradient(colors: [Color(hex: "E5E7EB"), Color(hex: "CBD5E1")], startPoint: .top, endPoint: .bottom))
+                } else if badge == nil {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(LinearGradient(colors: [Color(hex: "38BDF8"), Color(hex: "2563EB")], startPoint: .topLeading, endPoint: .bottomTrailing))
+                } else {
+                    RoundedRectangle(cornerRadius: 6).fill(Color(hex: "F5F5F7"))
+                }
+                VStack(spacing: 2) {
+                    art()
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 6.5, weight: .heavy))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 3)
+                            .padding(.vertical, 1)
+                            .background(RoundedRectangle(cornerRadius: 2).fill(badgeColor))
+                    }
+                }
+                .padding(4)
+            }
+            .frame(width: 42, height: 46)
+            .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
+            Text(name)
+                .font(.system(size: 8))
+                .foregroundStyle(Color(hex: "E5E5EA"))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 62)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var macDock: some View {
+        HStack(spacing: 7) {
+            ForEach(Self.dockApps.prefix(2), id: \.id) { app in
+                Image(nsImage: NSWorkspace.shared.icon(forFile: app.appURL.path))
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 28, height: 28)
+                    .accessibilityHidden(true)
+            }
+            Image(nsImage: NSWorkspace.shared.icon(forFile: "/Applications"))
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 30, height: 30)
+                .accessibilityHidden(true)
+            Rectangle().fill(Color.white.opacity(0.22)).frame(width: 1, height: 24)
+            HolenFolderTile()
+                .frame(width: 32, height: 32)
+                .scaleEffect(1.08)
+                .offset(y: -3)
+                .shadow(color: Color(hex: "F59E0B").opacity(0.6), radius: 8)
+                .accessibilityHidden(true)
+                .overlay(alignment: .top) {
+                    Text("Holen")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .frame(height: 18)
+                        .background(Capsule().fill(Color(hex: "2A2A2E").opacity(0.96)))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+                        .fixedSize()
+                        .offset(y: -22)
+                        .accessibilityHidden(true)
+                }
+            ZStack {
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(Color(hex: "3F3F46"))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                Image(systemName: "trash")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color(hex: "D4D4D8"))
+            }
+            .frame(width: 28, height: 30)
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 44)
+        .background(RoundedRectangle(cornerRadius: 13).fill(Color(hex: "26262A").opacity(0.84)))
+        .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.white.opacity(0.16), lineWidth: 1))
+        .shadow(color: .black.opacity(0.4), radius: 12, y: 6)
+    }
+
+    private static let dockApps: [InstalledBrowser] = {
+        Array(BrowserCatalog.discoverInstalledBrowsers().prefix(2))
+    }()
+}
+
+private struct HolenFolderTile: View {
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 4)
+                .fill(Color(hex: "F59E0B"))
+                .frame(width: 15, height: 12)
+                .offset(x: 2, y: 3)
+            RoundedRectangle(cornerRadius: 5)
+                .fill(LinearGradient(colors: [Color(hex: "F59E0B"), Color(hex: "D97706")], startPoint: .top, endPoint: .bottom))
+                .frame(width: 29, height: 22)
+                .offset(x: 1.5, y: 9)
+            StowMarkShape()
+                .fill(.white)
+                .frame(width: 13, height: 13)
+                .offset(x: 9.5, y: 13)
+        }
+        .frame(width: 32, height: 32)
+    }
+}
+
+// MARK: - Window sizing for the 620 × 520 setup window
+
+struct WindowModeSizer: NSViewRepresentable {
+    let onboarding: Bool
+
+    final class HostingView: NSView {
+        var onboarding = true
+        var lastMode: Bool?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+        }
+
+        func update(onboarding: Bool) {
+            self.onboarding = onboarding
+            DispatchQueue.main.async { [weak self] in self?.apply() }
+        }
+
+        func apply() {
+            guard let window else { return }
+            if onboarding {
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                window.styleMask.insert(.fullSizeContentView)
+                window.styleMask.remove(.resizable)
+                window.minSize = NSSize(width: 620, height: 520)
+                window.maxSize = NSSize(width: 620, height: 520)
+                let current = window.frame.size
+                if lastMode != true || abs(current.width - 620) > 1 || abs(current.height - 520) > 1 {
+                    let screen = window.screen ?? NSScreen.main
+                    var frame = window.frame
+                    frame.size = NSSize(width: 620, height: 520)
+                    if let visible = screen?.visibleFrame {
+                        frame.origin.x = visible.midX - frame.width / 2
+                        frame.origin.y = visible.midY - frame.height / 2
+                    }
+                    window.setFrame(frame, display: true)
+                }
+            } else {
+                window.styleMask.insert(.resizable)
+                window.styleMask.insert(.fullSizeContentView)
+                window.minSize = NSSize(width: Theme.Metrics.minWindowWidth, height: Theme.Metrics.minWindowHeight)
+                window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+                if lastMode == true {
+                    let screen = window.screen ?? NSScreen.main
+                    var frame = window.frame
+                    frame.size = NSSize(width: 1180, height: 680)
+                    if let visible = screen?.visibleFrame {
+                        frame.origin.x = visible.midX - frame.width / 2
+                        frame.origin.y = visible.midY - frame.height / 2
+                    }
+                    window.setFrame(frame, display: true)
+                }
+            }
+            lastMode = onboarding
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator {
+        var mode: Bool?
+    }
+
+    func makeNSView(context: Context) -> HostingView {
+        let view = HostingView()
+        view.onboarding = onboarding
+        context.coordinator.mode = onboarding
+        return view
+    }
+
+    func updateNSView(_ nsView: HostingView, context: Context) {
+        nsView.update(onboarding: onboarding)
     }
 }

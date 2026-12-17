@@ -146,6 +146,7 @@ struct MainView: View {
                 }
         }
         }
+        .background(WindowModeSizer(onboarding: welcomeOverride ?? (!onboardingComplete && !skipped)))
         .onAppear { consumePendingMainAction() }
         .onChange(of: organizer.pendingMainAction) { _, _ in consumePendingMainAction() }
         .onChange(of: onboardingComplete) { _, _ in consumePendingMainAction() }
@@ -214,6 +215,7 @@ struct MainView: View {
             }
             .frame(minWidth: 500)
         }
+        .frame(minWidth: Theme.Metrics.minWindowWidth, minHeight: Theme.Metrics.minWindowHeight)
         // One fixed spot beside the traffic lights, so the toggle never jumps when the sidebar collapses.
         .overlay(alignment: .topLeading) { sidebarToggle }
         .background(TrafficLightAligner(centreY: Theme.Metrics.toolbarHeight / 2, leading: 14))

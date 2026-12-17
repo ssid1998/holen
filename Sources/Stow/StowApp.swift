@@ -114,7 +114,6 @@ struct StowApp: App {
                 .environment(delegate.organizer)
                 .defaultAppStorage(delegate.defaults)
                 .preferredColorScheme(preferredScheme)
-                .frame(minWidth: Theme.Metrics.minWindowWidth, minHeight: Theme.Metrics.minWindowHeight)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 680)
