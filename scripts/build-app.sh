@@ -1,9 +1,8 @@
 #!/bin/sh
 # Holen v1 packaging (frozen): version 1.0.0, build 1 unless HOLEN_VERSION/HOLEN_BUILD are set explicitly.
 # Builds Holen.app (universal) and Holen.zip (legacy Stow.zip name is retired).
-# Default signing is local ad-hoc for internal testing only. Public distribution
-# requires HOLEN_SIGN_IDENTITY="Developer ID Application: ..." plus notarization,
-# stapling and clean-install checks (see scripts/package-dmg.sh); never publish ad-hoc builds.
+# Default signing is ad-hoc. Set HOLEN_SIGN_IDENTITY="Developer ID Application: ..."
+# when preparing an optionally notarized build (see scripts/package-dmg.sh).
 # The torrent helper (holen-torrentd) is built from torrent-helper/ when Homebrew's
 # libtorrent-rasterbar + cmake are present, or taken from STOW_TORRENT_HELPER / Helpers/.
 set -eu

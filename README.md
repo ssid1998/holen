@@ -63,7 +63,7 @@ swift test
 node Extension/test/handoff.test.mjs
 ```
 
-**Packaging (v1.0.0 freeze):** `scripts/build-app.sh` defaults to version `1.0.0`, build `1` (override only with explicit `HOLEN_VERSION`/`HOLEN_BUILD`) and emits `Holen.app` + `Holen.zip` (the legacy `Stow.zip` name is retired). `scripts/package-dmg.sh <build-dir> --internal` makes a local-only `Holen-Internal.dmg` from an ad-hoc build for internal testing; with no flag it makes public `Holen.dmg` and refuses anything without a Developer ID Application signature. Public distribution additionally requires notarization, stapling and clean-install checks — do not publish ad-hoc or `--internal` builds. The script refuses to overwrite an existing output directory.
+**Packaging:** `scripts/build-app.sh` defaults to version `1.0.0`, build `1`. Set `HOLEN_VERSION` or `HOLEN_BUILD` to override them. The script emits `Holen.app` and `Holen.zip` in a fresh build directory. Run `scripts/package-dmg.sh <build-dir>` to create a branded `Holen.dmg`, or add `--internal` to name a local test image `Holen-Internal.dmg`. Both names support ad-hoc app builds. Optional `--notarize` requires a Developer ID Application signature and runs notarization, stapling, and Gatekeeper checks.
 
 To build the universal beta bundle and run it in a throwaway folder (the temporary root also holds test support/preferences; this mode disables the local HTTP bridge, so it cannot verify browser pairing or the CLI end to end):
 

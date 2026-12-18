@@ -359,7 +359,8 @@ public actor SweepPlanner {
     public func firstRunCensus(
         in url: URL,
         now: Date = Date(),
-        protectedPaths: Set<String> = []
+        protectedPaths: Set<String> = [],
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) throws -> FirstRunCensus {
         let root = url.resolvingSymlinksInPath()
         guard let rootID = Self.baselineIdentity(of: root, type: S_IFDIR),

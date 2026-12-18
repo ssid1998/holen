@@ -82,14 +82,12 @@ struct OnboardingView: View {
     @State private var notificationsAskable = false
 
     @State private var sortPhase: SortPhase = .idle
+    @State private var censusProgress: (checked: Int, total: Int)?
     @State private var census: FirstRunCensus?
     @State private var drafts: [ProposalDraft] = []
     @State private var sortCompleted = 0
     @State private var sortTotal = 0
-    /// True while the pre-sort preview ("checking") is running, before the
-    /// first file moves. The progress bar reports checking progress so the
-    /// sorting screen never sits frozen at 0%.
-    @State private var checkingFiles = false
+    @State private var preparingSort = false
     @State private var justMoved: String?
     @State private var sortResult: SweepApplyResult?
     @State private var sortPlan: SweepPlan?
@@ -243,7 +241,7 @@ struct OnboardingView: View {
 
     @ViewBuilder
     private var sortLeadingActions: some View {
-        if case .sorting = sortPhase {
+        if preparingSort || sortPhase == .sorting {
             EmptyView()
         } else if case .result = sortPhase, batchID != nil {
             Button("Undo sort") { undoInitialSort() }
@@ -267,11 +265,12 @@ struct OnboardingView: View {
     private var sortPrimaryAction: some View {
         switch sortPhase {
         case .idle, .scanning:
-            Button("Looking through Downloads…") {}
-                .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
-                .disabled(true)
+            EmptyView()
         case .proposal:
-            if selectedSortCount == 0 {
+            if preparingSort {
+                ProgressView().controlSize(.small).accessibilityLabel("Preparing selected files")
+                Text("Preparing sort…").foregroundStyle(palette.secondary)
+            } else if selectedSortCount == 0 {
                 Button("Continue") { step = .browser }
                     .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
                     .keyboardShortcut(.defaultAction)
@@ -281,7 +280,7 @@ struct OnboardingView: View {
                     .keyboardShortcut(.defaultAction)
             }
         case .sorting:
-            Text(checkingFiles ? "Checking…" : "Sorting…")
+            Text("Sorting…")
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(palette.muted)
         case .failed:
@@ -731,6 +730,7 @@ struct OnboardingView: View {
 
     private var sortHeadingTitle: String {
         switch sortPhase {
+        case .idle, .scanning: "Suggesting folders"
         case .sorting: "Sorting your Downloads"
         case .result: "Downloads sorted"
         case .undone: "Sort undone"
@@ -776,7 +776,7 @@ struct OnboardingView: View {
             case .idle, .scanning:
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
-                    Text("Looking through Downloads…").foregroundStyle(palette.secondary)
+                    Text(censusProgress.map { "Checking your files \($0.checked) of \($0.total)" } ?? "Checking your files…").foregroundStyle(palette.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .noAccess:
@@ -797,13 +797,12 @@ struct OnboardingView: View {
                     .foregroundStyle(palette.secondary)
                 Spacer(minLength: 0)
             case .proposal:
-                proposalContent
+                proposalContent.disabled(preparingSort)
             case .sorting:
                 SortingStageView(
                     completed: sortCompleted,
                     total: sortTotal,
                     currentFile: latestMovedFileName,
-                    isChecking: checkingFiles,
                     buckets: bucketNames,
                     counts: bucketCounts,
                     activeDrops: activeDrops,
@@ -1088,46 +1087,19 @@ struct OnboardingView: View {
 
     // MARK: - Step 5: Dock Spotlight finale + torrent options
 
-    private var dockDescription: String {
-        if organizer.canOfferDockSetup && !configureDock {
-            return "Holen will leave your Downloads stack in the Dock. You can turn the Holen tile on anytime in Settings."
-        }
-        return "Holen replaces your Downloads stack in the Dock so every newly sorted file stays one click away. You can restore the original stack anytime in Settings."
-    }
-
     private var finishingPage: some View {
         VStack(spacing: 0) {
             DockSpotlightStage(palette: palette, scheme: scheme)
-                .frame(height: 276)
+                .frame(height: 244)
                 .clipped()
 
-            VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    ForEach(1...5, id: \.self) { index in
-                        Capsule()
-                            .fill(index == 5 ? palette.amber : Color.primary.opacity(0.18))
-                            .frame(width: index == 5 ? 20 : 6, height: 6)
-                    }
-                }
-                .accessibilityHidden(true)
-                .padding(.bottom, 9)
-
-                Text("Start from your Dock")
+            VStack(spacing: 12) {
+                Text("Finish setup")
                     .font(Theme.headingFont(size: 24))
                     .foregroundStyle(palette.primary)
                     .accessibilityAddTraits(.isHeader)
 
-                Text(dockDescription)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(palette.secondary)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(2)
-                    .frame(maxWidth: 470)
-                    .padding(.top, 5)
-                    .fixedSize(horizontal: false, vertical: true)
-
                 finaleOptions
-                    .padding(.top, 9)
 
                 if let error {
                     Label(error, systemImage: "exclamationmark.circle.fill")
@@ -1136,23 +1108,26 @@ struct OnboardingView: View {
                         .padding(.top, 4)
                 }
 
-                HStack(spacing: 10) {
-                    Button("Back") { goBack() }
-                        .buttonStyle(OnbPillSecondaryButtonStyle(palette: palette))
-                    if working {
-                        ProgressView().controlSize(.small).accessibilityLabel("Working")
-                    }
-                    Button("Open Holen") { finishOnboarding() }
-                        .buttonStyle(OnbPillPrimaryButtonStyle(palette: palette))
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(working)
-                }
-                .padding(.top, 10)
-                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.horizontal, 24)
-            .padding(.bottom, 8)
+            .padding(.top, 12)
+            Spacer(minLength: 8)
+            Rectangle().fill(palette.hairline).frame(height: 1)
+            HStack(spacing: 10) {
+                ProgressDots(current: 5, total: Step.allCases.count, palette: palette)
+                Spacer(minLength: 8)
+                Button("Back") { goBack() }
+                    .buttonStyle(OnbSecondaryButtonStyle(palette: palette))
+                if working {
+                    ProgressView().controlSize(.small).accessibilityLabel("Working")
+                }
+                Button("Open Holen") { finishOnboarding() }
+                    .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(working)
+            }
+            .padding(.horizontal, 24)
+            .frame(height: 58)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { refreshTorrentDefaults() }
@@ -1160,14 +1135,18 @@ struct OnboardingView: View {
     }
 
     private var finaleOptions: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 12) {
             if organizer.canOfferDockSetup {
-                Toggle("Show Holen in the Dock", isOn: $configureDock)
-                    .toggleStyle(AmberCheckboxToggleStyle(palette: palette))
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(palette.primary)
-                    .accessibilityLabel("Show Holen in the Dock")
-                    .help("Holen replaces the Downloads stack in your Dock. Click Holen in the Dock to see your newest downloads.")
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Show Holen in the Dock", isOn: $configureDock)
+                        .toggleStyle(AmberCheckboxToggleStyle(palette: palette))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.primary)
+                    Text("Replace the Downloads stack with quick access to recently sorted files.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.secondary)
+                }
+                Divider()
             }
             torrentFinaleRow
         }
@@ -1189,13 +1168,16 @@ struct OnboardingView: View {
             .foregroundStyle(palette.success)
         } else {
             HStack(spacing: 8) {
-                Text("Torrents open paused · Magnet: \(handlerText(torrentMagnetInfo)) · .torrent: \(handlerText(torrentFileInfo))")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(palette.muted)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                Button(torrentSetting ? "Setting…" : "Set default") { makeDefaultTorrentApp() }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Make Holen the default torrent app")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.primary)
+                    Text("Open magnet links and .torrent files in Holen. Torrents start paused.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.secondary)
+                }
+                Spacer(minLength: 8)
+                Button(torrentSetting ? "Setting…" : "Set as Default") { makeDefaultTorrentApp() }
                     .buttonStyle(OnbLinkButtonStyle(palette: palette))
                     .disabled(torrentSetting || organizer.isIsolated)
                     .accessibilityLabel("Set Holen as the default torrent app")
@@ -1259,6 +1241,7 @@ struct OnboardingView: View {
 
     private func scanCategories() {
         error = nil
+        censusProgress = nil
         sortPhase = .scanning
         step = .categories
         working = true
@@ -1270,7 +1253,12 @@ struct OnboardingView: View {
 
     private func readCensus() async {
         do {
-            let found = try await organizer.planner.firstRunCensus(in: manager.downloadDirectory)
+            let found = try await organizer.planner.firstRunCensus(in: manager.downloadDirectory) { checked, total in
+                Task { @MainActor in
+                    guard sortPhase == .scanning, checked >= (censusProgress?.checked ?? 0) else { return }
+                    censusProgress = (checked, total)
+                }
+            }
             census = found
             drafts = found.proposals.map {
                 ProposalDraft(
@@ -1295,7 +1283,7 @@ struct OnboardingView: View {
     }
 
     private func performInitialSort() {
-        guard let census else { return }
+        guard !preparingSort, let census else { return }
         let selected = drafts.filter(\.selected)
         let names = selected.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard CategorySuggestions.validated(names, limit: max(names.count, 1), allowTypeTitles: true).count == names.count,
@@ -1331,8 +1319,8 @@ struct OnboardingView: View {
             .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
         let tickedNames = Set(names.map { $0.lowercased() })
 
-        sortPhase = .sorting
-        checkingFiles = true
+        sortPhase = .proposal
+        preparingSort = true
         sortCompleted = 0
         sortTotal = max(census.totalFoundCount, 1)
         justMoved = nil
@@ -1352,16 +1340,12 @@ struct OnboardingView: View {
                     census: census, mappings: mappings, othersFolderName: othersName,
                     tickedExistingFolderNames: tickedExisting
                 )
-                var plan = await organizer.planner.preview(in: manager.downloadDirectory, useAI: false, onProgress: { done, total in
-                    Task { @MainActor in
-                        sortCompleted = done
-                        sortTotal = total
-                    }
-                })
+                var plan = await organizer.planner.preview(in: manager.downloadDirectory, useAI: false)
                 for index in plan.items.indices where !tickedNames.contains(plan.items[index].destinationFolderName.lowercased()) {
                     plan.items[index].isIncluded = false
                 }
-                checkingFiles = false
+                preparingSort = false
+                sortPhase = .sorting
                 sortTotal = plan.includedItems.count
                 sortCompleted = 0
                 latestMovedFileName = ""
@@ -1405,7 +1389,7 @@ struct OnboardingView: View {
                     presentAllTidyToast(result)
                 }
             } catch {
-                checkingFiles = false
+                preparingSort = false
                 pendingDropJobs = []
                 activeDrops = []
                 pulseFolder = nil
@@ -1740,7 +1724,6 @@ private struct SortingStageView: View {
     let completed: Int
     let total: Int
     let currentFile: String
-    let isChecking: Bool
     let buckets: [String]
     let counts: [String: Int]
     let activeDrops: [OnboardingView.ActiveDrop]
@@ -1756,9 +1739,6 @@ private struct SortingStageView: View {
     private var percent: Int { Int((fraction * 100).rounded()) }
 
     private var headerText: String {
-        if isChecking {
-            return total > 0 ? "Checking your files… \(completed) of \(total)" : "Checking your files…"
-        }
         let file = currentFile.isEmpty ? "Starting…" : currentFile
         if total > 0 {
             return "\(completed) of \(total) — \(file)"
@@ -1934,39 +1914,12 @@ private struct DockSpotlightStage: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                // Warm amber ambient backdrop
-                LinearGradient(
-                    stops: [
-                        .init(color: Color(hex: "2B1A09"), location: 0),
-                        .init(color: Color(hex: "1C140C"), location: 0.60),
-                        .init(color: palette.bg, location: 1),
-                    ],
-                    startPoint: .top, endPoint: .bottom
-                )
+                dockWallpaper
+                    .frame(width: geo.size.width, height: geo.size.height)
 
-                // Mac screen, inset evenly so the Dock can sit centred on the "desktop"
-                // (top inset keeps the fake menu bar clear of the real traffic lights)
-                macBezel
-                    .frame(width: max(geo.size.width - 52, 300), height: max(geo.size.height - 34, 200))
-                    .offset(x: 26, y: 34)
-
-                // Grid preview of recent sorted files above the centred Dock
-                VStack(spacing: 10) {
-                    gridCard
-                    macDock
-                }
-                .frame(width: 242)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                .padding(.bottom, 20)
-                .onAppear {
-                    if reduceMotion {
-                        gridShown = true
-                    } else {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                            withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) { gridShown = true }
-                        }
-                    }
-                }
+                macDock
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, 20)
 
                 // Smooth blend into the copy area
                 LinearGradient(
@@ -1983,10 +1936,38 @@ private struct DockSpotlightStage: View {
                 .allowsHitTesting(false)
             }
         }
+        .overlayPreferenceValue(DockFolderBounds.self) { anchor in
+            GeometryReader { geo in
+                if let anchor {
+                    let tile = geo[anchor]
+                    // Match the reference's off-center pointer while using the
+                    // actual tile position, even when fewer browsers are installed.
+                    let pointerOffset: CGFloat = 42
+                    // The folder artwork starts a few points inside its frame.
+                    let pointerGap: CGFloat = 4
+                    gridCard(pointerOffset: pointerOffset)
+                        .padding(.bottom, geo.size.height - tile.minY + pointerGap)
+                        .frame(height: geo.size.height, alignment: .bottom)
+                        .position(x: tile.midX - pointerOffset, y: geo.size.height / 2)
+                        .opacity(gridShown ? 1 : 0)
+                }
+            }
+            .allowsHitTesting(false)
+        }
+        .task {
+            if reduceMotion {
+                gridShown = true
+            } else {
+                do {
+                    try await Task.sleep(for: .milliseconds(350))
+                    withAnimation(.easeOut(duration: 0.22)) { gridShown = true }
+                } catch { }
+            }
+        }
         .accessibilityHidden(true)
     }
 
-    private var macBezel: some View {
+    private var dockWallpaper: some View {
         ZStack(alignment: .topLeading) {
             // Dusk wallpaper
             LinearGradient(
@@ -2028,150 +2009,78 @@ private struct DockSpotlightStage: View {
             }
             .allowsHitTesting(false)
 
-            fakeMenuBar
         }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(hex: "0B0C0E"))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color(hex: "1C1C1F"), lineWidth: 5)
-        )
-        .shadow(color: .black.opacity(0.55), radius: 22, y: 14)
     }
 
-    private var fakeMenuBar: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "applelogo")
-                .font(.system(size: 10, weight: .semibold))
-            Text("Holen")
-                .font(.system(size: 10.5, weight: .bold))
-            Text("File").font(.system(size: 10.5))
-            Text("Edit").font(.system(size: 10.5))
-            Spacer()
-            Image(systemName: "wifi")
-                .font(.system(size: 9, weight: .semibold))
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 9, weight: .semibold))
-            Text("Fri 18 Dec  2:14 AM")
-                .font(.system(size: 9.5, weight: .medium))
-        }
-        .foregroundStyle(Color(hex: "E5E5EA").opacity(0.88))
-        .padding(.horizontal, 12)
-        .frame(height: 20)
-        .background(Color.black.opacity(0.30))
-        .accessibilityHidden(true)
-    }
+    private func gridCard(pointerOffset: CGFloat) -> some View {
+        let outline = DockGridOutline(pointerOffset: pointerOffset)
 
-    // Dock grid preview of the Holen stack: recent sorted files in a card
-    // sitting just above the Dock. Icons are the system's own file-type icons.
-    private var gridCard: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Holen")
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(Color(hex: "F5F5F7"))
-                Spacer()
-                Text("Recent sorted files")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Color(hex: "A1A1A6"))
-            }
-            Rectangle()
-                .fill(Color.white.opacity(0.08))
-                .frame(height: 1)
-                .padding(.vertical, 8)
-            HStack(spacing: 6) {
-                gridItem(name: "Invoice-2026.pdf", utType: .pdf)
-                gridItem(name: "mockup-v2.png", utType: .png)
-                gridItem(name: "Holen-Internal.dmg", utType: UTType("com.apple.disk-image") ?? .data)
+        return VStack(spacing: 8) {
+            Text("Recent sorted files")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.65))
+
+            HStack(spacing: 8) {
+                gridFile("Invoice…26.pdf", type: .pdf)
+                gridFile("mockup-v2.png", type: .png)
+                gridFile("Holen-1.0.dmg", type: UTType("com.apple.disk-image") ?? .data)
             }
         }
-        .padding(12)
-        .frame(width: 232)
-        .background(RoundedRectangle(cornerRadius: 14).fill(Color(hex: "222226").opacity(0.94)))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.16), lineWidth: 1))
+        .foregroundStyle(Color(hex: "E5E5EA"))
+        .padding(.horizontal, 15)
+        .padding(.vertical, 12)
+        .padding(.bottom, DockGridOutline.pointerHeight)
+        .background(outline.fill(Color(hex: "22242A").opacity(0.96)))
+        .overlay(outline.stroke(.white.opacity(0.16), lineWidth: 1))
         .shadow(color: .black.opacity(0.45), radius: 12, y: 8)
-        .offset(x: 12, y: gridShown ? 0 : 14)
-        .opacity(gridShown ? 1 : 0)
-        .animation(
-            reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.85).delay(0.45),
-            value: gridShown
-        )
-        .accessibilityHidden(true)
     }
 
-    private func gridItem(name: String, utType: UTType) -> some View {
-        VStack(spacing: 5) {
-            Image(nsImage: NSWorkspace.shared.icon(for: utType))
+    private func gridFile(_ name: String, type: UTType) -> some View {
+        VStack(spacing: 3) {
+            Image(nsImage: NSWorkspace.shared.icon(for: type))
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
-                .frame(width: 42, height: 42)
-                .shadow(color: .black.opacity(0.4), radius: 5, y: 3)
+                .frame(width: 32, height: 32)
             Text(name)
                 .font(.system(size: 9.5))
-                .foregroundStyle(Color(hex: "E5E5EA"))
                 .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 66)
+                .minimumScaleFactor(0.85)
         }
-        .frame(maxWidth: .infinity)
-        .accessibilityHidden(true)
+        .frame(width: 74)
     }
 
     private var macDock: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            ForEach(Self.dockApps.prefix(2), id: \.id) { app in
-                dockItem(running: true) {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.appURL.path))
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                        .frame(width: 32, height: 32)
-                }
-            }
-            dockSeparator
-            dockItem(running: false) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: "/Applications"))
+            ForEach(Self.dockAppURLs, id: \.self) { appURL in
+                Image(nsImage: NSWorkspace.shared.icon(forFile: appURL.path))
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
                     .frame(width: 32, height: 32)
             }
-            dockItem(running: true) {
-                HolenFolderTile()
-                    .frame(width: 34, height: 34)
-                    .scaleEffect(1.15)
-                    .offset(y: -4)
-                    .shadow(color: Color(hex: "F59E0B").opacity(0.6), radius: 8)
-            }
             dockSeparator
-            dockItem(running: false) {
-                // The actual system Trash icon (full or empty, whichever macOS shows)
-                Image(nsImage: realTrashIcon)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(width: 34, height: 34)
-            }
+            Image(nsImage: NSWorkspace.shared.icon(forFile: "/Applications"))
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 32, height: 32)
+            HolenFolderTile()
+                .scaleEffect(0.92)
+                .offset(y: -5)
+                .anchorPreference(key: DockFolderBounds.self, value: .bounds) { $0 }
+            dockSeparator
+            Image(nsImage: Self.dockTrashIcon)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 34, height: 34)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.ultraThinMaterial))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.22), lineWidth: 1))
         .shadow(color: .black.opacity(0.45), radius: 14, y: 7)
-        .accessibilityHidden(true)
-    }
-
-    private func dockItem<Content: View>(running: Bool, @ViewBuilder content: () -> Content) -> some View {
-        VStack(spacing: 2) {
-            content()
-            Circle()
-                .fill(Color.white.opacity(running ? 0.85 : 0))
-                .frame(width: 3.5, height: 3.5)
-        }
         .accessibilityHidden(true)
     }
 
@@ -2183,31 +2092,71 @@ private struct DockSpotlightStage: View {
             .accessibilityHidden(true)
     }
 
-    // The actual Dock bin artwork shipped inside Dock.app, empty or full
-    // to match the user's real Trash. Falls back to the Trash folder icon.
-    private var realTrashIcon: NSImage {
-        guard let trashPath = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first?.path else {
-            return NSWorkspace.shared.icon(forFile: "/tmp")
-        }
-        // Listing ~/.Trash can fail for a fresh app identity on modern macOS
-        // (protected directory); when the state is unreadable, show the full bin,
-        // which matches most Docks and never a wrongly-empty one.
-        let isEmpty = (try? FileManager.default.contentsOfDirectory(atPath: trashPath).isEmpty) ?? false
-        let base = "/System/Library/CoreServices/Dock.app/Contents/Resources/"
-        let candidates = isEmpty
-            ? ["trashempty@2x.png", "trashempty.png"]
-            : ["trashfull@2x.png", "trashfull.png", "trashempty@2x.png"]
+    private static let dockTrashIcon: NSImage = {
+        let resources = "/System/Library/CoreServices/Dock.app/Contents/Resources/"
+        let candidates = [
+            "s-trashfull@2x.png", "s-trashempty@2x.png",
+            "s-trashfull.png", "s-trashempty.png",
+            "trashfull@2x.png", "trashempty@2x.png",
+            "trashfull.png", "trashempty.png",
+        ]
         for candidate in candidates {
-            if let image = NSImage(contentsOfFile: base + candidate) {
+            if let image = NSImage(contentsOfFile: resources + candidate) {
                 return image
             }
         }
-        return NSWorkspace.shared.icon(forFile: trashPath)
-    }
-
-    private static let dockApps: [InstalledBrowser] = {
-        Array(BrowserCatalog.discoverInstalledBrowsers().prefix(2))
+        let trashPath = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first?.path
+        let workspace = NSWorkspace.shared
+        return trashPath.map { workspace.icon(forFile: $0) } ?? workspace.icon(for: .folder)
     }()
+
+    private static let dockAppURLs: [URL] = {
+        let workspace = NSWorkspace.shared
+        let leadingApps = ["com.apple.finder", "md.obsidian"].compactMap {
+            workspace.urlForApplication(withBundleIdentifier: $0)
+        }
+        let browsers = BrowserCatalog.discoverInstalledBrowsers().prefix(2).map(\.appURL)
+        return leadingApps + browsers
+    }()
+}
+
+private struct DockFolderBounds: PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct DockGridOutline: Shape {
+    static let pointerHeight: CGFloat = 9
+
+    let pointerOffset: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let radius: CGFloat = 16
+        let bottom = rect.maxY - Self.pointerHeight
+        let tip = rect.midX + pointerOffset
+        return Path { path in
+            path.move(to: CGPoint(x: rect.minX + radius, y: rect.minY))
+            path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY),
+                        tangent2End: CGPoint(x: rect.maxX, y: bottom), radius: radius)
+            path.addArc(tangent1End: CGPoint(x: rect.maxX, y: bottom),
+                        tangent2End: CGPoint(x: tip + 15, y: bottom), radius: radius)
+            path.addLine(to: CGPoint(x: tip + 15, y: bottom))
+            path.addCurve(to: CGPoint(x: tip, y: rect.maxY),
+                          control1: CGPoint(x: tip + 8, y: bottom),
+                          control2: CGPoint(x: tip + 5, y: rect.maxY))
+            path.addCurve(to: CGPoint(x: tip - 15, y: bottom),
+                          control1: CGPoint(x: tip - 5, y: rect.maxY),
+                          control2: CGPoint(x: tip - 8, y: bottom))
+            path.addArc(tangent1End: CGPoint(x: rect.minX, y: bottom),
+                        tangent2End: CGPoint(x: rect.minX, y: rect.minY), radius: radius)
+            path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY),
+                        tangent2End: CGPoint(x: rect.minX + radius, y: rect.minY), radius: radius)
+            path.closeSubpath()
+        }
+    }
 }
 
 private struct HolenFolderTile: View {

@@ -101,7 +101,8 @@ public enum FirstRunCensusBuilder {
         in root: URL,
         configuration: Layer1Configuration = .default,
         now: Date = Date(),
-        protectedCanonicalPaths: Set<String> = []
+        protectedCanonicalPaths: Set<String> = [],
+        onProgress: ((Int, Int) -> Void)? = nil
     ) throws -> FirstRunCensus {
         let resolvedRoot = root.resolvingSymlinksInPath()
         let keys: Set<URLResourceKey> = [
@@ -128,7 +129,14 @@ public enum FirstRunCensusBuilder {
             buckets[key] = bucket
         }
 
-        for child in children {
+        onProgress?(0, children.count)
+        for (index, child) in children.enumerated() {
+            defer {
+                let checked = index + 1
+                if checked.isMultiple(of: 16) || checked == children.count {
+                    onProgress?(checked, children.count)
+                }
+            }
             let name = child.lastPathComponent
             let values = try? child.resourceValues(forKeys: keys)
             let isHidden = name.hasPrefix(".") || values?.isHidden == true

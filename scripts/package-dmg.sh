@@ -1,7 +1,6 @@
 #!/bin/sh
-# Holen v1 DMG naming (frozen): --internal -> Holen-Internal.dmg (local ad-hoc test only);
-# public (no flag) -> Holen.dmg and requires a Developer ID Application signature on the app.
-# Add --notarize (public Holen.dmg only) to submit to Apple notarytool, staple, and run spctl.
+# Default: Holen.dmg. Use --internal for a Holen-Internal.dmg test image.
+# Ad-hoc builds can use either name. --notarize requires Developer ID signing.
 # Legacy Stow.zip/Stow.dmg names are retired; build-app.sh emits Holen.zip.
 #
 # Branded drag-to-Applications layout (rooh handoff,
@@ -47,11 +46,15 @@ codesign --verify --deep --strict "$app"
 if [ "$internal" = 1 ]; then
   name=Holen-Internal
 else
+  name=Holen
+fi
+
+if [ "$notarize" = 1 ]; then
+  : "${HOLEN_SIGN_IDENTITY:?Signing identity required for notarization}"
   codesign -dv --verbose=4 "$app" 2>&1 | grep -q '^Authority=Developer ID Application:' || {
     echo "Missing Developer ID Application signature." >&2
     exit 1
   }
-  name=Holen
 fi
 
 if [ -e "/Volumes/$name" ]; then
@@ -185,7 +188,7 @@ if [ "$layout_ok" != 1 ]; then
 fi
 echo "Verified branded DMG layout (.DS_Store references holen-dmg-bg.tiff, 920x428 window)."
 
-if [ "$name" = Holen ]; then
+if [ "$internal" = 0 ] && [ -n "${HOLEN_SIGN_IDENTITY:-}" ]; then
   codesign --timestamp --sign "${HOLEN_SIGN_IDENTITY:?Signing identity required}" "$image"
   codesign --verify --strict "$image"
 fi
@@ -205,5 +208,5 @@ shasum -a 256 "$image"
 if [ "$notarize" = 1 ]; then
   echo "Signed, notarized, stapled, and Gatekeeper-verified: $image"
 else
-  echo "Local image only. Public distribution requires --notarize (notarization, stapling and clean install checks)."
+  echo "Created without notarization: $image"
 fi

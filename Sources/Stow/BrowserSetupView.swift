@@ -492,7 +492,7 @@ private struct ConnectBrowserSheet: View {
                 Text("2. Select Load unpacked and choose the extension folder (if updating, remove and re-load it, then refresh your tab).")
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("2. Select Load unpacked and choose the Holen Browser Extension folder. It comes inside Holen — no separate download.")
+                Text("2. Click Copy Path below, then select Load unpacked in your browser. In the folder picker, press ⇧⌘G (Go to Folder), paste with ⌘V, press Return, then choose the folder.")
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -506,6 +506,7 @@ private struct ConnectBrowserSheet: View {
                         copy(ExtensionInstaller.installedURL.path)
                     }
                     .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
                 }
             } else {
                 Text("This build has no installed browser extension. Use the packaged Holen app to install it.")
