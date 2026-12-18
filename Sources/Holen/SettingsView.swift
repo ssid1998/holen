@@ -501,7 +501,14 @@ enum HolenUninstaller {
         Task {
             // Restore the original Downloads Dock stack while the app
             // (and its saved original tile) is still here to do it.
-            _ = try? await organizer.setDockEnabled(false)
+            // Uninstall uses the forced cleanup: every Holen tile
+            // (current and legacy paths) must go, and the original
+            // Downloads tile must come back when one was saved.
+            do {
+                try await organizer.disableDockForUninstall()
+            } catch {
+                _ = try? await organizer.setDockEnabled(false)
+            }
 
             // Remove Holen from Search's installed.json registry as well as
             // deleting its unpacked extension folder in the cleanup script.
@@ -527,7 +534,8 @@ enum HolenUninstaller {
                 appBundleURL: appBundleURL,
                 supportFolderName: HolenCLIRunner.supportFolder,
                 searchExtensionsRoot: searchRoot,
-                bundleID: Bundle.main.bundleIdentifier ?? "com.siddhanth.holen"
+                bundleID: Bundle.main.bundleIdentifier ?? "com.siddhanth.holen",
+                legacySupportFolderNames: ["Stow"]
             )
             let scriptURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("holen-uninstall-\(UUID().uuidString).sh")

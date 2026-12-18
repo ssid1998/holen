@@ -167,8 +167,8 @@ public actor DockStackManager {
     private let restartDockHandler: @Sendable () -> Void
     private let folderIconApplier: @Sendable (URL) -> Void
     private let bookmarkBuilder: @Sendable (URL) -> Data?
-    private let dockProcessIDProvider: @Sendable () -> Int32?
-    private let settleAfterRestartHandler: @Sendable (Int32?) -> Void
+    private let dockProcessIDSetProvider: @Sendable () -> Set<Int32>
+    private let settleAfterRestartHandler: @Sendable (Set<Int32>) -> Void
     private let maxRestartAttempts: Int
     private let adoptionGraceBeforeRestart: TimeInterval
 
@@ -182,16 +182,19 @@ public actor DockStackManager {
         bookmarkBuilder: (@Sendable (URL) -> Data?)? = nil,
         dockProcessID: (@Sendable () -> Int32?)? = nil,
         settleAfterRestart: (@Sendable (Int32?) -> Void)? = nil,
-        maxEnableRestartAttempts: Int = 3
+        maxEnableRestartAttempts: Int = 6
     ) {
         let usesDefaultRestart = restartDock == nil
-        let resolvedProcessIDProvider: @Sendable () -> Int32?
+        // Track the SET of Dock PIDs: Macs with a Sidecar display run
+        // two Dock processes, and watching only the first `pgrep`
+        // line can miss restarts (proven live 18 Dec 2026).
+        let resolvedProcessIDSetProvider: @Sendable () -> Set<Int32>
         if let dockProcessID {
-            resolvedProcessIDProvider = dockProcessID
+            resolvedProcessIDSetProvider = { dockProcessID().map { [$0] } ?? [] }
         } else if usesDefaultRestart {
-            resolvedProcessIDProvider = { Self.defaultDockProcessID() }
+            resolvedProcessIDSetProvider = { Self.defaultDockProcessIDs() }
         } else {
-            resolvedProcessIDProvider = { nil }
+            resolvedProcessIDSetProvider = { [] }
         }
         self.backend = backend
         self.supportDirectory = supportDirectory
@@ -199,13 +202,7 @@ public actor DockStackManager {
         self.recentDirectory = recentDirectory
         self.stateURL = supportDirectory.appendingPathComponent("dock-swap-state.json")
         self.fullBackupURL = supportDirectory.appendingPathComponent("com.apple.dock.backup.plist")
-        self.restartDockHandler = restartDock ?? {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-            process.arguments = ["Dock"]
-            try? process.run()
-            process.waitUntilExit()
-        }
+        self.restartDockHandler = restartDock ?? { Self.restartDockProcesses() }
         self.bookmarkBuilder = bookmarkBuilder ?? { url in
             try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         }
@@ -221,12 +218,14 @@ public actor DockStackManager {
         } else {
             self.folderIconApplier = { _ in }
         }
-        self.dockProcessIDProvider = resolvedProcessIDProvider
+        self.dockProcessIDSetProvider = resolvedProcessIDSetProvider
         if let settleAfterRestart {
-            self.settleAfterRestartHandler = settleAfterRestart
+            self.settleAfterRestartHandler = { before in
+                settleAfterRestart(before.sorted().first)
+            }
         } else if usesDefaultRestart {
             self.settleAfterRestartHandler = { before in
-                Self.waitForNewDockProcess(before: before, provider: resolvedProcessIDProvider)
+                Self.waitForNewDockProcesses(before: before, provider: resolvedProcessIDSetProvider)
             }
         } else {
             // Custom restart handlers (tests/harness) settle instantly;
@@ -241,30 +240,48 @@ public actor DockStackManager {
         self.adoptionGraceBeforeRestart = usesDefaultRestart ? 0.75 : 0
     }
 
-    /// Current Dock process ID via `pgrep -x Dock`, or nil when the Dock
-    /// is not running / cannot be identified.
-    private static func defaultDockProcessID() -> Int32? {
+    /// Restarts every Dock process with SIGKILL. Proven live
+    /// 18 Dec 2026: a plain `killall Dock` (SIGTERM) loses twice
+    /// over — the outgoing Dock writes its stale in-memory tiles
+    /// back over our verified write as it exits (poisoning the
+    /// cfprefsd cache the respawn then loads), and a long-lived
+    /// Sidecar Dock ignores SIGTERM entirely and keeps running
+    /// with the stale set. SIGKILL prevents the exit-time write
+    /// and kills both; the Dock relaunches automatically and
+    /// loads the tiles we just wrote and verified.
+    private static func restartDockProcesses() {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+        process.arguments = ["-9", "Dock"]
+        try? process.run()
+        process.waitUntilExit()
+    }
+
+    /// Current Dock process IDs via `pgrep -x Dock` (all of them:
+    /// a Sidecar display runs a second Dock process).
+    private static func defaultDockProcessIDs() -> Set<Int32> {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
         process.arguments = ["-x", "Dock"]
         let output = Pipe()
         process.standardOutput = output
         process.standardError = Pipe()
-        guard (try? process.run()) != nil else { return nil }
+        guard (try? process.run()) != nil else { return [] }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text?.split(separator: "\n").first.flatMap { Int32($0) }
+        guard process.terminationStatus == 0 else { return [] }
+        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return Set(text.split(separator: "\n").compactMap { Int32($0) })
     }
 
-    /// Waits until a *new* Dock process replaces `before` (bounded),
-    /// then a short grace period for the Dock to finish loading and
-    /// `cfprefsd` to settle before the caller reads preferences back.
-    private static func waitForNewDockProcess(before: Int32?, provider: @Sendable () -> Int32?) {
+    /// Waits until the Dock PID set changes (a restart happened),
+    /// bounded, then a short grace period for the Dock to finish
+    /// loading and `cfprefsd` to settle before the caller reads
+    /// preferences back.
+    private static func waitForNewDockProcesses(before: Set<Int32>, provider: @Sendable () -> Set<Int32>) {
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
-            if let pid = provider(), pid != before { break }
+            if provider() != before { break }
             Thread.sleep(forTimeInterval: 0.1)
         }
         Thread.sleep(forTimeInterval: 0.5)
@@ -552,7 +569,7 @@ public actor DockStackManager {
 
         let priorState = loadState()
         let items = try backend.readPersistentOthers()
-        let recentPaths = [recentDirectory.path] + (priorState.map { [$0.recentFolderPath] } ?? [])
+        let recentPaths = candidateRecentPaths(state: priorState)
         let recentIndexes = findTileIndexes(in: items, matchingDirectoryPaths: recentPaths)
         var foundDownloadsIndex = findTileIndex(in: items, matchingDirectoryPath: downloadsDirectory.path)
         if let found = foundDownloadsIndex, recentIndexes.contains(found) { foundDownloadsIndex = nil }
@@ -602,7 +619,13 @@ public actor DockStackManager {
             let existingGUID = Self.int64Value(existingTile["GUID"])
             let originalGUID = recoveredOriginal.flatMap { Self.int64Value($0["GUID"]) }
             let guidInheritedFromDownloads = existingGUID != nil && existingGUID == originalGUID
-            let needsRewrite = recentIndexes.count > 1 || !pathIsCurrent || (priorState == nil && arrangement != 2)
+            // A legacy tile matched by an old folder path (e.g. from
+            // before the support-folder rename) must be rewritten
+            // onto the current Recent folder, not just adopted.
+            let existingTilePath = (((existingTile["tile-data"] as? [String: Any])?["file-data"] as? [String: Any])?["_CFURLString"] as? String)
+                .map { canonicalDirPath(URL(string: $0) ?? URL(fileURLWithPath: $0)) }
+            let tilePointsElsewhere = existingTilePath != nil && existingTilePath != canonicalDirPath(recentDirectory)
+            let needsRewrite = recentIndexes.count > 1 || !pathIsCurrent || tilePointsElsewhere || (priorState == nil && arrangement != 2)
                 || guidInheritedFromDownloads
                 || (priorState == nil && existingLabel == Self.tileLabel)
                 || (priorState?.isActive == true && (existingLabel != Self.tileLabel || existingDisplay != Self.folderDisplayValue))
@@ -698,7 +721,7 @@ public actor DockStackManager {
         }
 
         let items = try backend.readPersistentOthers()
-        let recentPaths = [state.recentFolderPath, recentDirectory.path]
+        let recentPaths = candidateRecentPaths(state: state)
         let recentIndexes = findTileIndexes(in: items, matchingDirectoryPaths: recentPaths)
         guard let holenIdx = recentIndexes.first else {
             // User already removed or changed the Downloads tile themselves: do not touch the Dock.
@@ -774,9 +797,9 @@ public actor DockStackManager {
             if adoptionGraceBeforeRestart > 0 {
                 Thread.sleep(forTimeInterval: adoptionGraceBeforeRestart)
             }
-            let pidBeforeRestart = dockProcessIDProvider()
+            let pidsBeforeRestart = dockProcessIDSetProvider()
             restartDockHandler()
-            settleAfterRestartHandler(pidBeforeRestart)
+            settleAfterRestartHandler(pidsBeforeRestart)
 
             let postRestart: [[String: Any]]
             do {
@@ -796,6 +819,117 @@ public actor DockStackManager {
                 swappedTile: swappedTile,
                 restoredTile: outcome == .restoredOriginal ? restoredTileForVerify : nil
             )
+        }
+        throw DockStackError.invalidDockPreferences
+    }
+
+    /// Uninstall cleanup: removes every Holen Recent tile (current
+    /// and legacy paths, however the Dock has rewritten them) and
+    /// restores the original Downloads tile when one was saved
+    /// (swap state first, then the full-Dock backup). If no original
+    /// Downloads tile existed, Holen's tile is simply removed. Unlike
+    /// `disable()` there is no "user modified it, leave it" guard:
+    /// the user asked to uninstall, and any tile still pointing at
+    /// Holen's own Recent folder would be a dead tile once the
+    /// support folder is deleted. Works with no state file at all
+    /// (legacy leftovers from older builds). Retries across Dock
+    /// restarts like `disable()`.
+    @discardableResult
+    public func disableForUninstall() throws -> DockDisableOutcome {
+        let loadedState = loadState()
+        let items = try backend.readPersistentOthers()
+        let paths = candidateRecentPaths(state: loadedState)
+        let oursIndexes = findTileIndexes(in: items, matchingDirectoryPaths: paths)
+        guard !oursIndexes.isEmpty else {
+            if var state = loadedState, state.isActive {
+                state.isActive = false
+                try? saveState(state)
+                removeLegacyStateFiles()
+                return .leftUntouchedUserModified
+            }
+            return .alreadyInactive
+        }
+
+        let downloadsIndex = findTileIndex(in: items, matchingDirectoryPath: downloadsDirectory.path)
+        let downloadsElsewhere = downloadsIndex.map { !oursIndexes.contains($0) } ?? false
+
+        var originalTile: [String: Any]?
+        if !downloadsElsewhere {
+            if let data = loadedState?.originalEntryPlistData,
+               let tile = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                originalTile = tile
+            }
+            if originalTile == nil {
+                originalTile = originalTileFromBackup(state: loadedState)
+            }
+        }
+
+        func isOurs(_ item: [String: Any]) -> Bool {
+            !findTileIndexes(in: [item], matchingDirectoryPaths: paths).isEmpty
+        }
+        func mergedForcedItems(current: [[String: Any]]) -> [[String: Any]] {
+            var result = current.filter { !isOurs($0) }
+            if let originalTile {
+                // Restore where the first Holen tile sat; if none is
+                // present in `current` (already removed), append at
+                // the end, next to the Trash, where Downloads lives.
+                if let firstOurs = current.firstIndex(where: isOurs) {
+                    let keepBefore = current[..<firstOurs].filter { !isOurs($0) }.count
+                    result.insert(originalTile, at: min(keepBefore, result.count))
+                } else {
+                    result.append(originalTile)
+                }
+            }
+            return result
+        }
+
+        func forcedVerified(in current: [[String: Any]]) -> Bool {
+            if !findTileIndexes(in: current, matchingDirectoryPaths: paths).isEmpty { return false }
+            if let originalTile {
+                return current.contains { isSameTile($0, originalTile) }
+            }
+            return true
+        }
+
+        let outcome: DockDisableOutcome = originalTile != nil ? .restoredOriginal : .removedAddedTile
+        var itemsToWrite = mergedForcedItems(current: items)
+        var attempt = 0
+        while attempt < maxRestartAttempts {
+            attempt += 1
+            try backend.writePersistentOthers(itemsToWrite)
+            let preRestart = try backend.readPersistentOthers()
+            guard forcedVerified(in: preRestart) else {
+                throw DockStackError.invalidDockPreferences
+            }
+            if adoptionGraceBeforeRestart > 0 {
+                Thread.sleep(forTimeInterval: adoptionGraceBeforeRestart)
+            }
+            let pidsBeforeRestart = dockProcessIDSetProvider()
+            restartDockHandler()
+            settleAfterRestartHandler(pidsBeforeRestart)
+
+            let postRestart: [[String: Any]]
+            do {
+                postRestart = try backend.readPersistentOthers()
+            } catch {
+                if attempt >= maxRestartAttempts { throw error }
+                itemsToWrite = mergedForcedItems(current: items)
+                continue
+            }
+            if forcedVerified(in: postRestart) {
+                var state = loadedState ?? DockSwapMetadata(
+                    isActive: false,
+                    addedNewTile: true,
+                    recentFolderPath: recentDirectory.path,
+                    originalEntryPlistData: nil,
+                    fullBackupPath: fullBackupURL.path
+                )
+                state.isActive = false
+                try? saveState(state)
+                removeLegacyStateFiles()
+                return outcome
+            }
+            itemsToWrite = mergedForcedItems(current: postRestart)
         }
         throw DockStackError.invalidDockPreferences
     }
@@ -880,11 +1014,23 @@ public actor DockStackManager {
 
     private func canonicalTile(_ tile: [String: Any]) -> NSDictionary {
         var copy = tile
+        // The Dock rewrites every directory tile on save: it adds its
+        // own managed keys (`file-type`, `is-beta`,
+        // `preferreditemsize`, mod dates, fresh bookmark bytes) and
+        // renumbers the GUID (our random Int64 becomes its own small
+        // int). Proven live 18 Dec 2026: without stripping these, no
+        // tile the Dock has touched ever matches the tile we wrote,
+        // so disable left it behind as "user-modified". Identity is
+        // therefore path + label + arrangement/display/show style.
+        copy.removeValue(forKey: "GUID")
         if var tileData = copy["tile-data"] as? [String: Any] {
             let book = tileData["book"] as? Data
             tileData.removeValue(forKey: "book")
             tileData.removeValue(forKey: "parent-mod-date")
             tileData.removeValue(forKey: "file-mod-date")
+            tileData.removeValue(forKey: "file-type")
+            tileData.removeValue(forKey: "is-beta")
+            tileData.removeValue(forKey: "preferreditemsize")
             var fileData = (tileData["file-data"] as? [String: Any]) ?? [:]
             if let rawString = fileData["_CFURLString"] as? String {
                 let url = URL(string: rawString) ?? URL(fileURLWithPath: rawString)
@@ -980,9 +1126,9 @@ public actor DockStackManager {
             if adoptionGraceBeforeRestart > 0 {
                 Thread.sleep(forTimeInterval: adoptionGraceBeforeRestart)
             }
-            let pidBeforeRestart = dockProcessIDProvider()
+            let pidsBeforeRestart = dockProcessIDSetProvider()
             restartDockHandler()
-            settleAfterRestartHandler(pidBeforeRestart)
+            settleAfterRestartHandler(pidsBeforeRestart)
 
             let postRestart: [[String: Any]]
             do {
@@ -1011,28 +1157,73 @@ public actor DockStackManager {
     /// the Dock wins; an active swap's saved entry is authoritative
     /// (including "there was none"); the full backup is consulted only
     /// when the caller allows it, i.e. the state file was lost entirely.
+    /// An inactive swap's saved entry is history, not a promise: when
+    /// it turned off, the original was already restored (or the user
+    /// removed Downloads themselves), so a later enable with no
+    /// Downloads tile in the Dock must not resurrect the stale entry.
     private func recoveredOriginalTile(state: DockSwapMetadata?, currentDownloadsTile: [String: Any]?, allowBackup: Bool) -> [String: Any]? {
         if let currentDownloadsTile { return currentDownloadsTile }
-        if let state {
+        if let state, state.isActive {
             if let data = state.originalEntryPlistData,
                let tile = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
                 return tile
             }
-            if state.isActive { return nil }
+            return nil
         }
         guard allowBackup else { return nil }
         return originalTileFromBackup(state: state)
     }
 
-    private func originalTileFromBackup(state: DockSwapMetadata?) -> [String: Any]? {
-        let url = URL(fileURLWithPath: state?.fullBackupPath ?? fullBackupURL.path)
-        guard let data = try? Data(contentsOf: url),
-              let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let items = root["persistent-others"] as? [[String: Any]],
-              let index = findTileIndex(in: items, matchingDirectoryPath: downloadsDirectory.path) else {
-            return nil
+    /// Every folder path an older build's Recent tile may point at:
+    /// the current support folder, a saved state's path, and the
+    /// legacy support/recent folder name combinations from before
+    /// the Holen rename (`Stow/Recent Downloads`, `Stow/Stow`,
+    /// `Holen/Recent Downloads`). Tiles at these paths are Holen's
+    /// own leftovers and must be adopted on enable / removed on
+    /// uninstall instead of being stranded.
+    private func candidateRecentPaths(state: DockSwapMetadata?) -> [String] {
+        var paths = [recentDirectory.path]
+        if let state { paths.append(state.recentFolderPath) }
+        let parent = supportDirectory.deletingLastPathComponent()
+        for supportName in ["Holen", "Stow"] {
+            for folderName in ["Holen", "Recent Downloads"] {
+                paths.append(
+                    parent.appendingPathComponent(supportName, isDirectory: true)
+                        .appendingPathComponent(folderName, isDirectory: true).path
+                )
+            }
         }
-        return items[index]
+        return paths
+    }
+
+    /// Backup plist locations to consult for the original Downloads
+    /// tile, current first, then legacy support folders.
+    private func backupCandidateURLs(state: DockSwapMetadata?) -> [URL] {
+        var urls: [URL] = []
+        if let state { urls.append(URL(fileURLWithPath: state.fullBackupPath)) }
+        urls.append(fullBackupURL)
+        let parent = supportDirectory.deletingLastPathComponent()
+        for supportName in ["Holen", "Stow"] {
+            urls.append(
+                parent.appendingPathComponent(supportName, isDirectory: true)
+                    .appendingPathComponent("com.apple.dock.backup.plist")
+            )
+        }
+        var seen = Set<String>()
+        return urls.filter { seen.insert($0.path).inserted }
+    }
+
+    private func originalTileFromBackup(state: DockSwapMetadata?) -> [String: Any]? {
+        for url in backupCandidateURLs(state: state) {
+            guard let data = try? Data(contentsOf: url),
+                  let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  let items = root["persistent-others"] as? [[String: Any]],
+                  let index = findTileIndex(in: items, matchingDirectoryPath: downloadsDirectory.path) else {
+                continue
+            }
+            return items[index]
+        }
+        return nil
     }
 
     private func plistData(for tile: [String: Any]) throws -> Data {
@@ -1045,9 +1236,39 @@ public actor DockStackManager {
         }
     }
 
-    private func loadState() -> DockSwapMetadata? {
-        guard let data = try? Data(contentsOf: stateURL) else { return nil }
+    private func decodeState(at url: URL) -> DockSwapMetadata? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(DockSwapMetadata.self, from: data)
+    }
+
+    /// Current state file first, then legacy support folders: a swap
+    /// created before the Holen rename kept its state under the old
+    /// support folder, and losing it would strand its Dock tile.
+    private func loadState() -> DockSwapMetadata? {
+        if let state = decodeState(at: stateURL) { return state }
+        let parent = supportDirectory.deletingLastPathComponent()
+        for supportName in ["Stow", "Holen"] {
+            let url = parent.appendingPathComponent(supportName, isDirectory: true)
+                .appendingPathComponent("dock-swap-state.json")
+            if url.path != stateURL.path, let state = decodeState(at: url) {
+                return state
+            }
+        }
+        return nil
+    }
+
+    /// Best-effort removal of state files in legacy support folders
+    /// after a successful forced cleanup, so a later launch cannot
+    /// resurrect a stale active swap from them.
+    private func removeLegacyStateFiles() {
+        let parent = supportDirectory.deletingLastPathComponent()
+        for supportName in ["Stow", "Holen"] {
+            let url = parent.appendingPathComponent(supportName, isDirectory: true)
+                .appendingPathComponent("dock-swap-state.json")
+            if url.path != stateURL.path {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     private func saveState(_ state: DockSwapMetadata) throws {

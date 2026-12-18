@@ -280,6 +280,15 @@ public final class OrganizerModel {
     }
 
     public func dockEnabled() async -> Bool { await dock.currentState()?.isActive ?? false }
+    /// Uninstall-grade Dock cleanup: removes Holen's Recent tile
+    /// (current and legacy paths) and restores the original
+    /// Downloads tile when one was saved. Used only by the
+    /// uninstall flow; the Settings toggle keeps the polite
+    /// `disable()` semantics.
+    public func disableDockForUninstall() async throws {
+        _ = try await dock.disableForUninstall()
+    }
+
     public func setDockEnabled(_ enabled: Bool) async throws -> Bool {
         if enabled { _ = try await dock.enable(); return true }
         let result = try await dock.disable()

@@ -132,6 +132,30 @@ final class DockThemeTests: XCTestCase {
         }.count
     }
 
+    /// Simulates what the real Dock does to every directory tile on
+    /// save (proven live 18 Dec 2026): adds managed keys, refreshes
+    /// dates/bookmark, and renumbers the GUID.
+    private func dockMutated(_ tile: [String: Any]) -> [String: Any] {
+        var copy = tile
+        copy["GUID"] = 12345
+        var data = (copy["tile-data"] as? [String: Any]) ?? [:]
+        data["file-type"] = 2
+        data["is-beta"] = 0
+        data["preferreditemsize"] = -1
+        data["file-mod-date"] = Date()
+        data["parent-mod-date"] = Date()
+        data["book"] = Data([9, 9, 9, 9])
+        copy["tile-data"] = data
+        return copy
+    }
+
+    private func writeDockBackup(at url: URL, items: [[String: Any]]) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let root: [String: Any] = ["persistent-others": items]
+        let data = try PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0)
+        try data.write(to: url)
+    }
+
     private func makeManager(backend: any DockPreferencesBackend, root: URL, downloads: URL, recent: URL, restarts: RestartCounter, folderIconApplier: (@Sendable (URL) -> Void)? = nil) -> DockStackManager {
         DockStackManager(
             backend: backend,
@@ -746,6 +770,164 @@ final class DockThemeTests: XCTestCase {
         let outcome = try await manager.disable()
         XCTAssertEqual(outcome, .removedAddedTile)
         XCTAssertEqual(spy.snapshot().count, 2)
+    }
+
+    // MARK: - Uninstall Dock cleanup (live failure, 18 Dec 2026)
+
+    func testPoliteDisableRestoresWhenDockAddsManagedKeysAndRenumbersGUID() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let originalItems: [[String: Any]] = [otherTile("One"), directoryTile(downloads, "Downloads"), otherTile("Two")]
+        let spy = DockBackendSpy(items: originalItems)
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        var mutated = spy.snapshot()
+        let holenIndex = try XCTUnwrap(mutated.firstIndex { ($0["tile-data"] as? [String: Any])?["file-label"] as? String == "Holen" })
+        mutated[holenIndex] = dockMutated(mutated[holenIndex])
+        spy.replaceItems(mutated)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+        XCTAssertTrue((spy.snapshot() as NSArray).isEqual(originalItems as NSArray))
+    }
+
+    func testDisableForUninstallRestoresOriginalAfterLabelAndStyleDrift() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [otherTile("One"), directoryTile(downloads, "Downloads")])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        var mutated = spy.snapshot()
+        let holenIndex = try XCTUnwrap(mutated.firstIndex { ($0["tile-data"] as? [String: Any])?["file-label"] as? String == "Holen" })
+        var tile = dockMutated(mutated[holenIndex])
+        var data = try tileData(of: tile)
+        data["file-label"] = "Recent Downloads"
+        data["displayas"] = 0
+        data["showas"] = 2
+        tile["tile-data"] = data
+        mutated[holenIndex] = tile
+        spy.replaceItems(mutated)
+
+        let outcome = try await manager.disableForUninstall()
+        XCTAssertEqual(outcome, .restoredOriginal)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 0)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: downloads), 1)
+        XCTAssertEqual(spy.snapshot().count, 2)
+    }
+
+    func testEnableAfterInactiveSwapDoesNotResurrectRemovedDownloads() async throws {
+        // Swap on (Downloads saved) -> swap off (Downloads restored)
+        // -> user removes Downloads themselves -> swap on again must
+        // add a fresh tile with no original, and uninstall cleanup
+        // must remove it without inventing a Downloads tile.
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [otherTile("One"), directoryTile(downloads, "Downloads")])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        let firstOutcome = try await manager.disable()
+        XCTAssertEqual(firstOutcome, .restoredOriginal)
+        spy.replaceItems([otherTile("One")])
+
+        _ = try await manager.enable()
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+        let outcome = try await manager.disableForUninstall()
+        XCTAssertEqual(outcome, .removedAddedTile)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: downloads), 0)
+        XCTAssertEqual(spy.snapshot().count, 1)
+    }
+
+    func testDisableForUninstallRemovesAddedTileAndAddsNoDownloadsWhenNoneExisted() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [otherTile("One"), otherTile("Two")])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+
+        let outcome = try await manager.disableForUninstall()
+        XCTAssertEqual(outcome, .removedAddedTile)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 0)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: downloads), 0)
+        XCTAssertEqual(spy.snapshot().count, 2)
+    }
+
+    func testDisableForUninstallWithoutStateRemovesLegacyTileAndRestoresFromBackup() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("support", isDirectory: true).appendingPathComponent("Holen", isDirectory: true)
+        let legacyRecent = root.appendingPathComponent("Stow", isDirectory: true).appendingPathComponent("Recent Downloads", isDirectory: true)
+        let downloadsTile = directoryTile(downloads, "Downloads")
+        let other = otherTile("One")
+        let legacyTile = directoryTile(legacyRecent, "Holen", guid: 7)
+        let spy = DockBackendSpy(items: [other, legacyTile])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+        // No swap state file: only the full-Dock backup survives.
+        try writeDockBackup(at: root.appendingPathComponent("support", isDirectory: true).appendingPathComponent("com.apple.dock.backup.plist"), items: [other, downloadsTile])
+
+        let outcome = try await manager.disableForUninstall()
+        XCTAssertEqual(outcome, .restoredOriginal)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: legacyRecent), 0)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: downloads), 1)
+        XCTAssertEqual(spy.snapshot().count, 2)
+    }
+
+    func testDisableForUninstallRestoresFromBackupWhenStateOriginalMissing() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads")])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+
+        _ = try await manager.enable()
+        // Simulate a state file that lost its saved original entry;
+        // the full backup written at enable time must still restore.
+        let loadedState = await manager.currentState()
+        var state = try XCTUnwrap(loadedState)
+        state.originalEntryPlistData = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(state).write(to: root.appendingPathComponent("support", isDirectory: true).appendingPathComponent("dock-swap-state.json"), options: .atomic)
+
+        let outcome = try await manager.disableForUninstall()
+        XCTAssertEqual(outcome, .restoredOriginal)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: downloads), 1)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 0)
+    }
+
+    func testEnableAdoptsLegacyPathTileAndRestoresFromLegacyBackup() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("support", isDirectory: true).appendingPathComponent("Holen", isDirectory: true)
+        let legacyRecent = root.appendingPathComponent("Stow", isDirectory: true).appendingPathComponent("Recent Downloads", isDirectory: true)
+        let other = otherTile("One")
+        let downloadsTile = directoryTile(downloads, "Downloads")
+        let spy = DockBackendSpy(items: [other, directoryTile(legacyRecent, "Recent Downloads", guid: 7)])
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: RestartCounter())
+        try writeDockBackup(at: root.appendingPathComponent("Stow", isDirectory: true).appendingPathComponent("com.apple.dock.backup.plist"), items: [other, downloadsTile])
+
+        _ = try await manager.enable()
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: legacyRecent), 0)
+
+        let outcome = try await manager.disable()
+        XCTAssertEqual(outcome, .restoredOriginal)
+        XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: downloads), 1)
     }
 
     // MARK: - Post-restart revert race (live QA, 17 Dec 2026)

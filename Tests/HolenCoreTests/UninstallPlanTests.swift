@@ -48,6 +48,24 @@ final class UninstallPlanTests: XCTestCase {
         XCTAssertEqual(plan.prefsDomain, "com.siddhanth.holen")
     }
 
+    func testPlanIncludesLegacySupportFolders() throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home.deletingLastPathComponent()) }
+        let searchRoot = home.appendingPathComponent("Library/Application Support/Search/Extensions", isDirectory: true)
+        let plan = UninstallPlan.make(
+            home: home,
+            appBundleURL: nil,
+            supportFolderName: "Holen",
+            searchExtensionsRoot: searchRoot,
+            bundleID: "com.siddhanth.holen",
+            legacySupportFolderNames: ["Stow", "Holen"]
+        )
+        func resolved(_ url: URL) -> String { url.resolvingSymlinksInPath().path }
+        let paths = plan.pathsToRemove.map { resolved($0) }
+        XCTAssertTrue(paths.contains(resolved(home.appendingPathComponent("Library/Application Support/Stow"))))
+        XCTAssertEqual(paths.filter { $0 == resolved(home.appendingPathComponent("Library/Application Support/Holen")) }.count, 1)
+    }
+
     func testShellScriptDeletesListedPathsAndPrefsDomainOnly() throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home.deletingLastPathComponent()) }

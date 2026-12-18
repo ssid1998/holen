@@ -29,7 +29,8 @@ public struct UninstallPlan: Equatable, Sendable {
         appBundleURL: URL?,
         supportFolderName: String,
         searchExtensionsRoot: URL,
-        bundleID: String
+        bundleID: String,
+        legacySupportFolderNames: [String] = []
     ) -> UninstallPlan {
         var paths: [URL] = []
         func add(_ url: URL) {
@@ -40,6 +41,12 @@ public struct UninstallPlan: Equatable, Sendable {
         // Extension copy), caches, storages, saved state, prefs file.
         add(library.appendingPathComponent("Application Support", isDirectory: true)
             .appendingPathComponent(supportFolderName, isDirectory: true))
+        // Data folders left by older builds under former support
+        // folder names are Holen's own and go too.
+        for legacyName in legacySupportFolderNames where legacyName != supportFolderName {
+            add(library.appendingPathComponent("Application Support", isDirectory: true)
+                .appendingPathComponent(legacyName, isDirectory: true))
+        }
         add(library.appendingPathComponent("Caches", isDirectory: true)
             .appendingPathComponent(bundleID, isDirectory: true))
         add(library.appendingPathComponent("HTTPStorages", isDirectory: true)
