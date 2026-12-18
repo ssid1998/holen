@@ -1,5 +1,10 @@
 import Darwin
 import Foundation
+import os
+
+/// Timing/validation diagnostics for bulk sort passes (preview/apply).
+/// Replay a run with: log show --predicate 'subsystem == "com.siddhanth.stow"'
+private let sortLog = Logger(subsystem: "com.siddhanth.stow", category: "sort")
 
 public struct SweepPlanItem: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
@@ -455,10 +460,11 @@ public actor SweepPlanner {
         in rootURL: URL,
         waitForStability: Bool = true,
         now: Date? = nil,
-        useAI: Bool = true
+        useAI: Bool = true,
+        onProgress: (@Sendable (_ completed: Int, _ total: Int) -> Void)? = nil
     ) async -> SweepPlan {
         let children = topLevelEntries(in: rootURL)
-        return await buildPlan(for: children, in: rootURL, waitForStability: waitForStability, now: now, useAI: useAI)
+        return await buildPlan(for: children, in: rootURL, waitForStability: waitForStability, now: now, useAI: useAI, onProgress: onProgress)
     }
 
     /// Plans a single arriving file after an explicit baseline snapshot or an approved sweep.
@@ -518,8 +524,11 @@ public actor SweepPlanner {
         var progressCompleted = 0
         // Batch the G4 check like preview does, refreshing periodically so a
         // file opened mid-apply is still caught. `nil` = exact per-file scan.
+        let applyStart = Date()
+        let snapshotStart = Date()
         var openSnapshot = plan.items.count > 8 ? SafetyGate.validatedOpenSnapshot() : nil
         var openSnapshotRefreshDeadline = Date().addingTimeInterval(15)
+        sortLog.notice("apply start items=\(plan.items.count) snapshotValid=\(openSnapshot != nil) snapshotMs=\(Int(Date().timeIntervalSince(snapshotStart) * 1000))")
         func reportProgress(justMoved: String?) {
             progressCompleted += 1
             onProgress?(progressCompleted, progressTotal, justMoved)
@@ -614,6 +623,7 @@ public actor SweepPlanner {
             }
         }
 
+        sortLog.notice("apply done moved=\(moved.count) failures=\(failures.count) gateSkipped=\(skippedGateOrChanged.count) totalMs=\(Int(Date().timeIntervalSince(applyStart) * 1000))")
         return SweepApplyResult(
             batchID: plan.id,
             moved: moved,
@@ -706,13 +716,17 @@ public actor SweepPlanner {
         in rootURL: URL,
         waitForStability: Bool,
         now: Date?,
-        useAI: Bool
+        useAI: Bool,
+        onProgress: (@Sendable (_ completed: Int, _ total: Int) -> Void)? = nil
     ) async -> SweepPlan {
+        let planStart = Date()
         let pass1Time = now ?? Date()
         // Bulk passes batch the G4 open-handle check into one snapshot;
         // per-file proc scans cost ~0.17s each and froze preview on
         // real-world folder sizes (335 files ≈ 57s of silent spinning).
+        let snapshotStart = Date()
         let openSnapshot = candidates.count > 8 ? SafetyGate.validatedOpenSnapshot() : nil
+        sortLog.notice("buildPlan start candidates=\(candidates.count) snapshotValid=\(openSnapshot != nil) snapshotMs=\(Int(Date().timeIntervalSince(snapshotStart) * 1000))")
         var pass1Decisions: [(URL, SafetyDecision)] = []
         pass1Decisions.reserveCapacity(candidates.count)
         var unstableURLs: [URL] = []
@@ -720,6 +734,9 @@ public actor SweepPlanner {
         for url in candidates {
             let decision = await safetyGate.evaluateOnce(url: url, in: rootURL, now: pass1Time, openSnapshot: openSnapshot)
             pass1Decisions.append((url, decision))
+            // Projected total assumes every file needs a stability re-check;
+            // pass 2 then reports against the real (smaller) total.
+            onProgress?(pass1Decisions.count, candidates.count * 2)
             if case .wait(.unstableSizeOrTime) = decision {
                 unstableURLs.append(url)
             }
@@ -739,10 +756,11 @@ public actor SweepPlanner {
                     try? await Task.sleep(nanoseconds: nanos)
                 }
                 let evalTime = now.map { $0.addingTimeInterval(TimeInterval(sampleIdx + 1) * (interval + 0.001)) } ?? Date()
-                for url in unstableURLs {
+                for (pass2Index, url) in unstableURLs.enumerated() {
                     let key = Self.canonicalPath(url)
                     let updated = await safetyGate.evaluateOnce(url: url, in: rootURL, now: evalTime, openSnapshot: openSnapshot)
                     decisionsByPath[key] = updated
+                    onProgress?(candidates.count + pass2Index + 1, candidates.count + unstableURLs.count)
                 }
             }
         }
@@ -764,15 +782,46 @@ public actor SweepPlanner {
 
             let metadata = await metadataStore.captureFromDisk(url: url, persist: false)
             let rulesMatch = Layer1Classifier.classify(fileURL: url, metadata: metadata, configuration: configuration)
-            // Media off: video/audio files stay put. They must not fall
-            // through to Layer 2, which can only guess (live QA caught an
-            // mp4 misfiled into Images). An explicit user rule matching
-            // this file is the user's own choice and still wins.
+            // Media off: video/audio files get no Media folders and must
+            // not fall through to Layer 2, which can only guess (live QA
+            // caught an mp4 misfiled into Images). They tidy into the
+            // confirmed catch-all (Others) instead of stranding in the
+            // Downloads root; without a confirmed Others they stay put.
+            // An explicit user rule matching this file still wins.
             let isUserRuleMatch = rulesMatch.map { if case .userRule = $0.source { return true }; return false } ?? false
             if !configuration.mediaFoldersEnabled,
                Layer1Configuration.mediaFileExtensions.contains(url.pathExtension.lowercased()),
                !isUserRuleMatch {
-                skipped.append(SkippedPlanItem(sourceURL: url, reason: "Video and audio downloads are off — left in Downloads"))
+                let rootKey = rootURL.resolvingSymlinksInPath().path
+                if let othersFolder = policyState.othersFolderByRoot[rootKey] {
+                    let destinationDir = rootURL.appendingPathComponent(othersFolder, isDirectory: true)
+                    var isDir: ObjCBool = false
+                    let destExists = fm.fileExists(atPath: destinationDir.path, isDirectory: &isDir)
+                    let destApproved = await mover.isExistingFolderApproved(destinationDir)
+                    let needsApproval = destExists && isDir.boolValue && !destApproved
+                    if needsApproval {
+                        let folderCanonical = Self.canonicalPath(destinationDir)
+                        if seenUnapprovedPaths.insert(folderCanonical).inserted {
+                            unapprovedFolders.append(destinationDir)
+                        }
+                    }
+                    items.append(SweepPlanItem(
+                        sourceURL: url,
+                        destinationDirectory: destinationDir,
+                        destinationFolderName: othersFolder,
+                        reason: "Everything else",
+                        fingerprint: fingerprint,
+                        sourceApp: metadata.sourceApp,
+                        tag: metadata.tag,
+                        requiresFolderApproval: needsApproval,
+                        isIncluded: true,
+                        whyLine: "Everything else",
+                        destinationFileName: nil,
+                        applyTags: []
+                    ))
+                } else {
+                    skipped.append(SkippedPlanItem(sourceURL: url, reason: "Video and audio downloads are off — left in Downloads"))
+                }
                 continue
             }
             let targets = policyState.categoryTargets[rootURL.resolvingSymlinksInPath().path]
@@ -874,6 +923,7 @@ public actor SweepPlanner {
             ))
         }
 
+        sortLog.notice("buildPlan done items=\(items.count) skipped=\(skipped.count) totalMs=\(Int(Date().timeIntervalSince(planStart) * 1000))")
         return SweepPlan(
             rootURL: rootURL,
             createdAt: pass1Time,

@@ -1949,6 +1949,28 @@ final class BinkyWave4Tests: XCTestCase {
         XCTAssertEqual(photoItem?.destinationFolderName, "Images")
     }
 
+    func testMediaOffFilesGoToOthersWhenCatchAllConfirmed() async throws {
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        var config = Layer1Configuration.default
+        config.mediaFoldersEnabled = false
+        let planner = planner(for: sandbox, configuration: config)
+        try await planner.enableNewArrivals(in: sandbox.downloads)
+        _ = try sandbox.writeFile(name: "clip.mp4", contents: "video")
+        _ = try sandbox.writeFile(name: "photo.png", contents: "png")
+        let census = try await planner.firstRunCensus(in: sandbox.downloads, now: Date())
+        try await planner.confirmFirstRunFolders(
+            census: census, mappings: ["Images": "Images"],
+            othersFolderName: "Others", tickedExistingFolderNames: []
+        )
+        let plan = await planner.preview(in: sandbox.downloads, useAI: false)
+        let clipItem = plan.items.first { $0.sourceURL.lastPathComponent == "clip.mp4" }
+        XCTAssertEqual(clipItem?.destinationFolderName, "Others")
+        XCTAssertFalse(plan.skipped.contains { $0.sourceURL.lastPathComponent == "clip.mp4" })
+        // Without a confirmed catch-all the clip stays put (see
+        // testMediaOffSkipReasonAndPlanWhyLine).
+    }
+
     func testReviewedMoveCreatesDraftRule() async throws {
         let sandbox = try TempSandbox()
         defer { sandbox.cleanup() }

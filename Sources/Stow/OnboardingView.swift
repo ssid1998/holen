@@ -85,6 +85,10 @@ struct OnboardingView: View {
     @State private var drafts: [ProposalDraft] = []
     @State private var sortCompleted = 0
     @State private var sortTotal = 0
+    /// True while the pre-sort preview ("checking") is running, before the
+    /// first file moves. The progress bar reports checking progress so the
+    /// sorting screen never sits frozen at 0%.
+    @State private var checkingFiles = false
     @State private var justMoved: String?
     @State private var sortResult: SweepApplyResult?
     @State private var sortPlan: SweepPlan?
@@ -277,7 +281,7 @@ struct OnboardingView: View {
                     .keyboardShortcut(.defaultAction)
             }
         case .sorting:
-            Text("Sorting…")
+            Text(checkingFiles ? "Checking…" : "Sorting…")
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(palette.muted)
         case .failed:
@@ -799,6 +803,7 @@ struct OnboardingView: View {
                     completed: sortCompleted,
                     total: sortTotal,
                     currentFile: latestMovedFileName,
+                    isChecking: checkingFiles,
                     buckets: bucketNames,
                     counts: bucketCounts,
                     activeDrops: activeDrops,
@@ -1319,7 +1324,9 @@ struct OnboardingView: View {
         let tickedNames = Set(names.map { $0.lowercased() })
 
         sortPhase = .sorting
+        checkingFiles = true
         sortCompleted = 0
+        sortTotal = max(census.totalFoundCount, 1)
         justMoved = nil
         latestMovedFileName = ""
         showStayedList = false
@@ -1338,12 +1345,19 @@ struct OnboardingView: View {
                     census: census, mappings: mappings, othersFolderName: othersName,
                     tickedExistingFolderNames: tickedExisting
                 )
-                var plan = await organizer.planner.preview(in: manager.downloadDirectory, useAI: false)
+                var plan = await organizer.planner.preview(in: manager.downloadDirectory, useAI: false, onProgress: { done, total in
+                    Task { @MainActor in
+                        sortCompleted = done
+                        sortTotal = total
+                    }
+                })
                 for index in plan.items.indices where !tickedNames.contains(plan.items[index].destinationFolderName.lowercased()) {
                     plan.items[index].isIncluded = false
                 }
+                checkingFiles = false
                 sortTotal = plan.includedItems.count
                 sortCompleted = 0
+                latestMovedFileName = ""
                 let result = await organizer.planner.apply(
                     plan,
                     approvedExistingFolders: Set(tickedExisting.map { manager.downloadDirectory.appendingPathComponent($0) }),
@@ -1384,6 +1398,7 @@ struct OnboardingView: View {
                     presentAllTidyToast(result)
                 }
             } catch {
+                checkingFiles = false
                 pendingDropJobs = []
                 activeDrops = []
                 pulseFolder = nil
@@ -1715,6 +1730,7 @@ private struct SortingStageView: View {
     let completed: Int
     let total: Int
     let currentFile: String
+    let isChecking: Bool
     let buckets: [String]
     let counts: [String: Int]
     let activeDrops: [OnboardingView.ActiveDrop]
@@ -1730,6 +1746,9 @@ private struct SortingStageView: View {
     private var percent: Int { Int((fraction * 100).rounded()) }
 
     private var headerText: String {
+        if isChecking {
+            return total > 0 ? "Checking your files… \(completed) of \(total)" : "Checking your files…"
+        }
         let file = currentFile.isEmpty ? "Starting…" : currentFile
         if total > 0 {
             return "\(completed) of \(total) — \(file)"

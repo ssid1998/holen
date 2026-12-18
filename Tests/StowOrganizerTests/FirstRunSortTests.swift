@@ -149,16 +149,19 @@ final class FirstRunCensusTests: XCTestCase {
         XCTAssertEqual(Set(media.classifierDestinations), ["Video", "Audio"])
     }
 
-    func testMediaFilesStayWhenMediaDisabled() async throws {
+    func testMediaFilesGoToOthersBucketWhenMediaDisabled() async throws {
         let sandbox = try FirstRunSandbox()
         defer { sandbox.cleanup() }
         try sandbox.writeFile(name: "clip.mp4", contents: "video")
         try sandbox.writeFile(name: "notes.pdf", contents: "pdf")
 
+        // Media folders off: the clip joins the Others catch-all bucket
+        // (unticking Others in the proposal leaves it in Downloads).
         let census = try FirstRunCensusBuilder.census(in: sandbox.downloads, now: Date())
-        XCTAssertEqual(census.proposals.map(\.name), ["Documents"])
-        XCTAssertEqual(census.stayedCount, 1)
-        XCTAssertEqual(census.stayedItems.first?.fileName, "clip.mp4")
+        XCTAssertEqual(census.proposals.map(\.name), ["Documents", "Others"])
+        XCTAssertEqual(census.stayedCount, 0)
+        XCTAssertEqual(census.sortableCount, 2)
+        XCTAssertEqual(census.totalFoundCount, census.sortableCount + census.stayedCount)
     }
 
     func testInitialSortBatchUndoSurvivesRestartAndChangedFileIsLeftInPlace() async throws {

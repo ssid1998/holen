@@ -190,7 +190,10 @@ public enum FirstRunCensusBuilder {
             if !configuration.mediaFoldersEnabled,
                Layer1Configuration.mediaFileExtensions.contains(ext),
                !isUserRule {
-                stayed.append(FirstRunStayedItem(fileName: name, reason: "Video and audio are off — left in Downloads"))
+                // Media folders off: videos/audio tidy into the confirmed
+                // catch-all (Others), matching buildPlan. Unticking Others
+                // in the proposal leaves them in Downloads.
+                addToBucket(key: othersBucketKey, destination: "", name: name, modified: modified)
                 continue
             }
             guard let match else {
