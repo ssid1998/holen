@@ -157,7 +157,13 @@ public actor SafetyGate {
     }
 
     /// Single-pass G1–G8 check (advances the G6 stability tracker when `now` advances by `stabilityInterval`).
-    public func evaluateOnce(url: URL, in watchedRoot: URL, now: Date = Date()) -> SafetyDecision {
+    ///
+    /// `openSnapshot` (from `validatedOpenSnapshot()`) batches the G4 check for
+    /// bulk passes: one system-wide enumeration of open-file identities instead
+    /// of a per-file `proc_listpidspath` kernel scan (~0.17s per file on a busy
+    /// Mac — 335 files froze onboarding preview at 0% for minutes, 18 Dec).
+    /// Pass `nil` (default) for the exact per-file check.
+    public func evaluateOnce(url: URL, in watchedRoot: URL, now: Date = Date(), openSnapshot: Set<String>? = nil) -> SafetyDecision {
         let key = canonicalPath(url)
 
         if TorrentStagingGuard.isTorrentStagingPath(url, additionalStagingRoots: torrentStagingRoots) {
@@ -211,7 +217,12 @@ public actor SafetyGate {
         }
 
         // G4: Native libproc check for any process holding an open FD on the file.
-        if let openPIDs = Self.openProcessIDs(forPath: url.path) {
+        if let openSnapshot {
+            if openSnapshot.contains(Self.identityKey(volumeID: fingerprint.volumeID, inode: fingerprint.inode)) {
+                stabilityHistory.removeValue(forKey: key)
+                return .wait(.openFileHandle(pids: []))
+            }
+        } else if let openPIDs = Self.openProcessIDs(forPath: url.path) {
             if !openPIDs.isEmpty {
                 stabilityHistory.removeValue(forKey: key)
                 return .wait(.openFileHandle(pids: openPIDs))
@@ -290,6 +301,58 @@ public actor SafetyGate {
             capacity *= 2
         }
         return nil
+    }
+
+    static func identityKey(volumeID: UInt64, inode: UInt64) -> String {
+        "\(volumeID):\(inode)"
+    }
+
+    /// One-pass enumeration of every file identity (`st_dev:st_ino`) currently
+    /// held open by any process, via libproc fd listing + vnode info. Returns
+    /// an empty set if enumeration is unavailable. Callers that rely on this
+    /// for the G4 gate must use `validatedOpenSnapshot()` instead, which
+    /// refuses to vouch for a redacted/empty enumeration.
+    public static func openFileIdentitiesSnapshot() -> Set<String> {
+        var keys = Set<String>()
+        let pidBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard pidBytes > 0 else { return keys }
+        var pidBuffer = [pid_t](repeating: 0, count: Int(pidBytes) / MemoryLayout<pid_t>.stride)
+        let written = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pidBuffer, Int32(pidBytes))
+        guard written > 0 else { return keys }
+        for pid in pidBuffer.prefix(Int(written) / MemoryLayout<pid_t>.stride) where pid > 0 {
+            let fdBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard fdBytes > 0 else { continue }
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(fdBytes) / MemoryLayout<proc_fdinfo>.stride)
+            let got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fdBytes))
+            guard got > 0 else { continue }
+            for fd in fds.prefix(Int(got) / MemoryLayout<proc_fdinfo>.stride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+                var info = vnode_fdinfo()
+                // NOTE: fd flavors belong to proc_pidfdinfo, not proc_pidinfo
+                // (flavor 1 there is PROC_PIDLISTFDS again — wrong-API calls
+                // silently return redacted/empty vnode info).
+                let r = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEINFO, &info, Int32(MemoryLayout<vnode_fdinfo>.size))
+                if r > 0 && info.pvi.vi_stat.vst_ino > 0 {
+                    keys.insert(identityKey(volumeID: UInt64(info.pvi.vi_stat.vst_dev), inode: info.pvi.vi_stat.vst_ino))
+                }
+            }
+        }
+        return keys
+    }
+
+    /// `openFileIdentitiesSnapshot()` that proves itself before being trusted:
+    /// the enumeration must contain this process's own executable identity
+    /// (always held open by the kernel) and a sane number of entries. If the
+    /// platform redacts vnode info for this process (observed in restricted /
+    /// sandboxed contexts), returns `nil` so callers fall back to the exact
+    /// per-file `proc_listpidspath` check.
+    public static func validatedOpenSnapshot() -> Set<String>? {
+        let snapshot = openFileIdentitiesSnapshot()
+        guard snapshot.count > 50,
+              let executable = CommandLine.arguments.first,
+              let fingerprint = try? FileFingerprint.inspect(URL(fileURLWithPath: executable)).fingerprint,
+              snapshot.contains(identityKey(volumeID: fingerprint.volumeID, inode: fingerprint.inode))
+        else { return nil }
+        return snapshot
     }
 
     /// Probes both BSD `flock` and POSIX `fcntl(F_GETLK)` non-blockingly. Returns `true` if locked or unreadable.

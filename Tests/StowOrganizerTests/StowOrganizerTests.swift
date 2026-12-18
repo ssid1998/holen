@@ -139,6 +139,34 @@ final class FS02_LocksAndCooldownTests: XCTestCase {
         XCTAssertEqual(unevidenced, "Waiting longer to be sure the download finished (about 90s left)")
     }
 
+    func testValidatedOpenSnapshotDetectsHeldOpenFile() async throws {
+        // Bulk passes use one validated open-file snapshot for the G4 check
+        // instead of a per-file kernel scan. If this context redacts vnode
+        // info, validatedOpenSnapshot() is nil and bulk passes fall back to
+        // the exact per-file check — skip rather than fail.
+        guard SafetyGate.validatedOpenSnapshot() != nil else {
+            throw XCTSkip("Open-file snapshot unavailable in this context")
+        }
+        let sandbox = try TempSandbox()
+        defer { sandbox.cleanup() }
+        let gate = SafetyGate(configuration: SafetyGateConfiguration(
+            knownDownloadCooldown: 0,
+            noEvidenceCooldown: 0,
+            stabilityInterval: 0,
+            stabilitySamples: 1
+        ))
+        let file = try sandbox.writeFile(name: "held-open.txt", contents: "data")
+        let handle = try FileHandle(forUpdating: file)
+        defer { try? handle.close() }
+        guard let heldSnapshot = SafetyGate.validatedOpenSnapshot() else {
+            throw XCTSkip("Snapshot became unavailable while file held open")
+        }
+        let decision = await gate.evaluateOnce(url: file, in: sandbox.downloads, openSnapshot: heldSnapshot)
+        guard case .wait(.openFileHandle) = decision else {
+            return XCTFail("Expected openFileHandle wait from snapshot, got \(decision)")
+        }
+    }
+
     func testOpenFileHandleAndSubprocessFlockAreDetected() async throws {
         let sandbox = try TempSandbox()
         defer { sandbox.cleanup() }

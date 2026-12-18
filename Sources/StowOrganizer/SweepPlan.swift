@@ -516,6 +516,10 @@ public actor SweepPlanner {
         var failures: [SweepFailure] = []
         let progressTotal = plan.items.count(where: \.isIncluded)
         var progressCompleted = 0
+        // Batch the G4 check like preview does, refreshing periodically so a
+        // file opened mid-apply is still caught. `nil` = exact per-file scan.
+        var openSnapshot = plan.items.count > 8 ? SafetyGate.validatedOpenSnapshot() : nil
+        var openSnapshotRefreshDeadline = Date().addingTimeInterval(15)
         func reportProgress(justMoved: String?) {
             progressCompleted += 1
             onProgress?(progressCompleted, progressTotal, justMoved)
@@ -527,8 +531,12 @@ public actor SweepPlanner {
                 continue
             }
 
+            if openSnapshot != nil, Date() > openSnapshotRefreshDeadline {
+                openSnapshot = SafetyGate.validatedOpenSnapshot() ?? openSnapshot
+                openSnapshotRefreshDeadline = Date().addingTimeInterval(15)
+            }
             // Re-run safety gate & verify fingerprint hasn't changed since Preview.
-            let decision = await safetyGate.evaluateOnce(url: item.sourceURL, in: plan.rootURL)
+            let decision = await safetyGate.evaluateOnce(url: item.sourceURL, in: plan.rootURL, openSnapshot: openSnapshot)
             guard case .ready(let currentFP, _) = decision else {
                 skippedGateOrChanged.append(SkippedPlanItem(
                     sourceURL: item.sourceURL,
@@ -701,12 +709,16 @@ public actor SweepPlanner {
         useAI: Bool
     ) async -> SweepPlan {
         let pass1Time = now ?? Date()
+        // Bulk passes batch the G4 open-handle check into one snapshot;
+        // per-file proc scans cost ~0.17s each and froze preview on
+        // real-world folder sizes (335 files ≈ 57s of silent spinning).
+        let openSnapshot = candidates.count > 8 ? SafetyGate.validatedOpenSnapshot() : nil
         var pass1Decisions: [(URL, SafetyDecision)] = []
         pass1Decisions.reserveCapacity(candidates.count)
         var unstableURLs: [URL] = []
 
         for url in candidates {
-            let decision = await safetyGate.evaluateOnce(url: url, in: rootURL, now: pass1Time)
+            let decision = await safetyGate.evaluateOnce(url: url, in: rootURL, now: pass1Time, openSnapshot: openSnapshot)
             pass1Decisions.append((url, decision))
             if case .wait(.unstableSizeOrTime) = decision {
                 unstableURLs.append(url)
@@ -729,7 +741,7 @@ public actor SweepPlanner {
                 let evalTime = now.map { $0.addingTimeInterval(TimeInterval(sampleIdx + 1) * (interval + 0.001)) } ?? Date()
                 for url in unstableURLs {
                     let key = Self.canonicalPath(url)
-                    let updated = await safetyGate.evaluateOnce(url: url, in: rootURL, now: evalTime)
+                    let updated = await safetyGate.evaluateOnce(url: url, in: rootURL, now: evalTime, openSnapshot: openSnapshot)
                     decisionsByPath[key] = updated
                 }
             }
