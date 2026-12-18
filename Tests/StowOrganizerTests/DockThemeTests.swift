@@ -170,6 +170,47 @@ final class DockThemeTests: XCTestCase {
         XCTAssertTrue((spy.snapshot() as NSArray).isEqual(original as NSArray))
     }
 
+    func testEnableMintsFreshGUIDAndRepairsInheritedGUID() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+        let recent = root.appendingPathComponent("Recent", isDirectory: true)
+        let spy = DockBackendSpy(items: [directoryTile(downloads, "Downloads", guid: 42)])
+        let restarts = RestartCounter()
+        let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
+
+        _ = try await manager.enable()
+        func holenGUID() -> Int64? {
+            spy.snapshot().lazy.compactMap { tile -> Int64? in
+                guard (tile["tile-data"] as? [String: Any])?["file-label"] as? String == "Holen" else { return nil }
+                return (tile["GUID"] as? NSNumber)?.int64Value ?? (tile["GUID"] as? Int64)
+            }.first
+        }
+        // The Dock caches tile icons by GUID: reusing the Downloads
+        // tile's GUID left the Holen tile showing the cached Downloads
+        // icon forever (proven live 18 Dec 2026), so enable must mint
+        // a fresh one.
+        let firstGUID = try XCTUnwrap(holenGUID())
+        XCTAssertNotEqual(firstGUID, 42)
+        let restartsAfterFirst = restarts.current
+
+        // Idempotent: a correct tile is not rewritten again.
+        _ = try await manager.enable()
+        XCTAssertEqual(restarts.current, restartsAfterFirst)
+        XCTAssertEqual(holenGUID(), firstGUID)
+
+        // Simulate an older build's tile that kept the Downloads GUID:
+        // the next enable repairs it with a fresh GUID.
+        var tampered = spy.snapshot()
+        let holenIndex = try XCTUnwrap(tampered.firstIndex { ($0["tile-data"] as? [String: Any])?["file-label"] as? String == "Holen" })
+        tampered[holenIndex]["GUID"] = 42
+        spy.replaceItems(tampered)
+        _ = try await manager.enable()
+        let repairedGUID = try XCTUnwrap(holenGUID())
+        XCTAssertNotEqual(repairedGUID, 42)
+        XCTAssertGreaterThan(restarts.current, restartsAfterFirst)
+    }
+
     func testEnableAndDisableAreIdempotent() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -266,7 +307,10 @@ final class DockThemeTests: XCTestCase {
         let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
         let recent = root.appendingPathComponent("Recent", isDirectory: true)
         let downloadsTile = directoryTile(downloads, "Downloads")
-        let spy = DockBackendSpy(items: [directoryTile(recent, "Recent Downloads"), otherTile("Other")])
+        // Distinct GUIDs (as in a real Dock): this tile is the user's
+        // own, not a rewritten Downloads tile, so adoption must not
+        // rewrite it.
+        let spy = DockBackendSpy(items: [directoryTile(recent, "Recent Downloads", guid: 43), otherTile("Other")])
         let restarts = RestartCounter()
         let manager = makeManager(backend: spy, root: root, downloads: downloads, recent: recent, restarts: restarts)
 
@@ -301,7 +345,9 @@ final class DockThemeTests: XCTestCase {
 
         _ = try await manager.enable()
         XCTAssertEqual(recentTileCount(in: spy.snapshot(), recent: recent), 1)
-        XCTAssertEqual(restarts.current, 1)
+        // Adoption normalizes our own leftover tile once (fresh GUID so
+        // the Dock re-reads the folder icon), but never duplicates it.
+        XCTAssertEqual(restarts.current, 2)
 
         let outcome = try await manager.disable()
         XCTAssertEqual(outcome, .restoredOriginal)

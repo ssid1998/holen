@@ -492,7 +492,7 @@ private struct ConnectBrowserSheet: View {
                 Text("2. Select Load unpacked and choose the extension folder (if updating, remove and re-load it, then refresh your tab).")
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("2. Select Load unpacked and choose the Holen Browser Extension folder.")
+                Text("2. Select Load unpacked and choose the Holen Browser Extension folder. It comes inside Holen — no separate download.")
                     .fixedSize(horizontal: false, vertical: true)
             }
 

@@ -39,6 +39,7 @@ struct SettingsView: View {
     @State private var torrentFailed = false
     @State private var mediaStatus: MediaSetupStatus = .notSetUp
     @State private var mediaBusy = false
+    @State private var showingUninstall = false
     @State private var mediaBinaryPresent = false
 
     var body: some View {
@@ -176,8 +177,16 @@ struct SettingsView: View {
                 Text("Existing subfolders are untouched. Browser downloads wait 5 s after finishing; script writes wait 120 s.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section("Uninstall") {
+                Text("Remove Holen completely. Your Downloads Dock stack comes back, the app and its data are deleted, and each connected browser opens at its Extensions page so you can remove the Holen extension there — browsers only let you do that step yourself. The Safari extension is inside the app, so it goes away with it. Your files are never touched.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Button("Uninstall Holen…", role: .destructive) { showingUninstall = true }
+            }
         }.formStyle(.grouped).task {
             await refreshGeneralState()
+        }
+        .sheet(isPresented: $showingUninstall) {
+            uninstallConfirmSheet
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await refreshGeneralState() }
@@ -191,6 +200,66 @@ struct SettingsView: View {
         dockEnabled = await organizer.dockEnabled()
         dockCount = await organizer.recentEntries().count
         #endif
+    }
+
+    private var uninstallConfirmSheet: some View {
+        let connectedNames = BrowserCatalog.resolveRows(installedBrowsers: BrowserCatalog.discoverInstalledBrowsers(), connections: authStore.allConnections())
+            .filter { $0.state.isPaired }
+            .map { $0.title }
+        let browserPhrase = connectedNames.isEmpty ? "your connected browsers" : connectedNames.joined(separator: ", ")
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Uninstall Holen?").font(.headline)
+            Text("Holen will restore your Downloads Dock stack, open \(browserPhrase) at the Extensions page, then quit and delete itself and its data (settings, extension copies, caches, Quick Action). Your downloaded files stay exactly where they are.")
+                .fixedSize(horizontal: false, vertical: true)
+            if !connectedNames.isEmpty {
+                Text("Last step in each browser: remove Holen there. Chrome and Brave only let you remove extensions yourself.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { showingUninstall = false }
+                Button("Uninstall Holen", role: .destructive) { performUninstall() }
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+
+    private func performUninstall() {
+        showingUninstall = false
+        Task {
+            // Restore the original Downloads Dock stack while the app
+            // (and its saved original tile) is still here to do it.
+            _ = try? await organizer.setDockEnabled(false)
+            // Chromium browsers only let the user remove extensions, so
+            // open each connected browser's Extensions page for that step.
+            for row in BrowserCatalog.resolveRows(installedBrowsers: BrowserCatalog.discoverInstalledBrowsers(), connections: authStore.allConnections()) where row.state.isPaired {
+                guard let installed = row.installedBrowser,
+                      let page = installed.browser.extensionsPage,
+                      let url = URL(string: page) else { continue }
+                NSWorkspace.shared.open([url], withApplicationAt: installed.appURL, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+            }
+            // Detached cleanup deletes the app bundle and Holen's data
+            // after this process exits. The Safari extension lives
+            // inside the app bundle and is removed with it.
+            let plan = UninstallPlan.make(
+                home: FileManager.default.homeDirectoryForCurrentUser,
+                appBundleURL: Bundle.main.bundleURL,
+                supportFolderName: StowCLIRunner.supportFolder,
+                searchExtensionsRoot: ExtensionInstaller.searchExtensionsURL,
+                bundleID: Bundle.main.bundleIdentifier ?? "com.siddhanth.stow"
+            )
+            let scriptURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("holen-uninstall-\(UUID().uuidString).sh")
+            try? plan.shellScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+            process.arguments = ["/bin/sh", scriptURL.path]
+            try? process.run()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                NSApp.terminate(nil)
+            }
+        }
     }
 
     private func refreshTorrentDefaults() {

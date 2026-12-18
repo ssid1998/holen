@@ -290,6 +290,25 @@ public actor DockStackManager {
         folderIconApplier(recentDirectory)
     }
 
+    /// One-time identity repair for swaps created by older builds: their
+    /// tile kept the Downloads tile's GUID, and because the Dock caches
+    /// tile icons by GUID the tile kept showing the cached blue
+    /// Downloads folder icon (proven live 18 Dec 2026). Re-running
+    /// `enable()` rewrites such a tile with a fresh GUID exactly once;
+    /// after that the GUID no longer matches the original and this is
+    /// a no-op. Errors are swallowed (best-effort launch repair).
+    public func repairActiveSwapIfNeeded() {
+        guard loadState()?.isActive == true else { return }
+        _ = try? enable()
+    }
+
+    private static func int64Value(_ value: Any?) -> Int64? {
+        if let number = value as? NSNumber { return number.int64Value }
+        if let int = value as? Int64 { return int }
+        if let int = value as? Int { return Int64(int) }
+        return nil
+    }
+
     /// Stamps the Holen folder icon onto the Recent folder so the Dock
     /// stack tile shows it in front. The Recent store never deletes
     /// untracked files, so the `Icon\r` file survives pruning.
@@ -570,12 +589,22 @@ public actor DockStackManager {
             let pathIsCurrent = canonicalDirPath(URL(fileURLWithPath: priorPath)) == canonicalDirPath(recentDirectory)
             let arrangement = (existingTile["tile-data"] as? [String: Any])?["arrangement"] as? Int
             // A tile written by an older build may still say "Recent
-            // Downloads" or use Stack display: rewrite Holen's own
-            // active swap to the "Holen" label in Folder display. An
-            // adopted tile with no state is the user's own and is kept.
+            // Downloads", use Stack display, or carry the original
+            // Downloads tile's GUID (the Dock caches icons by GUID, so
+            // an inherited GUID keeps showing the Downloads icon):
+            // rewrite Holen's own active swap to the "Holen" label in
+            // Folder display with a fresh GUID. An adopted tile with no
+            // state is the user's own and is kept unless it already
+            // wears our label at our folder (a leftover from an
+            // uninstalled older build), which we adopt and normalize.
             let existingLabel = (existingTile["tile-data"] as? [String: Any])?["file-label"] as? String
             let existingDisplay = (existingTile["tile-data"] as? [String: Any])?["displayas"] as? Int
+            let existingGUID = Self.int64Value(existingTile["GUID"])
+            let originalGUID = recoveredOriginal.flatMap { Self.int64Value($0["GUID"]) }
+            let guidInheritedFromDownloads = existingGUID != nil && existingGUID == originalGUID
             let needsRewrite = recentIndexes.count > 1 || !pathIsCurrent || (priorState == nil && arrangement != 2)
+                || guidInheritedFromDownloads
+                || (priorState == nil && existingLabel == Self.tileLabel)
                 || (priorState?.isActive == true && (existingLabel != Self.tileLabel || existingDisplay != Self.folderDisplayValue))
 
             if !needsRewrite {
@@ -776,9 +805,12 @@ public actor DockStackManager {
     private func makeStowTile(preservingStyleFrom existing: [String: Any]?) throws -> [String: Any] {
         var tile = existing ?? [:]
         tile["tile-type"] = "directory-tile"
-        if tile["GUID"] == nil {
-            tile["GUID"] = Int64.random(in: 1...Int64.max)
-        }
+        // Always mint a fresh GUID: the Dock caches tile icons by GUID,
+        // so reusing the Downloads tile's GUID (proven live 18 Dec 2026)
+        // makes this tile keep serving the cached blue Downloads folder
+        // icon even though it points at the Recent folder, which wears
+        // the amber Holen folder icon.
+        tile["GUID"] = Int64.random(in: 1...Int64.max)
 
         var tileData = (tile["tile-data"] as? [String: Any]) ?? [:]
         let recentURL = recentDirectory.standardizedFileURL

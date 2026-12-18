@@ -54,15 +54,21 @@ public enum BundledExtension {
     /// Returns the number of files written across all Holen copies found.
     @discardableResult
     public static func syncSearchCopy(from bundle: URL, to searchRoot: URL) -> Int {
-        let fm = FileManager.default
-        guard let children = try? fm.contentsOfDirectory(at: searchRoot, includingPropertiesForKeys: [.isDirectoryKey]) else { return 0 }
         var written = 0
-        for child in children {
-            guard (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-                  isHolenExtensionFolder(child) else { continue }
+        for child in holenExtensionFolders(in: searchRoot) {
             written += syncSearchFolder(from: bundle, to: child)
         }
         return written
+    }
+
+    /// Folders under Search's extensions root that are Holen's own
+    /// copy (identified by manifest name), for sync and for removal
+    /// during uninstall. Other extensions' folders are never matched.
+    public static func holenExtensionFolders(in searchRoot: URL) -> [URL] {
+        guard let children = try? FileManager.default.contentsOfDirectory(at: searchRoot, includingPropertiesForKeys: [.isDirectoryKey]) else { return [] }
+        return children.filter {
+            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true && isHolenExtensionFolder($0)
+        }
     }
 
     private static func isHolenExtensionFolder(_ folder: URL) -> Bool {

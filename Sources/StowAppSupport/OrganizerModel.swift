@@ -271,6 +271,9 @@ public final class OrganizerModel {
         let dockManager = dock
         Task { await recent.setChangeHandler { Task { await dockManager.refreshFolderIcon() } } }
         Task { await dock.refreshFolderIcon() }
+        // Older builds reused the Downloads tile's GUID, whose cached
+        // Dock icon never updates; repair rewrites an inherited GUID once.
+        Task { await dock.repairActiveSwapIfNeeded() }
         if testRoot == nil {
             Self.installOpenInHolenQuickAction(defaults: defaults)
         }
