@@ -203,9 +203,11 @@ struct SettingsView: View {
     }
 
     private var uninstallConfirmSheet: some View {
-        let connectedNames = BrowserCatalog.resolveRows(installedBrowsers: BrowserCatalog.discoverInstalledBrowsers(), connections: authStore.allConnections())
+        let pairedRows = BrowserCatalog.resolveRows(installedBrowsers: BrowserCatalog.discoverInstalledBrowsers(), connections: authStore.allConnections())
             .filter { $0.state.isPaired }
-            .map { $0.title }
+        let connectedNames = pairedRows.map { $0.title }
+        let searchRunning = pairedRows.contains { $0.installedBrowser?.browser.id == "com.officecommun.search" }
+            && !NSRunningApplication.runningApplications(withBundleIdentifier: "com.officecommun.search").isEmpty
         let browserPhrase = connectedNames.isEmpty ? "your connected browsers" : connectedNames.joined(separator: ", ")
         return VStack(alignment: .leading, spacing: 12) {
             Text("Uninstall Holen?").font(.headline)
@@ -213,6 +215,10 @@ struct SettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
             if !connectedNames.isEmpty {
                 Text("Last step in each browser: remove Holen there. Chrome and Brave only let you remove extensions yourself.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if searchRunning {
+                Text("Search is open right now: restart Search (or remove Holen in Search's Extensions list) so it drops from the toolbar.")
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
@@ -227,39 +233,11 @@ struct SettingsView: View {
 
     private func performUninstall() {
         showingUninstall = false
-        Task {
-            // Restore the original Downloads Dock stack while the app
-            // (and its saved original tile) is still here to do it.
-            _ = try? await organizer.setDockEnabled(false)
-            // Chromium browsers only let the user remove extensions, so
-            // open each connected browser's Extensions page for that step.
-            for row in BrowserCatalog.resolveRows(installedBrowsers: BrowserCatalog.discoverInstalledBrowsers(), connections: authStore.allConnections()) where row.state.isPaired {
-                guard let installed = row.installedBrowser,
-                      let page = installed.browser.extensionsPage,
-                      let url = URL(string: page) else { continue }
-                NSWorkspace.shared.open([url], withApplicationAt: installed.appURL, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
-            }
-            // Detached cleanup deletes the app bundle and Holen's data
-            // after this process exits. The Safari extension lives
-            // inside the app bundle and is removed with it.
-            let plan = UninstallPlan.make(
-                home: FileManager.default.homeDirectoryForCurrentUser,
-                appBundleURL: Bundle.main.bundleURL,
-                supportFolderName: StowCLIRunner.supportFolder,
-                searchExtensionsRoot: ExtensionInstaller.searchExtensionsURL,
-                bundleID: Bundle.main.bundleIdentifier ?? "com.siddhanth.stow"
-            )
-            let scriptURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("holen-uninstall-\(UUID().uuidString).sh")
-            try? plan.shellScript.write(to: scriptURL, atomically: true, encoding: .utf8)
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
-            process.arguments = ["/bin/sh", scriptURL.path]
-            try? process.run()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                NSApp.terminate(nil)
-            }
-        }
+        HolenUninstaller.perform(
+            organizer: organizer,
+            authStore: authStore,
+            appBundleURL: Bundle.main.bundleURL
+        )
     }
 
     private func refreshTorrentDefaults() {
@@ -510,5 +488,57 @@ struct SortingChoice: View {
             return "Apple Intelligence is unavailable. Holen uses offline rules."
         }
         return "Holen uses file names and short text excerpts on this Mac to sort new downloads."
+    }
+}
+
+@MainActor
+enum HolenUninstaller {
+    static func perform(
+        organizer: OrganizerModel,
+        authStore: BridgeAuthStore,
+        appBundleURL: URL?
+    ) {
+        Task {
+            // Restore the original Downloads Dock stack while the app
+            // (and its saved original tile) is still here to do it.
+            _ = try? await organizer.setDockEnabled(false)
+
+            // Remove Holen from Search's installed.json registry as well as
+            // deleting its unpacked extension folder in the cleanup script.
+            let searchRoot = ExtensionInstaller.searchExtensionsURL
+            let searchFolders = BundledExtension.holenExtensionFolders(in: searchRoot)
+            let searchIDs = Set(searchFolders.map(\.lastPathComponent))
+            BundledExtension.removeHolenFromSearchRegistry(in: searchRoot, removedFolderIDs: searchIDs)
+
+            // Chromium browsers only let the user remove extensions, so
+            // open each connected browser's Extensions page for that step.
+            for row in BrowserCatalog.resolveRows(installedBrowsers: BrowserCatalog.discoverInstalledBrowsers(), connections: authStore.allConnections()) where row.state.isPaired {
+                guard let installed = row.installedBrowser,
+                      let page = installed.browser.extensionsPage,
+                      let url = URL(string: page) else { continue }
+                NSWorkspace.shared.open([url], withApplicationAt: installed.appURL, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+            }
+
+            // Detached cleanup deletes the app bundle and Holen's data
+            // after this process exits. The Safari extension lives
+            // inside the app bundle and is removed with it.
+            let plan = UninstallPlan.make(
+                home: FileManager.default.homeDirectoryForCurrentUser,
+                appBundleURL: appBundleURL,
+                supportFolderName: StowCLIRunner.supportFolder,
+                searchExtensionsRoot: searchRoot,
+                bundleID: Bundle.main.bundleIdentifier ?? "com.siddhanth.stow"
+            )
+            let scriptURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("holen-uninstall-\(UUID().uuidString).sh")
+            try? plan.shellScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+            process.arguments = ["/bin/sh", scriptURL.path]
+            try? process.run()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                NSApp.terminate(nil)
+            }
+        }
     }
 }

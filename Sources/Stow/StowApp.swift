@@ -173,6 +173,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var server: LocalServer?
     private var statusItem: NSStatusItem?
     private var appliedIconAccent: StowAccentOption?
+    private var bundleTrashSource: DispatchSourceFileSystemObject?
+    private var bundleTrashPrompted = false
 
     override init() {
         let argument = ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--stow-test-root=") }
@@ -266,7 +268,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await organizer.configureAI(enabled: defaults.bool(forKey: OrganizerModel.aiSortingKey))
                 await organizer.recoverAndStart(manager: manager)
             }
-            if !isolatedTest { setupStatusItem() }
+            if !isolatedTest {
+                setupStatusItem()
+                watchAppBundleForTrash()
+            }
         }
         let flightGate = safetyGate
         MainActor.assumeIsolated {
@@ -570,6 +575,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if flag { return true }
         showMainWindow()
         return false
+    }
+
+    /// Watches Holen's own `.app` bundle while running so dragging it to Trash
+    /// offers to restore the Downloads Dock folder and finish uninstalling.
+    @MainActor private func watchAppBundleForTrash() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else { return }
+        let originalPath = bundleURL.path
+        let fd = open(originalPath, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.rename, .delete],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            guard let self, !self.bundleTrashPrompted else { return }
+            self.bundleTrashSource?.cancel()
+            self.bundleTrashSource = nil
+            // Wait briefly so an in-place app update does not false-trigger.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, !self.bundleTrashPrompted else { return }
+                guard !FileManager.default.fileExists(atPath: originalPath) else {
+                    self.watchAppBundleForTrash()
+                    return
+                }
+                self.bundleTrashPrompted = true
+                self.promptFinishUninstallAfterTrash()
+            }
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        bundleTrashSource = source
+        source.resume()
+    }
+
+    @MainActor private func promptFinishUninstallAfterTrash() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Holen was moved out of Applications"
+        alert.informativeText = "Restore your Downloads Dock folder and remove Holen’s remaining data and Search extension? Your downloaded files stay untouched."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Restore Dock & Finish Uninstall")
+        alert.addButton(withTitle: "Keep Running")
+        if alert.runModal() == .alertFirstButtonReturn {
+            HolenUninstaller.perform(
+                organizer: organizer,
+                authStore: authStore,
+                appBundleURL: nil
+            )
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

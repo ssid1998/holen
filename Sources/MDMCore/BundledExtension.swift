@@ -71,6 +71,34 @@ public enum BundledExtension {
         }
     }
 
+    /// Removes Holen entries from Search's `installed.json` registry while
+    /// preserving every other extension untouched. Best-effort: returns the
+    /// number of entries removed and leaves the file alone if nothing matched
+    /// or if the file is missing/unreadable.
+    @discardableResult
+    public static func removeHolenFromSearchRegistry(
+        in searchRoot: URL,
+        removedFolderIDs: Set<String> = []
+    ) -> Int {
+        let registryURL = searchRoot.appendingPathComponent("installed.json")
+        guard let data = try? Data(contentsOf: registryURL),
+              let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return 0
+        }
+        let kept = entries.filter { entry in
+            if let name = entry["name"] as? String, name == "Holen" { return false }
+            if let id = entry["id"] as? String, removedFolderIDs.contains(id) { return false }
+            return true
+        }
+        let removedCount = entries.count - kept.count
+        guard removedCount > 0,
+              let updated = try? JSONSerialization.data(withJSONObject: kept) else {
+            return 0
+        }
+        try? updated.write(to: registryURL, options: [.atomic])
+        return removedCount
+    }
+
     private static func isHolenExtensionFolder(_ folder: URL) -> Bool {
         let manifest = folder.appendingPathComponent("manifest.json")
         guard let data = try? Data(contentsOf: manifest),

@@ -75,4 +75,44 @@ final class UninstallPlanTests: XCTestCase {
         )
         XCTAssertTrue(plan.shellScript.contains("'/tmp/U ser'\\''s Holen.app'"))
     }
+
+    func testRemoveHolenFromSearchRegistryPreservesOtherExtensions() throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home.deletingLastPathComponent()) }
+        let searchRoot = home.appendingPathComponent("Library/Application Support/Search/Extensions", isDirectory: true)
+        try FileManager.default.createDirectory(at: searchRoot, withIntermediateDirectories: true)
+        let registryURL = searchRoot.appendingPathComponent("installed.json")
+        let initial: [[String: Any]] = [
+            ["id": "other-ext-1", "name": "uBlock Origin Lite", "enabled": true],
+            ["id": "kkjpbbkiglbaioiocoocaffebdionlpm", "name": "Holen", "enabled": true],
+            ["id": "other-ext-2", "name": "FluentRead", "enabled": true]
+        ]
+        let initialData = try JSONSerialization.data(withJSONObject: initial)
+        try initialData.write(to: registryURL)
+
+        let removed = BundledExtension.removeHolenFromSearchRegistry(
+            in: searchRoot,
+            removedFolderIDs: ["kkjpbbkiglbaioiocoocaffebdionlpm"]
+        )
+        XCTAssertEqual(removed, 1)
+
+        let updatedData = try Data(contentsOf: registryURL)
+        let updated = try XCTUnwrap(JSONSerialization.jsonObject(with: updatedData) as? [[String: Any]])
+        XCTAssertEqual(updated.count, 2)
+        XCTAssertEqual(updated.compactMap { $0["id"] as? String }, ["other-ext-1", "other-ext-2"])
+    }
+
+    func testRemoveHolenFromSearchRegistryNoOpWhenMissingOrMalformed() throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home.deletingLastPathComponent()) }
+        let searchRoot = home.appendingPathComponent("Library/Application Support/Search/Extensions", isDirectory: true)
+        try FileManager.default.createDirectory(at: searchRoot, withIntermediateDirectories: true)
+
+        XCTAssertEqual(BundledExtension.removeHolenFromSearchRegistry(in: searchRoot), 0)
+
+        let registryURL = searchRoot.appendingPathComponent("installed.json")
+        try Data("not-json".utf8).write(to: registryURL)
+        XCTAssertEqual(BundledExtension.removeHolenFromSearchRegistry(in: searchRoot), 0)
+        XCTAssertEqual(try String(contentsOf: registryURL, encoding: .utf8), "not-json")
+    }
 }
