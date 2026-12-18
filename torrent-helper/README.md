@@ -2,7 +2,7 @@
 
 Process-isolated BitTorrent helper for Holen, implemented against
 libtorrent-rasterbar (BSD-3-Clause) and speaking the JSON-lines protocol
-used by `MDMCore.SubprocessTorrentEngine` (requests on stdin, one JSON
+used by `HolenCore.SubprocessTorrentEngine` (requests on stdin, one JSON
 response/event per line on stdout, nothing on stderr).
 
 ## Build
@@ -14,7 +14,7 @@ Requires CMake and libtorrent-rasterbar development files
     cmake --build /tmp/holen-torrent-build --target holen-torrentd
 
 `scripts/build-app.sh` builds it automatically when present, or takes a
-prebuilt binary from `$STOW_TORRENT_HELPER` / `Helpers/holen-torrentd`.
+prebuilt binary from `$HOLEN_TORRENT_HELPER` / `Helpers/holen-torrentd`.
 Bundled runtime libraries (libtorrent, Boost, OpenSSL) are copied into
 `Contents/Frameworks` at app-build time by `scripts/bundle-helper-libs.py`.
 

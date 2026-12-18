@@ -1,5 +1,5 @@
-// End-to-end against the real MDM app (must be running) and real websites (LIVE_URL, default YouTube):
-// video button → quality menu → MDM downloads the file; a browser download is captured by MDM.
+// End-to-end against the real Holen app (must be running) and real websites (LIVE_URL, default YouTube):
+// video button → quality menu → Holen downloads the file; a browser download is captured by Holen.
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
@@ -11,7 +11,7 @@ const extension = fileURLToPath(new URL('..', import.meta.url));
 mkdirSync(`${here}artifacts`, { recursive: true });
 process.env.PLAYWRIGHT_BROWSERS_PATH ||= `${here}node_modules/.cache/ms-playwright`;
 const { chromium } = await import('playwright');
-const state = `${homedir()}/Library/Application Support/MDM/downloads.json`;
+const state = `${homedir()}/Library/Application Support/Holen/downloads.json`;
 const downloads = () => JSON.parse(readFileSync(state, 'utf8'));
 const statusOf = d => Object.keys(d.status)[0];
 
@@ -25,11 +25,11 @@ async function waitFor(check, message, timeout) {
   throw new Error(message);
 }
 
-const ping = await fetch('http://127.0.0.1:47832/v1/ping', { headers: { 'X-Stow-Client': 'extension' } }).catch(() => null);
-assert.ok(ping?.ok, 'MDM app is running');
+const ping = await fetch('http://127.0.0.1:47832/v1/ping', { headers: { 'X-Holen-Client': 'extension' } }).catch(() => null);
+assert.ok(ping?.ok, 'Holen app is running');
 const before = new Set(downloads().map(d => d.id));
 
-const context = await chromium.launchPersistentContext(mkdtempSync(`${tmpdir()}/mdm-live-`), {
+const context = await chromium.launchPersistentContext(mkdtempSync(`${tmpdir()}/holen-live-`), {
   channel: 'chromium', headless: false, viewport: { width: 1280, height: 860 },
   args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
 });
@@ -39,7 +39,7 @@ await page.goto(target, { waitUntil: 'domcontentloaded' });
 const video = page.locator('video').first();
 await video.waitFor({ state: 'visible', timeout: 30000 });
 // Content scripts load at document_idle, which comes late on ad-heavy pages.
-await waitFor(async () => (await page.locator('stow-video-download').count()) > 0, 'extension overlay attaches', 30000);
+await waitFor(async () => (await page.locator('holen-video-download').count()) > 0, 'extension overlay attaches', 30000);
 await video.hover({ force: true });
 const at = await video.boundingBox();
 await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2, { steps: 5 });
@@ -49,7 +49,7 @@ await cdp.send('DOM.enable');
 // Pages can hold several videos, so run fn in each overlay and return the first non-null result.
 async function shadow(fn, ...args) {
   const { nodes } = await cdp.send('DOM.getFlattenedDocument', { depth: -1, pierce: true });
-  for (const host of nodes.filter(node => node.nodeName === 'MDM-VIDEO-DOWNLOAD')) {
+  for (const host of nodes.filter(node => node.nodeName === 'HOLEN-VIDEO-DOWNLOAD')) {
     const { node } = await cdp.send('DOM.describeNode', { nodeId: host.nodeId, depth: 1, pierce: true });
     const { object } = await cdp.send('DOM.resolveNode', { nodeId: node.shadowRoots[0].nodeId });
     const result = await cdp.send('Runtime.callFunctionOn', {
@@ -70,7 +70,7 @@ await shadow(root => root.querySelector('.pill').classList.contains('visible') &
 const menu = await waitFor(() => shadow(root => {
   const rows = [...root.querySelectorAll('.row')].map(row => row.textContent);
   return rows.some(text => /^MP4/.test(text)) ? rows : null;
-}), 'quality rows appear from the real MDM probe', 60000);
+}), 'quality rows appear from the real Holen probe', 60000);
 console.log(`menu rows after ${Date.now() - clickedAt} ms:`, menu.join(' | '));
 await page.screenshot({ path: `${here}artifacts/live-youtube-menu.png` });
 const picked = await shadow(root => {
@@ -81,9 +81,9 @@ const picked = await shadow(root => {
 });
 console.log('picked:', picked);
 await waitFor(() => shadow(root => root.querySelector('.menu').hidden || null).then(Boolean), 'menu closes after handoff', 15000);
-console.log(`PASS quality sent to MDM from ${target}`);
+console.log(`PASS quality sent to Holen from ${target}`);
 
-const added = await waitFor(() => downloads().find(d => !before.has(d.id) && 'media' in d.source), 'MDM lists the media download', 10000);
+const added = await waitFor(() => downloads().find(d => !before.has(d.id) && 'media' in d.source), 'Holen lists the media download', 10000);
 const done = await waitFor(() => {
   const d = downloads().find(x => x.id === added.id);
   if (statusOf(d) === 'failed') throw new Error(JSON.stringify(d.status));
@@ -91,7 +91,7 @@ const done = await waitFor(() => {
 }, 'media download completes', 120000);
 const file = `${done.directory.replace(/^file:\/\//, '').replace(/\/$/, '')}/${done.fileName}`;
 assert.ok(existsSync(decodeURIComponent(file)), `file exists: ${file}`);
-console.log(`PASS MDM downloaded ${done.fileName}`);
+console.log(`PASS Holen downloaded ${done.fileName}`);
 
 const server = http.createServer((request, response) => {
   response.writeHead(200, { 'Content-Type': 'text/html' });
@@ -101,7 +101,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 await page.goto(`http://127.0.0.1:${server.address().port}/`);
 const beforeCapture = new Set(downloads().map(d => d.id));
 await page.click('#file');
-const captured = await waitFor(() => downloads().find(d => !beforeCapture.has(d.id) && 'direct' in d.source), 'browser download handed to MDM', 15000);
+const captured = await waitFor(() => downloads().find(d => !beforeCapture.has(d.id) && 'direct' in d.source), 'browser download handed to Holen', 15000);
 const finished = await waitFor(() => {
   const d = downloads().find(x => x.id === captured.id);
   return statusOf(d) === 'completed' ? d : null;

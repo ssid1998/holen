@@ -73,9 +73,9 @@ async function api(path, body, { requireAuth = true } = {}) {
     response = await fetch(baseURL + path, {
       method: body ? 'POST' : 'GET',
       headers: {
-        'X-Stow-Client': 'extension',
-        'X-Stow-Browser': browserName,
-        'X-Stow-Instance': instanceID,
+        'X-Holen-Client': 'extension',
+        'X-Holen-Browser': browserName,
+        'X-Holen-Instance': instanceID,
         ...(authToken && { Authorization: `Bearer ${authToken}` }),
         ...(body && { 'Content-Type': 'application/json' }),
       },
@@ -186,7 +186,7 @@ async function captureFromClick(message, { requireAttachment = false } = {}) {
   return { taken: true };
 }
 
-const HEARTBEAT_ALARM = 'stow-heartbeat';
+const HEARTBEAT_ALARM = 'holen-heartbeat';
 let lastHeartbeatAt = 0;
 
 async function sendHeartbeat() {
@@ -223,7 +223,7 @@ chrome.runtime.onStartup?.addListener(() => {
 // can be suspended before an async chain reaches create) and tolerate both
 // promise-style (Chrome) and sync-returning (WebKit) contextMenus APIs:
 // removeAll() returning undefined must never abort creation.
-const CONTEXT_MENU_IDS = new Set(['stow-download', 'stow-download-file', 'stow-download-file-link', 'stow-download-file-image']);
+const CONTEXT_MENU_IDS = new Set(['holen-download', 'holen-download-file', 'holen-download-file-link', 'holen-download-file-image']);
 let contextMenuCreated = false;
 
 // Chromium 159 quirk (live QA C-06): a single item with contexts
@@ -281,20 +281,20 @@ function createContextMenuItem(force = false) {
   };
   if (prefersCombinedContextMenu()) {
     createMenuItem({
-      id: 'stow-download-file',
+      id: 'holen-download-file',
       title: 'Download with Holen',
       contexts: ['link', 'image'],
       targetUrlPatterns: patterns,
     }, done);
   } else {
     createMenuItem({
-      id: 'stow-download-file-link',
+      id: 'holen-download-file-link',
       title: 'Download with Holen',
       contexts: ['link'],
       targetUrlPatterns: patterns,
     }, done);
     createMenuItem({
-      id: 'stow-download-file-image',
+      id: 'holen-download-file-image',
       title: 'Download with Holen',
       contexts: ['image'],
       targetUrlPatterns: patterns,
@@ -340,7 +340,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     download: () => download(message),
     captureClick: () => captureFromClick(message),
     captureProbe: () => captureFromClick(message, { requireAttachment: true }),
-    open: () => chrome.tabs.create({ url: 'stow://open' }),
+    open: () => chrome.tabs.create({ url: 'holen://open' }),
     sniffed: () => sniffedFor(sender.tab?.id),
   };
   if (!Object.hasOwn(actions, message.type)) return;

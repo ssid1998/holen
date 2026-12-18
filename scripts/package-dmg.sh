@@ -1,7 +1,7 @@
 #!/bin/sh
 # Default: Holen.dmg. Use --internal for a Holen-Internal.dmg test image.
 # Ad-hoc builds can use either name. --notarize requires Developer ID signing.
-# Legacy Stow.zip/Stow.dmg names are retired; build-app.sh emits Holen.zip.
+# build-app.sh emits Holen.zip; this script packages it as Holen.dmg.
 #
 # Branded drag-to-Applications layout (rooh handoff,
 # design/dmg/DMG_AND_MOVE_TO_APPS_HANDOFF.md): 920x400 Finder window with

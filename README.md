@@ -44,11 +44,11 @@ Sources send files to the app. The organizer waits for each transfer to finish, 
 
 | Path | What it is |
 | --- | --- |
-| `Sources/Stow` | SwiftUI app: transfers table, inspector, organizer preview, undo, settings, onboarding |
-| `Sources/StowAppSupport` | Organizer model used by the app UI |
-| `Sources/MDMCore` | Transfer engine (fork of `rizaardiyanto1412/mdm`), range downloads, local bridge |
-| `Sources/StowOrganizer` | Watcher, safety gate, offline classifier (+ Apple-only AI), mover, undo journal, recent files |
-| `Sources/StowCLI` | Bridge CLI (`get`, `annotate`, `hold`), shipped as `Contents/Helpers/stow` |
+| `Sources/Holen` | SwiftUI app: transfers table, inspector, organizer preview, undo, settings, onboarding |
+| `Sources/HolenAppSupport` | Organizer model used by the app UI |
+| `Sources/HolenCore` | Transfer engine (fork of `rizaardiyanto1412/mdm`), range downloads, local bridge |
+| `Sources/HolenOrganizer` | Watcher, safety gate, offline classifier (+ Apple-only AI), mover, undo journal, recent files |
+| `Sources/HolenCLI` | Bridge CLI (`get`, `annotate`, `hold`), shipped as `Contents/Helpers/holen` |
 | `Extension` | Manifest V3 extension for Chrome, Brave, Dia, Arc, and WebKit browsers such as Search |
 | `scripts/` | Universal app packager (`Holen.zip`), DMG packager, icon generator |
 | `Tests/` | Isolated transfer, bridge, Dock, and temporary-folder safety tests |
@@ -68,21 +68,21 @@ node Extension/test/handoff.test.mjs
 To build the universal beta bundle and run it in a throwaway folder (the temporary root also holds test support/preferences; this mode disables the local HTTP bridge, so it cannot verify browser pairing or the CLI end to end):
 
 ```sh
-scratch="$(mktemp -d "${TMPDIR%/}/stow-test.XXXXXX")"
-STOW_BETA=1 STOW_OUTPUT_DIRECTORY="$scratch/build" sh scripts/build-app.sh
+scratch="$(mktemp -d "${TMPDIR%/}/holen-test.XXXXXX")"
+HOLEN_BETA=1 HOLEN_OUTPUT_DIRECTORY="$scratch/build" sh scripts/build-app.sh
 mkdir -p "$scratch/test-root"
-open -n -a "$scratch/build/Holen Beta.app" --args "--stow-test-root=$scratch/test-root"
+open -n -a "$scratch/build/Holen Beta.app" --args "--holen-test-root=$scratch/test-root"
 ```
 
-`--stow-test-root` disables the local bridge. Browser end-to-end scripts in `Extension/test/` need Playwright and a browser; simulated tests are not live browser acceptance.
+`--holen-test-root` disables the local bridge. Browser end-to-end scripts in `Extension/test/` need Playwright and a browser; simulated tests are not live browser acceptance.
 
 ## Browsers and CLI
 
 - **Extension:** load `Extension/` unpacked from `chrome://extensions`, then pair with the code shown in Holen.
-- **CLI:** `Contents/Helpers/stow` supports `get`, `annotate`, and `hold`.
+- **CLI:** `Contents/Helpers/holen` supports `get`, `annotate`, and `hold`.
 - **Ports:** the bridge listens on `127.0.0.1:47832` with per-client tokens.
 
-`docs/local-api.md` is stale upstream documentation. Read `Sources/MDMCore/LocalServer.swift` instead.
+`docs/local-api.md` is stale upstream documentation. Read `Sources/HolenCore/LocalServer.swift` instead.
 
 ## Status
 
@@ -96,4 +96,4 @@ See [roadmap](docs/ROADMAP.md) and [progress and decisions](docs/PROGRESS_AND_DE
 
 ## Credits
 
-Holen is a fork of [rizaardiyanto1412/mdm](https://github.com/rizaardiyanto1412/mdm) under the [MIT License](LICENSE). Internal target names, bundle IDs, and the `stow` CLI keep their upstream identifiers.
+Holen builds on the MIT-licensed download engine credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSE](LICENSE). Every internal target name, bundle ID, support folder, executable, and protocol identifier uses Holen.

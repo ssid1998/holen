@@ -30,8 +30,8 @@ const fixture = http.createServer((request, response) => {
     response.on('close', () => clearTimeout(timer));
     return;
   }
-  response.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'mdm_fixture=verified; Path=/' });
-  response.end(`<!doctype html><title>MDM video fixture</title><style>body{margin:0;padding:70px;background:#10141e;color:#e8edf7;font:16px system-ui}h1{font-size:24px}video{display:block;width:960px;height:540px;max-width:100%;border-radius:12px}a{color:#8bb4ff} .space{height:600px}</style><h1>MDM video download</h1><p>Hover the video to send a quality to MDM.</p><div id="player"><video controls muted loop src="/sample.mp4"></video></div><p><a href="/file.zip" download="fixture.zip">Download fixture</a></p><div class="space"></div>`);
+  response.writeHead(200, { 'Content-Type': 'text/html', 'Set-Cookie': 'holen_fixture=verified; Path=/' });
+  response.end(`<!doctype html><title>Holen video fixture</title><style>body{margin:0;padding:70px;background:#10141e;color:#e8edf7;font:16px system-ui}h1{font-size:24px}video{display:block;width:960px;height:540px;max-width:100%;border-radius:12px}a{color:#8bb4ff} .space{height:600px}</style><h1>Holen video download</h1><p>Hover the video to send a quality to Holen.</p><div id="player"><video controls muted loop src="/sample.mp4"></video></div><p><a href="/file.zip" download="fixture.zip">Download fixture</a></p><div class="space"></div>`);
 });
 await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
 const fixtureURL = `http://127.0.0.1:${fixture.address().port}/`;
@@ -50,7 +50,7 @@ async function shadowSession(page) {
   await cdp.send('DOM.enable');
   return async (fn, ...args) => {
     const { nodes } = await cdp.send('DOM.getFlattenedDocument', { depth: -1, pierce: true });
-    const host = nodes.find(node => node.nodeName === 'MDM-VIDEO-DOWNLOAD');
+    const host = nodes.find(node => node.nodeName === 'HOLEN-VIDEO-DOWNLOAD');
     if (!host) return null;
     const { node } = await cdp.send('DOM.describeNode', { nodeId: host.nodeId, depth: 1, pierce: true });
     assert.equal(node.shadowRoots[0].shadowRootType, 'closed');
@@ -85,7 +85,7 @@ try {
   await page.locator('video').evaluate(video => video.play());
   const shadow = await shadowSession(page);
   await waitFor(() => shadow(root => !!root.querySelector('.pill')), 'Video overlay did not mount');
-  assert.equal(await page.locator('stow-video-download').evaluate(host => host.shadowRoot), null);
+  assert.equal(await page.locator('holen-video-download').evaluate(host => host.shadowRoot), null);
   await page.locator('video').hover();
   await waitFor(() => shadow(root => getComputedStyle(root.querySelector('.pill')).opacity === '1'), 'Pill did not fade in');
   await page.screenshot({ path: `${artifacts}/button.png` });
@@ -129,7 +129,7 @@ try {
   await clickClosed(page, shadow, '[role="menuitem"]');
   const direct = await waitFor(() => mock.requests.find(request => request.path === '/v1/download' && request.body.url.includes('/sample.mp4')), 'Missing fallback download');
   assert.equal(direct.body.referrer, fixtureURL);
-  assert.match(direct.body.cookies, /mdm_fixture=verified/);
+  assert.match(direct.body.cookies, /holen_fixture=verified/);
   assert.match(direct.body.userAgent, /Chrome/);
   log('PASS direct-file fallback sends cookies, referrer, and user agent');
   mock.state.probeFails = false;
@@ -157,8 +157,8 @@ try {
     document.querySelector('h1').after(button);
   });
   await page.getByRole('button', { name: 'Test fullscreen' }).click();
-  await waitFor(() => page.evaluate(() => document.querySelector('stow-video-download')?.parentElement === document.fullscreenElement), 'Overlay missing in fullscreen').catch(async error => {
-    log(JSON.stringify(await page.evaluate(() => ({ fullscreen: document.fullscreenElement?.outerHTML.slice(0, 100), hosts: [...document.querySelectorAll('stow-video-download')].map(host => ({ parent: host.parentElement?.tagName, id: host.parentElement?.id })), enabled: document.fullscreenEnabled }))));
+  await waitFor(() => page.evaluate(() => document.querySelector('holen-video-download')?.parentElement === document.fullscreenElement), 'Overlay missing in fullscreen').catch(async error => {
+    log(JSON.stringify(await page.evaluate(() => ({ fullscreen: document.fullscreenElement?.outerHTML.slice(0, 100), hosts: [...document.querySelectorAll('holen-video-download')].map(host => ({ parent: host.parentElement?.tagName, id: host.parentElement?.id })), enabled: document.fullscreenEnabled }))));
     await page.screenshot({ path: `${artifacts}/fullscreen-failure.png` });
     throw error;
   });
@@ -168,7 +168,7 @@ try {
     document.dispatchEvent(new Event('yt-navigate-finish'));
     document.querySelector('video').replaceWith(document.querySelector('video').cloneNode(true));
   });
-  await waitFor(() => page.locator('stow-video-download').count().then(count => count === 1), 'SPA left orphan overlays');
+  await waitFor(() => page.locator('holen-video-download').count().then(count => count === 1), 'SPA left orphan overlays');
   log('PASS fullscreen reparenting and SPA video replacement');
 
   // A feed holds many videos, so each one must resolve to its own post, not the page it sits on.
@@ -192,11 +192,11 @@ try {
   await mock.close();
   await page.locator('video').hover();
   await clickPill();
-  await waitFor(async () => (await menuText())?.includes("MDM isn't running"), 'Missing unreachable app state');
-  assert.match(await menuText(), /Open MDM/);
+  await waitFor(async () => (await menuText())?.includes("Holen isn't running"), 'Missing unreachable app state');
+  assert.match(await menuText(), /Open Holen/);
   await page.screenshot({ path: `${artifacts}/unreachable.png` });
   await popup.reload();
-  await popup.getByText("MDM isn't running", { exact: true }).waitFor();
+  await popup.getByText("Holen isn't running", { exact: true }).waitFor();
   const before = await worker.evaluate(() => chrome.downloads.search({}));
   const browserDownload = page.waitForEvent('download');
   await page.getByRole('link', { name: 'Download fixture' }).click();
@@ -230,13 +230,13 @@ try {
     await youtube.locator('.ytp-size-button').click();
     await waitFor(() => youtube.evaluate(() => {
       const video = document.querySelector('video').getBoundingClientRect();
-      const host = document.querySelector('stow-video-download').getBoundingClientRect();
+      const host = document.querySelector('holen-video-download').getBoundingClientRect();
       return video.width > 0 && Math.abs(host.top - video.top - 12) < 2 && Math.abs(host.right - video.right) < 20;
     }), 'YouTube theater overlay did not follow video');
     await youtube.locator('video').first().hover();
     await youtube.screenshot({ path: `${artifacts}/youtube-theater.png` });
     await youtube.locator('.ytp-fullscreen-button').click();
-    await waitFor(() => youtube.evaluate(() => document.fullscreenElement && document.querySelector('stow-video-download').parentElement === document.fullscreenElement), 'YouTube fullscreen overlay missing');
+    await waitFor(() => youtube.evaluate(() => document.fullscreenElement && document.querySelector('holen-video-download').parentElement === document.fullscreenElement), 'YouTube fullscreen overlay missing');
     await youtube.locator('video').first().hover();
     await youtube.screenshot({ path: `${artifacts}/youtube-fullscreen.png` });
     await youtube.evaluate(() => document.exitFullscreen());

@@ -1,31 +1,31 @@
 #!/bin/sh
 # Holen v1 packaging (frozen): version 1.0.0, build 1 unless HOLEN_VERSION/HOLEN_BUILD are set explicitly.
-# Builds Holen.app (universal) and Holen.zip (legacy Stow.zip name is retired).
+# Builds Holen.app (universal) and Holen.zip.
 # Default signing is ad-hoc. Set HOLEN_SIGN_IDENTITY="Developer ID Application: ..."
 # when preparing an optionally notarized build (see scripts/package-dmg.sh).
 # The torrent helper (holen-torrentd) is built from torrent-helper/ when Homebrew's
-# libtorrent-rasterbar + cmake are present, or taken from STOW_TORRENT_HELPER / Helpers/.
+# libtorrent-rasterbar + cmake are present, or taken from HOLEN_TORRENT_HELPER / Helpers/.
 set -eu
 cd "$(dirname "$0")/.."
 
 set --
-if [ "${STOW_BETA:-0}" = 1 ]; then
-  [ "${STOW_TRIAL:-0}" != 1 ] || exit 1
-  set -- -Xswiftc -DSTOW_BETA
+if [ "${HOLEN_BETA:-0}" = 1 ]; then
+  [ "${HOLEN_TRIAL:-0}" != 1 ] || exit 1
+  set -- -Xswiftc -DHOLEN_BETA
 fi
-if [ "${STOW_TRIAL:-0}" = 1 ]; then set -- -Xswiftc -DSTOW_TRIAL; fi
+if [ "${HOLEN_TRIAL:-0}" = 1 ]; then set -- -Xswiftc -DHOLEN_TRIAL; fi
 ARCH_FLAGS="--arch arm64 --arch x86_64"
 swift build -c release $ARCH_FLAGS "$@"
 BIN_DIR="$(swift build -c release $ARCH_FLAGS --show-bin-path)"
-BIN="$BIN_DIR/Stow"
-CLI_BIN="$BIN_DIR/StowCLI"
+BIN="$BIN_DIR/Holen"
+CLI_BIN="$BIN_DIR/HolenCLI"
 
 # Frozen v1 default; upstream git tags (e.g. v1.5.0) must not leak into Holen packaging.
 VERSION="${HOLEN_VERSION:-1.0.0}"
 BUILD_NUMBER="${HOLEN_BUILD:-1}"
 printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+){1,2}$' || exit 1
 printf '%s\n' "$BUILD_NUMBER" | grep -Eq '^[1-9][0-9]*$' || exit 1
-OUTPUT_DIR="${STOW_OUTPUT_DIRECTORY:-dist/build-$(date +%Y%m%d-%H%M%S)}"
+OUTPUT_DIR="${HOLEN_OUTPUT_DIRECTORY:-dist/build-$(date +%Y%m%d-%H%M%S)}"
 if [ -e "$OUTPUT_DIR" ]; then
   echo "Refusing to overwrite existing output directory: $OUTPUT_DIR" >&2
   exit 1
@@ -33,12 +33,12 @@ fi
 mkdir -p "$OUTPUT_DIR"
 APP="$OUTPUT_DIR/Holen.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Frameworks" "$APP/Contents/Resources" "$APP/Contents/Resources/Fonts"
-cp "$BIN" "$APP/Contents/MacOS/Stow"
-cp "$CLI_BIN" "$APP/Contents/Helpers/stow"
+cp "$BIN" "$APP/Contents/MacOS/Holen"
+cp "$CLI_BIN" "$APP/Contents/Helpers/holen"
 
 # Torrent helper: prebuilt override, repo-root Helpers/ copy, or build from torrent-helper/ source.
-if [ -n "${STOW_TORRENT_HELPER:-}" ] && [ -f "$STOW_TORRENT_HELPER" ]; then
-  cp "$STOW_TORRENT_HELPER" "$APP/Contents/Helpers/holen-torrentd"
+if [ -n "${HOLEN_TORRENT_HELPER:-}" ] && [ -f "$HOLEN_TORRENT_HELPER" ]; then
+  cp "$HOLEN_TORRENT_HELPER" "$APP/Contents/Helpers/holen-torrentd"
   chmod 755 "$APP/Contents/Helpers/holen-torrentd"
 elif [ -f Helpers/holen-torrentd ]; then
   cp Helpers/holen-torrentd "$APP/Contents/Helpers/holen-torrentd"
@@ -60,8 +60,8 @@ if [ -f "$APP/Contents/Helpers/holen-torrentd" ]; then
   python3 scripts/bundle-helper-libs.py "$APP"
 fi
 
-if [ -n "${STOW_LLAMA_HELPER:-}" ] && [ -f "$STOW_LLAMA_HELPER" ]; then
-  cp "$STOW_LLAMA_HELPER" "$APP/Contents/Helpers/llama-cli"
+if [ -n "${HOLEN_LLAMA_HELPER:-}" ] && [ -f "$HOLEN_LLAMA_HELPER" ]; then
+  cp "$HOLEN_LLAMA_HELPER" "$APP/Contents/Helpers/llama-cli"
   chmod 755 "$APP/Contents/Helpers/llama-cli"
 elif [ -f Helpers/llama-cli ]; then
   cp Helpers/llama-cli "$APP/Contents/Helpers/llama-cli"
@@ -77,14 +77,14 @@ fi
 
 cp LICENSE "$APP/Contents/Resources/LICENSE"
 cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
-if [ -d Sources/Stow/Resources/Fonts ]; then
-  cp -R Sources/Stow/Resources/Fonts/. "$APP/Contents/Resources/Fonts/"
+if [ -d Sources/Holen/Resources/Fonts ]; then
+  cp -R Sources/Holen/Resources/Fonts/. "$APP/Contents/Resources/Fonts/"
 fi
 if [ -d Resources/QuickActions ]; then
   cp -R Resources/QuickActions "$APP/Contents/Resources/"
 fi
-if [ -d "$BIN_DIR/Stow_Stow.bundle" ]; then
-  cp -R "$BIN_DIR/Stow_Stow.bundle" "$APP/Contents/Resources/"
+if [ -d "$BIN_DIR/Holen_Holen.bundle" ]; then
+  cp -R "$BIN_DIR/Holen_Holen.bundle" "$APP/Contents/Resources/"
 fi
 swift scripts/make-icon.swift "$OUTPUT_DIR/AppIcon.iconset"
 iconutil -c icns "$OUTPUT_DIR/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
@@ -102,8 +102,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>Holen</string>
   <key>CFBundleDisplayName</key><string>Holen</string>
-  <key>CFBundleIdentifier</key><string>com.siddhanth.stow</string>
-  <key>CFBundleExecutable</key><string>Stow</string>
+  <key>CFBundleIdentifier</key><string>com.siddhanth.holen</string>
+  <key>CFBundleExecutable</key><string>Holen</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
@@ -116,11 +116,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
-      <key>CFBundleURLName</key><string>com.siddhanth.stow</string>
-      <key>CFBundleURLSchemes</key><array><string>stow</string><string>holen</string></array>
+      <key>CFBundleURLName</key><string>com.siddhanth.holen</string>
+      <key>CFBundleURLSchemes</key><array><string>holen</string></array>
     </dict>
     <dict>
-      <key>CFBundleURLName</key><string>com.siddhanth.stow.torrent</string>
+      <key>CFBundleURLName</key><string>com.siddhanth.holen.torrent</string>
       <key>CFBundleURLSchemes</key><array><string>magnet</string></array>
     </dict>
   </array>
@@ -130,13 +130,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
       <key>CFBundleTypeName</key><string>BitTorrent torrent file</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>LSHandlerRank</key><string>Owner</string>
-      <key>LSItemContentTypes</key><array><string>com.siddhanth.stow.torrent</string></array>
+      <key>LSItemContentTypes</key><array><string>com.siddhanth.holen.torrent</string></array>
     </dict>
   </array>
   <key>UTImportedTypeDeclarations</key>
   <array>
     <dict>
-      <key>UTTypeIdentifier</key><string>com.siddhanth.stow.torrent</string>
+      <key>UTTypeIdentifier</key><string>com.siddhanth.holen.torrent</string>
       <key>UTTypeDescription</key><string>BitTorrent torrent file</string>
       <key>UTTypeConformsTo</key><array><string>public.data</string></array>
       <key>UTTypeTagSpecification</key>
@@ -150,8 +150,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-if [ "${STOW_TRIAL:-0}" = 1 ]; then
-  plutil -replace CFBundleIdentifier -string com.siddhanth.stow.trial "$APP/Contents/Info.plist"
+if [ "${HOLEN_TRIAL:-0}" = 1 ]; then
+  plutil -replace CFBundleIdentifier -string com.siddhanth.holen.trial "$APP/Contents/Info.plist"
   plutil -replace CFBundleDisplayName -string "Holen Trial" "$APP/Contents/Info.plist"
   plutil -remove CFBundleURLTypes "$APP/Contents/Info.plist"
   plutil -remove CFBundleDocumentTypes "$APP/Contents/Info.plist"
@@ -159,8 +159,8 @@ if [ "${STOW_TRIAL:-0}" = 1 ]; then
   mv "$APP" "$OUTPUT_DIR/Holen Trial.app"
   APP="$OUTPUT_DIR/Holen Trial.app"
 fi
-if [ "${STOW_BETA:-0}" = 1 ]; then
-  plutil -replace CFBundleIdentifier -string com.siddhanth.stow.beta "$APP/Contents/Info.plist"
+if [ "${HOLEN_BETA:-0}" = 1 ]; then
+  plutil -replace CFBundleIdentifier -string com.siddhanth.holen.beta "$APP/Contents/Info.plist"
   plutil -replace CFBundleName -string "Holen Beta" "$APP/Contents/Info.plist"
   plutil -replace CFBundleDisplayName -string "Holen Beta" "$APP/Contents/Info.plist"
   mv "$APP" "$OUTPUT_DIR/Holen Beta.app"
@@ -196,8 +196,8 @@ verify_no_local_dylib_leaks() {
   fi
 }
 
-verify_universal_binary "$APP/Contents/MacOS/Stow"
-verify_no_local_dylib_leaks "$APP/Contents/MacOS/Stow"
+verify_universal_binary "$APP/Contents/MacOS/Holen"
+verify_no_local_dylib_leaks "$APP/Contents/MacOS/Holen"
 for helper in "$APP/Contents/Helpers/"*; do
   [ -f "$helper" ] || continue
   verify_no_local_dylib_leaks "$helper"
@@ -272,7 +272,7 @@ if [ -d "$APP/Contents/PlugIns" ]; then
     esac
   done
 fi
-sign_target "$APP/Contents/MacOS/Stow"
+sign_target "$APP/Contents/MacOS/Holen"
 sign_target "$APP"
 codesign --verify --deep --strict "$APP"
 ditto -c -k --keepParent "$APP" "$OUTPUT_DIR/Holen.zip"

@@ -20,11 +20,11 @@ export async function startMock({ port = 47832, log = console.log } = {}) {
     requests.push(entry);
     log(JSON.stringify(entry));
     response.setHeader('Content-Type', 'application/json');
-    if (request.headers['x-stow-client'] !== 'extension' || request.method === 'OPTIONS') {
+    if (request.headers['x-holen-client'] !== 'extension' || request.method === 'OPTIONS') {
       response.writeHead(403).end('{"error":"Forbidden"}'); return;
     }
     if (request.method === 'GET' && request.url === '/v1/ping') {
-      response.end('{"app":"Stow","version":"1.0"}'); return;
+      response.end('{"app":"Holen","version":"1.0"}'); return;
     }
     if (request.method === 'POST' && request.url === '/v1/media/probe') {
       await new Promise(resolve => setTimeout(resolve, state.probeDelay));
@@ -44,5 +44,5 @@ export async function startMock({ port = 47832, log = console.log } = {}) {
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   await startMock();
-  console.log('Stow mock listening on http://127.0.0.1:47832');
+  console.log('Holen mock listening on http://127.0.0.1:47832');
 }

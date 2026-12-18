@@ -1,12 +1,12 @@
 # Third-Party Notices
 
-Holen (formerly Stow) builds on open-source software and respects all upstream licenses and attributions.
+Holen builds on open-source software and respects all upstream licenses and attributions.
 
-## MDM (Mac Download Manager)
+## Upstream download engine (MIT)
 - **Repository:** https://github.com/rizaardiyanto1412/mdm
 - **License:** MIT License
 - **Copyright:** Copyright (c) 2026 Riza Ardiyanto
-- **Usage:** Core multi-connection download engine (`Sources/MDMCore`) and initial app/extension scaffold.
+- **Usage:** Core multi-connection download engine (`Sources/HolenCore`) and initial app/extension scaffold.
 
 ## yt-dlp (Optional Media Downloads)
 - **Repository:** https://github.com/yt-dlp/yt-dlp
@@ -19,7 +19,7 @@ Holen (formerly Stow) builds on open-source software and respects all upstream l
 - **Usage:** Not bundled with Holen. When Media downloads are enabled in Settings, `MediaResolver` optionally invokes an already-installed system `ffmpeg` binary if present for media container transcoding and remuxing.
 
 ## Schoolbell
-- **Font:** `Sources/Stow/Resources/Fonts/Schoolbell-Regular.ttf`
+- **Font:** `Sources/Holen/Resources/Fonts/Schoolbell-Regular.ttf`
 - **License:** Apache License, Version 2.0
 - **Copyright:** Copyright (c) 2010 by Font Diner, Inc. All rights reserved.
 - **Usage:** Bundled wordmark font for the Holen brand mark.
@@ -28,7 +28,7 @@ Holen (formerly Stow) builds on open-source software and respects all upstream l
 - **Repository:** https://runeicons.com (`public/normal/tools/settings.svg`, `public/normal/tools/search.svg`)
 - **License:** Apache License, Version 2.0 (Part 1: Icons)
 - **Copyright:** Copyright (c) 2026 Rune Icons Team
-- **Usage:** Toolbar Settings gear and Search icon vector artwork (`Sources/Stow/StowGlyph.swift`).
+- **Usage:** Toolbar Settings gear and Search icon vector artwork (`Sources/Holen/HolenGlyph.swift`).
 
 ## Isolated Helper Runtimes (Bundled in `Contents/Helpers/` and `Contents/Frameworks/`)
 
@@ -86,7 +86,7 @@ The Boost Software License 1.0 permits use, reproduction, display, distribution,
 - **Repository:** https://github.com/googlefonts/googlesans
 - **License:** SIL Open Font License, Version 1.1
 - **Copyright:** Copyright 2025 The Google Sans Project Authors
-- **Usage:** Bundled in `Sources/Stow/Resources/Fonts/GoogleSans.ttf` for section and modal headings.
+- **Usage:** Bundled in `Sources/Holen/Resources/Fonts/GoogleSans.ttf` for section and modal headings.
 
 ### SIL Open Font License 1.1
 Copyright 2025 The Google Sans Project Authors (https://github.com/googlefonts/googlesans)
@@ -183,7 +183,7 @@ SOFTWARE.
 ---
 
 ### Apache License, Version 2.0
-Applies to **Schoolbell** (`Sources/Stow/Resources/Fonts/Schoolbell-Regular.ttf`, Copyright (c) 2010 by Font Diner, Inc.) and **Runeicons** (`public/normal/tools/settings.svg`, `public/normal/tools/search.svg`, Copyright (c) 2026 Rune Icons Team).
+Applies to **Schoolbell** (`Sources/Holen/Resources/Fonts/Schoolbell-Regular.ttf`, Copyright (c) 2010 by Font Diner, Inc.) and **Runeicons** (`public/normal/tools/settings.svg`, `public/normal/tools/search.svg`, Copyright (c) 2026 Rune Icons Team).
 
 ```text
                                  Apache License

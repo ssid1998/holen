@@ -2,20 +2,20 @@
 import PackageDescription
 
 let package = Package(
-    name: "Stow",
+    name: "Holen",
     platforms: [.macOS(.v14)],
     targets: [
-        .target(name: "MDMCore"),
-        .target(name: "StowOrganizer", dependencies: ["MDMCore"]),
-        .target(name: "StowAppSupport", dependencies: ["MDMCore", "StowOrganizer"]),
+        .target(name: "HolenCore"),
+        .target(name: "HolenOrganizer", dependencies: ["HolenCore"]),
+        .target(name: "HolenAppSupport", dependencies: ["HolenCore", "HolenOrganizer"]),
         .executableTarget(
-            name: "Stow",
-            dependencies: ["MDMCore", "StowOrganizer", "StowAppSupport"],
+            name: "Holen",
+            dependencies: ["HolenCore", "HolenOrganizer", "HolenAppSupport"],
             resources: [.copy("Resources")]
         ),
-        .executableTarget(name: "StowCLI", dependencies: ["MDMCore"]),
-        .testTarget(name: "MDMCoreTests", dependencies: ["MDMCore", "StowOrganizer"], resources: [.copy("Fixtures")]),
-        .testTarget(name: "StowOrganizerTests", dependencies: ["StowOrganizer", "MDMCore"]),
-        .testTarget(name: "StowAppTests", dependencies: ["StowAppSupport", "MDMCore", "StowOrganizer"]),
+        .executableTarget(name: "HolenCLI", dependencies: ["HolenCore"]),
+        .testTarget(name: "HolenCoreTests", dependencies: ["HolenCore", "HolenOrganizer"], resources: [.copy("Fixtures")]),
+        .testTarget(name: "HolenOrganizerTests", dependencies: ["HolenOrganizer", "HolenCore"]),
+        .testTarget(name: "HolenAppTests", dependencies: ["HolenAppSupport", "HolenCore", "HolenOrganizer"]),
     ]
 )

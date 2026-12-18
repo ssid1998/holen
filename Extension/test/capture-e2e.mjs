@@ -37,7 +37,7 @@ const files = http.createServer((request, response) => {
 await new Promise(resolve => files.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${files.address().port}`;
 
-const profile = mkdtempSync(`${tmpdir()}/mdm-capture-`);
+const profile = mkdtempSync(`${tmpdir()}/holen-capture-`);
 mkdirSync(`${profile}/Default`, { recursive: true });
 writeFileSync(`${profile}/Default/Preferences`, JSON.stringify({ download: { prompt_for_download: true, default_directory: profile } }));
 const browser = spawn(chromium.executablePath(), [
@@ -46,14 +46,14 @@ const browser = spawn(chromium.executablePath(), [
 ], { stdio: 'ignore' });
 
 try {
-  const captured = await waitFor(() => mock.requests.find(r => r.path === '/v1/download' && r.body.url.endsWith('/file.zip')), 'MDM receives the download', 20000);
+  const captured = await waitFor(() => mock.requests.find(r => r.path === '/v1/download' && r.body.url.endsWith('/file.zip')), 'Holen receives the download', 20000);
   const cdp = await chromium.connectOverCDP('http://127.0.0.1:9333');
   const context = cdp.contexts()[0];
   const worker = await waitFor(async () => {
     for (const candidate of context.serviceWorkers()) {
-      if (await candidate.evaluate(() => chrome.runtime.getManifest().name).catch(() => '') === 'MDM') return candidate;
+      if (await candidate.evaluate(() => chrome.runtime.getManifest().name).catch(() => '') === 'Holen') return candidate;
     }
-  }, 'MDM extension loads');
+  }, 'Holen extension loads');
   assert.equal(captured.body.fileName, 'fixture.zip', 'uses the name from Content-Disposition');
   await waitFor(async () => (await worker.evaluate(() => chrome.downloads.search({}))).length === 0, 'browser download erased');
   // A Save panel is a second on-screen window of the browser.

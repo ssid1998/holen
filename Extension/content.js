@@ -143,7 +143,7 @@
   }
 
   function createOverlay(video) {
-    const host = document.createElement('stow-video-download');
+    const host = document.createElement('holen-video-download');
     host.style.cssText = 'all:initial!important;position:fixed!important;z-index:2147483647!important;pointer-events:none!important;';
     const root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = `<style>
@@ -511,7 +511,7 @@
     }
     function showContextMenu(event, items) {
       closeContextMenu();
-      const host = document.createElement('stow-holen-context-menu');
+      const host = document.createElement('holen-holen-context-menu');
       host.style.cssText = 'all:initial!important;position:fixed!important;z-index:2147483647!important;';
       const root = host.attachShadow({ mode: 'closed' });
       const style = document.createElement('style');
@@ -671,7 +671,7 @@
   addEventListener('scroll', schedule, true);
   addEventListener('resize', schedule);
   new MutationObserver(records => {
-    if (records.some(record => !record.target.closest?.('stow-video-download'))) schedule();
+    if (records.some(record => !record.target.closest?.('holen-video-download'))) schedule();
   }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'src', 'hidden'] });
 
   chrome.storage.local.get(['mediaEnabled', 'capture', 'authToken', 'contextMenuReady']).then(({ mediaEnabled: saved = false, capture = true, authToken = '', contextMenuReady: menuReady = false }) => {

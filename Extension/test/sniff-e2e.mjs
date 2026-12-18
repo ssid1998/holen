@@ -1,5 +1,5 @@
-// Against the running MDM app: a page yt-dlp can't read, whose player loads an HLS stream through hls.js.
-// The extension must sniff the playlist, offer its qualities, and MDM must download the pick.
+// Against the running Holen app: a page yt-dlp can't read, whose player loads an HLS stream through hls.js.
+// The extension must sniff the playlist, offer its qualities, and Holen must download the pick.
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdtempSync, readFileSync } from 'node:fs';
@@ -10,7 +10,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 const extension = fileURLToPath(new URL('..', import.meta.url));
 process.env.PLAYWRIGHT_BROWSERS_PATH ||= `${here}node_modules/.cache/ms-playwright`;
 const { chromium } = await import('playwright');
-const state = `${homedir()}/Library/Application Support/MDM/downloads.json`;
+const state = `${homedir()}/Library/Application Support/Holen/downloads.json`;
 const downloads = () => JSON.parse(readFileSync(state, 'utf8'));
 
 async function waitFor(check, message, timeout) {
@@ -34,7 +34,7 @@ const page = `<!doctype html><title>Sniff test</title><body style="margin:0;back
 const server = http.createServer((request, response) => response.writeHead(200, { 'Content-Type': 'text/html' }).end(page));
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 
-const context = await chromium.launchPersistentContext(mkdtempSync(`${tmpdir()}/mdm-sniff-`), {
+const context = await chromium.launchPersistentContext(mkdtempSync(`${tmpdir()}/holen-sniff-`), {
   channel: 'chromium', headless: false, viewport: { width: 1200, height: 800 },
   args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
 });
@@ -42,13 +42,13 @@ const tab = await context.newPage();
 await tab.goto(`http://127.0.0.1:${server.address().port}/`);
 await waitFor(() => tab.evaluate(() => document.getElementById('v').readyState >= 2), 'hls.js starts playback', 30000);
 assert.match(await tab.evaluate(() => document.getElementById('v').currentSrc), /^blob:/, 'player uses a blob, so there is no file URL to read');
-await waitFor(async () => (await tab.locator('stow-video-download').count()) > 0, 'overlay attaches', 15000);
+await waitFor(async () => (await tab.locator('holen-video-download').count()) > 0, 'overlay attaches', 15000);
 
 const cdp = await context.newCDPSession(tab);
 await cdp.send('DOM.enable');
 async function shadow(fn) {
   const { nodes } = await cdp.send('DOM.getFlattenedDocument', { depth: -1, pierce: true });
-  const host = nodes.find(node => node.nodeName === 'MDM-VIDEO-DOWNLOAD');
+  const host = nodes.find(node => node.nodeName === 'HOLEN-VIDEO-DOWNLOAD');
   if (!host) return null;
   const { node } = await cdp.send('DOM.describeNode', { nodeId: host.nodeId, depth: 1, pierce: true });
   const { object } = await cdp.send('DOM.resolveNode', { nodeId: node.shadowRoots[0].nodeId });
@@ -79,7 +79,7 @@ const picked = await shadow(root => {
   return row.textContent;
 });
 console.log('picked:', picked);
-const added = await waitFor(() => downloads().find(d => !before.has(d.id)), 'MDM adds the download', 15000);
+const added = await waitFor(() => downloads().find(d => !before.has(d.id)), 'Holen adds the download', 15000);
 assert.match(added.fileName, /^Sniff test/, "named after the page");
 assert.equal(added.source.media.page, 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8');
 const done = await waitFor(() => {

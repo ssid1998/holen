@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const BACKGROUND_PATH = process.env.STOW_BACKGROUND || new URL('../background.js', import.meta.url).pathname;
+const BACKGROUND_PATH = process.env.HOLEN_BACKGROUND || new URL('../background.js', import.meta.url).pathname;
 const CONTENT_PATH = new URL('../content.js', import.meta.url).pathname;
 const backgroundSource = readFileSync(BACKGROUND_PATH, 'utf8');
 const contentSource = readFileSync(CONTENT_PATH, 'utf8');
@@ -44,7 +44,7 @@ function createExtensionHarness({
 
   const contextMenuCreates = [];
   const contextMenuCallbacks = [];
-  const stowRequests = [];
+  const holenRequests = [];
   const browserDownloads = new Map(); // id -> { item, state: 'pending' | 'suggested' | 'cancelled' | 'erased' }
   const openPopupCalls = [];
   const openedTabs = [];
@@ -147,13 +147,13 @@ function createExtensionHarness({
     const parsed = new URL(url);
     const body = init.body ? JSON.parse(init.body) : undefined;
     const entry = { method: init.method || 'GET', path: parsed.pathname, headers: init.headers || {}, body };
-    stowRequests.push(entry);
+    holenRequests.push(entry);
 
     if (fetchHandler) {
       return fetchHandler(entry, init);
     }
     if (parsed.pathname === '/v1/ping') {
-      return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: true }; } };
+      return { ok: true, status: 200, async json() { return { app: 'Holen', mediaEnabled: true }; } };
     }
     if (parsed.pathname === '/v1/download') {
       return { ok: true, status: 200, async json() { return { ok: true }; } };
@@ -240,7 +240,7 @@ function createExtensionHarness({
     localStore,
     contextMenuCreates,
     contextMenuCallbacks,
-    stowRequests,
+    holenRequests,
     browserDownloads,
     openPopupCalls,
     logs,
@@ -266,9 +266,9 @@ test('Accepted handoff: forwards metadata, cancels and erases browser download a
   assert.equal(state.suggestCalls, 1, 'suggest() must be called exactly once when Holen accepts');
   assert.equal(state.state, 'erased', 'Browser download should be cancelled and erased');
 
-  const downloads = h.stowRequests.filter(r => r.path === '/v1/download');
+  const downloads = h.holenRequests.filter(r => r.path === '/v1/download');
   assert.equal(downloads.length, 1, 'Exactly one /v1/download request expected');
-  assert.equal(downloads[0].headers['X-Stow-Client'], 'extension');
+  assert.equal(downloads[0].headers['X-Holen-Client'], 'extension');
   assert.equal(downloads[0].headers.Authorization, 'Bearer test-token');
   assert.equal(downloads[0].body.url, 'https://cdn.example.com/v2/archive.zip');
   assert.equal(downloads[0].body.fileName, 'archive.zip');
@@ -283,7 +283,7 @@ test('Denied handoff (401 unpaired, 422 verify rejected, 500 error): calls sugge
     const h = createExtensionHarness({
       fetchHandler: async entry => {
         if (entry.path === '/v1/ping') {
-          return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: false }; } };
+          return { ok: true, status: 200, async json() { return { app: 'Holen', mediaEnabled: false }; } };
         }
         return { ok: false, status, async json() { return { error: `Denied ${status}` }; } };
       },
@@ -303,7 +303,7 @@ test('Denied handoff (401 unpaired, 422 verify rejected, 500 error): calls sugge
 });
 
 test('Offline & unpaired handling: network error, timeout, and missing token all fall back to suggest()', async () => {
-  // 1. Network error (Stow not running)
+  // 1. Network error (Holen not running)
   const hOffline = createExtensionHarness({
     fetchHandler: async () => { throw new TypeError('fetch failed: ECONNREFUSED'); },
   });
@@ -345,10 +345,10 @@ test('Offline & unpaired handling: network error, timeout, and missing token all
   });
   assert.equal(s3.suggestCalls, 1);
   assert.equal(s3.state, 'suggested');
-  assert.equal(hUnpaired.stowRequests.length, 0, 'Should not hit network when authToken is empty');
+  assert.equal(hUnpaired.holenRequests.length, 0, 'Should not hit network when authToken is empty');
 });
 
-test('Capture disabled and non-HTTP URLs bypass Stow and call suggest()', async () => {
+test('Capture disabled and non-HTTP URLs bypass Holen and call suggest()', async () => {
   const hDisabled = createExtensionHarness({
     initialStorage: { capture: false, authToken: 'test-token' },
   });
@@ -358,7 +358,7 @@ test('Capture disabled and non-HTTP URLs bypass Stow and call suggest()', async 
     filename: 'doc.pdf',
   });
   assert.equal(s1.suggestCalls, 1);
-  assert.equal(hDisabled.stowRequests.length, 0);
+  assert.equal(hDisabled.holenRequests.length, 0);
 
   const hBlob = createExtensionHarness();
   const s2 = await hBlob.triggerDownload({
@@ -367,7 +367,7 @@ test('Capture disabled and non-HTTP URLs bypass Stow and call suggest()', async 
     filename: 'export.csv',
   });
   assert.equal(s2.suggestCalls, 1);
-  assert.equal(hBlob.stowRequests.length, 0);
+  assert.equal(hBlob.holenRequests.length, 0);
 });
 
 test('Duplicate handling: concurrent onDeterminingFilename for same item.id should not send duplicate /v1/download', async () => {
@@ -391,7 +391,7 @@ test('Duplicate handling: concurrent onDeterminingFilename for same item.id shou
     h.triggerDownload(item, { waitMs: 60 }),
   ]);
 
-  const dlCalls = h.stowRequests.filter(r => r.path === '/v1/download');
+  const dlCalls = h.holenRequests.filter(r => r.path === '/v1/download');
   assert.equal(dlCalls.length, 1, `Expected 1 /v1/download for duplicate item.id, got ${dlCalls.length}`);
 });
 
@@ -418,7 +418,7 @@ test('Missing item.filename still hands off using URL pathname instead of droppi
     mime: 'application/octet-stream',
   });
 
-  assert.equal(h.stowRequests.filter(r => r.path === '/v1/download').length, 1, 'Expected handoff using URL filename fallback');
+  assert.equal(h.holenRequests.filter(r => r.path === '/v1/download').length, 1, 'Expected handoff using URL filename fallback');
   assert.equal(state.state, 'erased');
 });
 
@@ -450,18 +450,18 @@ test('Context menu & runtime messages: pair, auth rejection, offline openPopup, 
 
   // Context menu click with valid token sends /v1/download
   await h.listeners.contextMenuClicked[0](
-    { menuItemId: 'stow-download', linkUrl: 'https://example.com/ctx.tar.gz', pageUrl: 'https://example.com/' },
+    { menuItemId: 'holen-download', linkUrl: 'https://example.com/ctx.tar.gz', pageUrl: 'https://example.com/' },
     { url: 'https://example.com/' },
   );
-  assert.equal(h.stowRequests.filter(r => r.path === '/v1/download').length, 1);
+  assert.equal(h.holenRequests.filter(r => r.path === '/v1/download').length, 1);
   assert.equal(h.openPopupCalls.length, 0);
 
-  // Context menu click when Stow is offline opens popup
+  // Context menu click when Holen is offline opens popup
   const hOffline = createExtensionHarness({
     fetchHandler: async () => { throw new TypeError('ECONNREFUSED'); },
   });
   await hOffline.listeners.contextMenuClicked[0](
-    { menuItemId: 'stow-download', linkUrl: 'https://example.com/ctx-offline.tar.gz', pageUrl: 'https://example.com/' },
+    { menuItemId: 'holen-download', linkUrl: 'https://example.com/ctx-offline.tar.gz', pageUrl: 'https://example.com/' },
     { url: 'https://example.com/' },
   );
   assert.equal(hOffline.openPopupCalls.length, 1);
@@ -478,14 +478,14 @@ test('Search browser detection and sourceAppOverride work on handoff', async () 
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Search/1.0 Chrome/130.0.0.0 Safari/537.36',
   });
   await hUA.triggerDownload({ id: 1004, url: 'https://example.com/search.pdf', filename: 'search.pdf' });
-  const uaReq = hUA.stowRequests.find(r => r.path === '/v1/download');
+  const uaReq = hUA.holenRequests.find(r => r.path === '/v1/download');
   assert.equal(uaReq.body.sourceApp, 'Search');
 
   const hOverride = createExtensionHarness({
     initialStorage: { capture: true, authToken: 'test-token', sourceAppOverride: 'Search' },
   });
   await hOverride.triggerDownload({ id: 1005, url: 'https://example.com/search2.pdf', filename: 'search2.pdf' });
-  const overrideReq = hOverride.stowRequests.find(r => r.path === '/v1/download');
+  const overrideReq = hOverride.holenRequests.find(r => r.path === '/v1/download');
   assert.equal(overrideReq.body.sourceApp, 'Search');
 
   // Search uses WebKit Safari UA with chrome-extension:// origin
@@ -501,7 +501,7 @@ test('Search browser detection and sourceAppOverride work on handoff', async () 
   });
   assert.equal(clickRes.ok, true);
   assert.equal(clickRes.data.taken, true);
-  const clickReq = hWebKitSearch.stowRequests.find(r => r.path === '/v1/download');
+  const clickReq = hWebKitSearch.holenRequests.find(r => r.path === '/v1/download');
   assert.equal(clickReq.body.sourceApp, 'Search');
   assert.equal(clickReq.body.fileName, 'model.safetensors');
 });
@@ -650,7 +650,7 @@ test('content.js captures download link clicks in Search (WebKit) and falls back
 test('captureProbe takes only Content-Disposition attachments and leaves inline files with the browser', async () => {
   const probeHandler = disposition => async entry => {
     if (entry.path === '/v1/ping') {
-      return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: false }; } };
+      return { ok: true, status: 200, async json() { return { app: 'Holen', mediaEnabled: false }; } };
     }
     if (entry.path === '/v1/download') {
       return { ok: true, status: 200, async json() { return { ok: true }; } };
@@ -681,11 +681,11 @@ test('captureProbe takes only Content-Disposition attachments and leaves inline 
   });
   assert.equal(attachRes.ok, true);
   assert.equal(attachRes.data.taken, true);
-  const attachReq = hAttach.stowRequests.find(r => r.path === '/v1/download');
+  const attachReq = hAttach.holenRequests.find(r => r.path === '/v1/download');
   assert.equal(attachReq.body.url, 'https://example.com/files/report.pdf');
   assert.equal(attachReq.body.fileName, 'report.pdf');
   assert.equal(attachReq.body.sourceApp, 'Search');
-  assert.equal(hAttach.stowRequests.some(r => r.path === '/files/report.pdf'), true, 'disposition probe fetched the file URL');
+  assert.equal(hAttach.holenRequests.some(r => r.path === '/files/report.pdf'), true, 'disposition probe fetched the file URL');
 
   // Inline: browser keeps the download/view; Holen is never asked.
   const hInline = createExtensionHarness({
@@ -700,14 +700,14 @@ test('captureProbe takes only Content-Disposition attachments and leaves inline 
   });
   assert.equal(inlineRes.ok, true);
   assert.equal(inlineRes.data.taken, false);
-  assert.equal(hInline.stowRequests.some(r => r.path === '/v1/download'), false);
+  assert.equal(hInline.holenRequests.some(r => r.path === '/v1/download'), false);
 
   // Probe failure (network error): fall back to the browser, never block it.
   const hProbeFail = createExtensionHarness({
     ...webKitSearch,
     fetchHandler: async entry => {
       if (entry.path === '/v1/ping') {
-        return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: false }; } };
+        return { ok: true, status: 200, async json() { return { app: 'Holen', mediaEnabled: false }; } };
       }
       throw new Error('network down');
     },
@@ -720,7 +720,7 @@ test('captureProbe takes only Content-Disposition attachments and leaves inline 
   });
   assert.equal(failRes.ok, true);
   assert.equal(failRes.data.taken, false);
-  assert.equal(hProbeFail.stowRequests.some(r => r.path === '/v1/download'), false);
+  assert.equal(hProbeFail.holenRequests.some(r => r.path === '/v1/download'), false);
 });
 
 test('content.js probes ambiguous file links in Search and replays inline clicks', async () => {
@@ -1071,7 +1071,7 @@ test('content.js shows a Holen context menu for download links and images in Sea
 test('Safari/WebKit background loads cleanly when Chrome-only APIs are omitted and tags safari-web-extension:// as Safari', async () => {
   const hSafari = createExtensionHarness({
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
-    extensionURL: 'safari-web-extension://com.siddhanth.stow.extension/',
+    extensionURL: 'safari-web-extension://com.siddhanth.holen.extension/',
     omitWebKitUnsupported: true,
   });
 
@@ -1087,7 +1087,7 @@ test('Safari/WebKit background loads cleanly when Chrome-only APIs are omitted a
   });
   assert.equal(res.ok, true);
   assert.equal(res.data.taken, true);
-  const req = hSafari.stowRequests.find(r => r.path === '/v1/download');
+  const req = hSafari.holenRequests.find(r => r.path === '/v1/download');
   assert.equal(req.body.sourceApp, 'Safari');
 });
 
@@ -1102,7 +1102,7 @@ test('Extension sends automatic browserName/instanceID on pair & ping (ignoring 
       }
       if (entry.path === '/v1/ping') {
         if (rejectNextPing) return { ok: false, status: 401, async json() { return { error: 'Unauthorized' }; } };
-        return { ok: true, status: 200, async json() { return { app: 'Stow', mediaEnabled: false }; } };
+        return { ok: true, status: 200, async json() { return { app: 'Holen', mediaEnabled: false }; } };
       }
       return { ok: true, status: 200, async json() { return { ok: true }; } };
     },
@@ -1110,19 +1110,19 @@ test('Extension sends automatic browserName/instanceID on pair & ping (ignoring 
 
   const pairRes = await h.sendRuntimeMessage({ type: 'pair', pairingCode: 'ABCD1234' });
   assert.equal(pairRes.ok, true);
-  const pairReq = h.stowRequests.find(r => r.path === '/v1/pair');
+  const pairReq = h.holenRequests.find(r => r.path === '/v1/pair');
   assert.equal(pairReq.body.browserName, 'Chrome', 'detectBrowserIdentity must ignore sourceAppOverride');
   assert.ok(pairReq.body.instanceID && pairReq.body.instanceID.length >= 8);
-  assert.equal(pairReq.headers['X-Stow-Browser'], 'Chrome');
-  assert.equal(pairReq.headers['X-Stow-Instance'], pairReq.body.instanceID);
+  assert.equal(pairReq.headers['X-Holen-Browser'], 'Chrome');
+  assert.equal(pairReq.headers['X-Holen-Instance'], pairReq.body.instanceID);
   assert.equal(h.localStore.get('instanceID'), pairReq.body.instanceID);
 
   // Heartbeat alarm triggers ping with same stable instanceID
-  assert.equal(h.createdAlarms.some(a => a.name === 'stow-heartbeat'), true);
-  await h.alarmListeners[0]({ name: 'stow-heartbeat' });
-  const pingReq = h.stowRequests.find(r => r.path === '/v1/ping');
-  assert.equal(pingReq.headers['X-Stow-Browser'], 'Chrome');
-  assert.equal(pingReq.headers['X-Stow-Instance'], pairReq.body.instanceID);
+  assert.equal(h.createdAlarms.some(a => a.name === 'holen-heartbeat'), true);
+  await h.alarmListeners[0]({ name: 'holen-heartbeat' });
+  const pingReq = h.holenRequests.find(r => r.path === '/v1/ping');
+  assert.equal(pingReq.headers['X-Holen-Browser'], 'Chrome');
+  assert.equal(pingReq.headers['X-Holen-Instance'], pairReq.body.instanceID);
 
   // Revocation (401) clears stale authToken
   rejectNextPing = true;
@@ -1164,8 +1164,8 @@ test('Search browser is detected as Search even when search-shim spoofs Chrome U
 
   const pingRes = await h.sendRuntimeMessage({ type: 'ping' });
   assert.equal(pingRes.ok, true);
-  const pingReq = h.stowRequests.find(r => r.path === '/v1/ping');
-  assert.equal(pingReq.headers['X-Stow-Browser'], 'Search');
+  const pingReq = h.holenRequests.find(r => r.path === '/v1/ping');
+  assert.equal(pingReq.headers['X-Holen-Browser'], 'Search');
 
   const dlState = await h.triggerDownload({
     id: 701,
@@ -1173,8 +1173,8 @@ test('Search browser is detected as Search even when search-shim spoofs Chrome U
     filename: 'archive.zip',
   });
   assert.equal(dlState.state, 'erased');
-  const dlReq = h.stowRequests.find(r => r.path === '/v1/download');
-  assert.equal(dlReq.headers['X-Stow-Browser'], 'Search');
+  const dlReq = h.holenRequests.find(r => r.path === '/v1/download');
+  assert.equal(dlReq.headers['X-Holen-Browser'], 'Search');
   assert.equal(dlReq.body.sourceApp, 'Search');
 });
 
@@ -1185,19 +1185,19 @@ test('Context menu items are created at startup (no onInstalled needed): separat
   await new Promise(r => setTimeout(r, 10));
   assert.equal(h.localStore.get('contextMenuReady'), true, 'content script told the native item is registered');
   const byId = Object.fromEntries(h.contextMenuCreates.map(item => [item.id, item]));
-  assert.equal(byId['stow-download-file-link'].title, 'Download with Holen');
-  assert.deepEqual(Array.from(byId['stow-download-file-link'].contexts), ['link']);
-  assert.deepEqual(Array.from(byId['stow-download-file-link'].targetUrlPatterns), ['http://*/*', 'https://*/*']);
-  assert.equal(byId['stow-download-file-image'].title, 'Download with Holen');
-  assert.deepEqual(Array.from(byId['stow-download-file-image'].contexts), ['image']);
-  assert.deepEqual(Array.from(byId['stow-download-file-image'].targetUrlPatterns), ['http://*/*', 'https://*/*']);
+  assert.equal(byId['holen-download-file-link'].title, 'Download with Holen');
+  assert.deepEqual(Array.from(byId['holen-download-file-link'].contexts), ['link']);
+  assert.deepEqual(Array.from(byId['holen-download-file-link'].targetUrlPatterns), ['http://*/*', 'https://*/*']);
+  assert.equal(byId['holen-download-file-image'].title, 'Download with Holen');
+  assert.deepEqual(Array.from(byId['holen-download-file-image'].contexts), ['image']);
+  assert.deepEqual(Array.from(byId['holen-download-file-image'].targetUrlPatterns), ['http://*/*', 'https://*/*']);
 });
 
 test('Search keeps the single combined context menu item (live-confirmed native menu path)', async () => {
   const h = createExtensionHarness({ searchShim: true });
   assert.equal(h.contextMenuCreates.length, 1, 'Search registers exactly one combined item');
   const item = h.contextMenuCreates[0];
-  assert.equal(item.id, 'stow-download-file');
+  assert.equal(item.id, 'holen-download-file');
   assert.equal(item.title, 'Download with Holen');
   assert.deepEqual(Array.from(item.contexts), ['link', 'image']);
 });
@@ -1213,7 +1213,7 @@ test('Context menu image click downloads the image URL (srcUrl wins over linkUrl
   const h = createExtensionHarness();
   await h.listeners.contextMenuClicked[0](
     {
-      menuItemId: 'stow-download-file-image',
+      menuItemId: 'holen-download-file-image',
       mediaType: 'image',
       srcUrl: 'https://example.com/assets/holen%20pic.png?width=800',
       linkUrl: 'https://example.com/gallery/page',
@@ -1221,7 +1221,7 @@ test('Context menu image click downloads the image URL (srcUrl wins over linkUrl
     },
     { url: 'https://example.com/gallery/' },
   );
-  const reqs = h.stowRequests.filter(r => r.path === '/v1/download');
+  const reqs = h.holenRequests.filter(r => r.path === '/v1/download');
   assert.equal(reqs.length, 1);
   assert.equal(reqs[0].body.url, 'https://example.com/assets/holen%20pic.png?width=800');
   assert.equal(reqs[0].body.fileName, 'holen pic.png');
@@ -1230,10 +1230,10 @@ test('Context menu image click downloads the image URL (srcUrl wins over linkUrl
   // Plain link click (no mediaType): linkUrl is used, as before.
   const hLink = createExtensionHarness();
   await hLink.listeners.contextMenuClicked[0](
-    { menuItemId: 'stow-download-file-link', linkUrl: 'https://example.com/files/report.pdf', pageUrl: 'https://example.com/' },
+    { menuItemId: 'holen-download-file-link', linkUrl: 'https://example.com/files/report.pdf', pageUrl: 'https://example.com/' },
     { url: 'https://example.com/' },
   );
-  const linkReq = hLink.stowRequests.find(r => r.path === '/v1/download');
+  const linkReq = hLink.holenRequests.find(r => r.path === '/v1/download');
   assert.equal(linkReq.body.url, 'https://example.com/files/report.pdf');
   assert.equal(linkReq.body.fileName, 'report.pdf');
 });
@@ -1259,20 +1259,20 @@ test('video overlay button is Option A: flat dark tile, amber needle, auto-hide'
   assert.match(contentSource, /exitGraceTimer = setTimeout\(\(\) => \{ exitGraceTimer = null; update\(\); \}, 120\)/);
 });
 
-if (process.env.STOW_TEST_PORT) {
+if (process.env.HOLEN_TEST_PORT) {
   test('Pair and capture via the live Swift server', async () => {
-    const port = Number(process.env.STOW_TEST_PORT);
+    const port = Number(process.env.HOLEN_TEST_PORT);
     const h = createExtensionHarness({
       initialStorage: {capture:true}, cookies: [],
       fetchHandler: (req, init) => fetch('http://127.0.0.1:' + port + req.path, {
-        ...init, headers: {...init.headers, Origin: process.env.STOW_TEST_ORIGIN}
+        ...init, headers: {...init.headers, Origin: process.env.HOLEN_TEST_ORIGIN}
       })
     });
     const paired = await h.sendRuntimeMessage({type:'pair', pairingCode: readFileSync(0,'utf8').trim()});
     assert.equal(paired.ok, true, 'Pairing failed');
-    const result = await h.triggerDownload({id:901, url:process.env.STOW_TEST_URL,
+    const result = await h.triggerDownload({id:901, url:process.env.HOLEN_TEST_URL,
       mime:'application/octet-stream'}, {waitMs:3000});
     assert.equal(result.state, 'erased');
-    assert.equal(h.stowRequests.filter(req => req.path === '/v1/download').length,1);
+    assert.equal(h.holenRequests.filter(req => req.path === '/v1/download').length,1);
   });
 }

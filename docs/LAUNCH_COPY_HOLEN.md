@@ -138,7 +138,7 @@ macOS 14+ → [link]
 ### Thread (5 tweets)
 
 **1/5**  
-Holen (formerly Stow/Whisk) is now ready for early adopters. It's a download manager + automatic organizer for macOS. The core idea: downloads shouldn't be a junk drawer.
+Holen is now ready for early adopters. It's a download manager + automatic organizer for macOS. The core idea: downloads shouldn't be a junk drawer.
 
 **2/5**  
 What's working today (verified in isolated tests):
@@ -165,7 +165,7 @@ Privacy & pricing:
 Download (unsigned dev build for now): [GitHub Releases link]  
 Signed & notarized .dmg coming after final QA.  
 Feedback welcome — reply here or open an issue.  
-Built on @rizaardiyanto1412's MDM (MIT). Amber icon by @rooh.  
+Built on @rizaardiyanto1412's MIT-licensed download engine. Amber icon by @rooh.  
 
 #Holen #MacApps #DownloadManager #PrivacyFirst
 
@@ -190,7 +190,7 @@ No cloud, no telemetry, no subscription. Core free. Unlock = AI sorting + models
 ### Feature Status Legend
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Multi-connection downloads | ✅ Verified | Core MDM functionality |
+| Multi-connection downloads | ✅ Verified | Core Holen functionality |
 | yt-dlp / ffmpeg video downloads | ✅ Verified | Optional toggle ("Media") |
 | Offline sorting rules (Layer 1) | ✅ Verified | Default ON, instant |
 | On-device AI sorting (Layer 2) | 🔄 Beta | Branch `feat/onboarding-ai-defaults`; downloader + runner done; `llama-cli` helper not bundled |
