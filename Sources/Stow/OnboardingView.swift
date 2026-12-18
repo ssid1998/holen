@@ -1928,7 +1928,7 @@ private struct DockSpotlightStage: View {
     let palette: OnbPalette
     let scheme: ColorScheme
 
-    @State private var fanShown = false
+    @State private var gridShown = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -1950,9 +1950,9 @@ private struct DockSpotlightStage: View {
                     .frame(width: max(geo.size.width - 52, 300), height: max(geo.size.height - 34, 200))
                     .offset(x: 26, y: 34)
 
-                // Fan of recent sorted files rising from the Holen tile, Dock centred below it
-                VStack(spacing: 4) {
-                    fanView
+                // Grid preview of recent sorted files above the centred Dock
+                VStack(spacing: 10) {
+                    gridCard
                     macDock
                 }
                 .frame(width: 242)
@@ -1960,10 +1960,10 @@ private struct DockSpotlightStage: View {
                 .padding(.bottom, 20)
                 .onAppear {
                     if reduceMotion {
-                        fanShown = true
+                        gridShown = true
                     } else {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                            withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) { fanShown = true }
+                            withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) { gridShown = true }
                         }
                     }
                 }
@@ -2065,82 +2065,60 @@ private struct DockSpotlightStage: View {
         .accessibilityHidden(true)
     }
 
-    // Real Dock fan: items rise from the Holen tile, nearest first, pill labels to the left.
-    // Icons are the system's own file-type and folder icons.
-    private struct FanEntry {
-        let name: String
-        let utType: UTType?
-        let isFolder: Bool
-        let distance: Int // 0 = nearest the tile
-
-        var icon: NSImage {
-            if isFolder {
-                return NSWorkspace.shared.icon(forFile: NSHomeDirectory() + "/Documents")
+    // Dock grid preview of the Holen stack: recent sorted files in a card
+    // sitting just above the Dock. Icons are the system's own file-type icons.
+    private var gridCard: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Holen")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(Color(hex: "F5F5F7"))
+                Spacer()
+                Text("Recent sorted files")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color(hex: "A1A1A6"))
             }
-            if let utType {
-                return NSWorkspace.shared.icon(for: utType)
-            }
-            return NSWorkspace.shared.icon(forFile: "/tmp")
-        }
-    }
-
-    private var fanEntries: [FanEntry] {
-        [
-            FanEntry(name: "Holen-Internal.dmg", utType: UTType("com.apple.disk-image"), isFolder: false, distance: 0),
-            FanEntry(name: "Invoice-2026.pdf", utType: .pdf, isFolder: false, distance: 1),
-            FanEntry(name: "mockup-v2.png", utType: .png, isFolder: false, distance: 2),
-            FanEntry(name: "Documents", utType: nil, isFolder: true, distance: 3),
-            FanEntry(name: "Archives", utType: nil, isFolder: true, distance: 4),
-        ]
-    }
-
-    private var fanView: some View {
-        VStack(spacing: -5) {
-            fanRow(distance: 5) {
-                fanLabel("More in Finder")
-            }
-            ForEach(fanEntries.reversed(), id: \.name) { entry in
-                fanRow(distance: entry.distance) {
-                    HStack(spacing: 8) {
-                        fanLabel(entry.name)
-                        Image(nsImage: entry.icon)
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                            .frame(width: 28, height: 28)
-                            .shadow(color: .black.opacity(0.45), radius: 5, y: 3)
-                    }
-                }
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 1)
+                .padding(.vertical, 8)
+            HStack(spacing: 6) {
+                gridItem(name: "Invoice-2026.pdf", utType: .pdf)
+                gridItem(name: "mockup-v2.png", utType: .png)
+                gridItem(name: "Holen-Internal.dmg", utType: UTType("com.apple.disk-image") ?? .data)
             }
         }
-        .frame(width: 242, alignment: .trailing)
+        .padding(12)
+        .frame(width: 232)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color(hex: "222226").opacity(0.94)))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.16), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 12, y: 8)
+        .offset(x: 12, y: gridShown ? 0 : 14)
+        .opacity(gridShown ? 1 : 0)
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.85).delay(0.45),
+            value: gridShown
+        )
         .accessibilityHidden(true)
     }
 
-    // One fan row: right edge sits over the Holen tile (65pt in from the trailing
-    // edge of the 242pt-wide column), tilting further as it rises, like the real fan.
-    private func fanRow<Content: View>(distance: Int, @ViewBuilder content: () -> Content) -> some View {
-        content()
-            .padding(.trailing, 65)
-            .rotationEffect(.degrees(Double(distance) * 3), anchor: .bottomTrailing)
-            .offset(x: -Double(distance) * 4, y: fanShown ? 0 : 30)
-            .opacity(fanShown ? 1 : 0)
-            .animation(
-                reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.82).delay(0.45 + Double(distance) * 0.07),
-                value: fanShown
-            )
-    }
-
-    private func fanLabel(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(Capsule().fill(Color(hex: "2C2C30").opacity(0.97)))
-            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
-            .shadow(color: .black.opacity(0.4), radius: 6, y: 3)
-            .fixedSize()
+    private func gridItem(name: String, utType: UTType) -> some View {
+        VStack(spacing: 5) {
+            Image(nsImage: NSWorkspace.shared.icon(for: utType))
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 42, height: 42)
+                .shadow(color: .black.opacity(0.4), radius: 5, y: 3)
+            Text(name)
+                .font(.system(size: 9.5))
+                .foregroundStyle(Color(hex: "E5E5EA"))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 66)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityHidden(true)
     }
 
     private var macDock: some View {
