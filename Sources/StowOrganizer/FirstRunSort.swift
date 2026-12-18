@@ -36,8 +36,9 @@ public struct FirstRunStayedItem: Equatable, Sendable {
 
 /// Read-only full-root census of a Downloads folder for first-run setup.
 /// Invariant: totalFoundCount == sortableCount + stayedCount, where
-/// sortable files are exactly those covered by proposals (up to five
-/// named folders plus Others when unrecognized files exist). Existing
+/// sortable files are exactly those covered by proposals (up to nine
+/// named folders plus Others, which also receives any overflow
+/// categories beyond the cap). Existing
 /// subfolders and their contents are never counted as files.
 public struct FirstRunCensus: Equatable, Sendable {
     public let rootURL: URL
@@ -78,8 +79,12 @@ public struct FirstRunCensus: Equatable, Sendable {
 /// Performs zero writes and creates zero folders.
 public enum FirstRunCensusBuilder {
     public static let maximumEntries = 20_000
-    public static let maximumProposals = 5
-    public static let recentWindow: TimeInterval = 60
+    public static let maximumProposals = 9
+    // Files modified more recently than this are not proposed (they may
+    // still be downloading). Kept short because the safety gate re-checks
+    // stability and cooldown at preview/apply time regardless; a longer
+    // window stranded just-downloaded files in the proposal-stage list.
+    public static let recentWindow: TimeInterval = 15
     public static let mediaBucketKey = "__media__"
     public static let othersBucketKey = "__others__"
 
@@ -223,9 +228,19 @@ public enum FirstRunCensusBuilder {
             }
         let top = namedCandidates.prefix(maximumProposals)
         let overflow = namedCandidates.dropFirst(maximumProposals)
+        // Categories beyond the proposal cap tidy into the Others
+        // catch-all instead of stranding in the Downloads root (their
+        // classifier destinations ride on the Others proposal so the
+        // sort maps them there when Others is ticked). Small subject
+        // categories like Invoices/Screenshots overflowed here under the
+        // old five-folder cap and stayed behind.
+        var overflowDestinations: [String] = []
         for (_, bucket) in overflow {
+            for destination in bucket.destinations where !overflowDestinations.contains(destination) {
+                overflowDestinations.append(destination)
+            }
             for file in bucket.files {
-                stayed.append(FirstRunStayedItem(fileName: file.name, reason: "Not in the proposed folders — left in Downloads"))
+                addToBucket(key: othersBucketKey, destination: "", name: file.name, modified: file.modified)
             }
         }
 
@@ -251,7 +266,7 @@ public enum FirstRunCensusBuilder {
             proposals.append(FirstRunProposal(
                 id: othersBucketKey,
                 name: existing ?? "Others",
-                classifierDestinations: [],
+                classifierDestinations: overflowDestinations,
                 count: others.count,
                 examples: others.examples,
                 isOthers: true,

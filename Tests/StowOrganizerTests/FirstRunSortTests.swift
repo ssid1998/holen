@@ -164,6 +164,57 @@ final class FirstRunCensusTests: XCTestCase {
         XCTAssertEqual(census.totalFoundCount, census.sortableCount + census.stayedCount)
     }
 
+    func testSmallSubjectFoldersAreProposedNotStranded() async throws {
+        // Regression (live report): with the old five-folder proposal cap,
+        // single-file subject categories (Invoices, Screenshots) ranked
+        // below the big by-type buckets, overflowed, and stayed in
+        // Downloads as "Not in the proposed folders".
+        let sandbox = try FirstRunSandbox()
+        defer { sandbox.cleanup() }
+        for i in 0..<30 { try sandbox.writeFile(name: "doc-\(i).pdf") }
+        for i in 0..<20 { try sandbox.writeFile(name: "img-\(i).png") }
+        for i in 0..<10 { try sandbox.writeFile(name: "pack-\(i).zip") }
+        try sandbox.writeFile(name: "installer.dmg")
+        try sandbox.writeFile(name: "invoice.pdf")
+        try sandbox.writeFile(name: "Screenshot 2026-01-01 at 1.1.1 PM.png")
+        try sandbox.writeFile(name: "voice-note.opus")
+        try sandbox.writeFile(name: "script.py")
+
+        let census = try FirstRunCensusBuilder.census(in: sandbox.downloads, now: Date())
+        XCTAssertEqual(census.stayedCount, 0)
+        XCTAssertEqual(census.sortableCount, census.totalFoundCount)
+        XCTAssertEqual(census.proposals.first(where: { $0.name == "Invoices" })?.count, 1)
+        XCTAssertEqual(census.proposals.first(where: { $0.name == "Screenshots" })?.count, 1)
+        XCTAssertFalse(census.stayedItems.contains(where: { $0.fileName == "invoice.pdf" }))
+        XCTAssertFalse(census.stayedItems.contains(where: { $0.fileName.contains("Screenshot") }))
+    }
+
+    func testOverflowCategoriesTidyIntoOthersProposal() async throws {
+        // More named categories than the proposal cap: the overflow
+        // category is counted into Others (not stranded), and its
+        // classifier destination rides on the Others proposal so the
+        // sort can map it there when Others is ticked.
+        let sandbox = try FirstRunSandbox()
+        defer { sandbox.cleanup() }
+        var rules: [ClassificationRule] = []
+        for i in 1...10 {
+            let dest = String(format: "Cat%02d", i)
+            rules.append(ClassificationRule(name: dest, destinationFolder: dest, fileExtension: "ext\(i)"))
+            try sandbox.writeFile(name: "file-\(i).ext\(i)")
+        }
+        try sandbox.writeFile(name: "unknown-one.xyzzy")
+        var config = Layer1Configuration.default
+        config.userRules = rules
+
+        let census = try FirstRunCensusBuilder.census(in: sandbox.downloads, configuration: config, now: Date())
+        XCTAssertEqual(census.stayedCount, 0)
+        XCTAssertEqual(census.sortableCount, 11)
+        XCTAssertEqual(census.proposals.filter { !$0.isOthers }.count, 9)
+        let others = try XCTUnwrap(census.proposals.first(where: \.isOthers))
+        XCTAssertEqual(others.count, 2)
+        XCTAssertTrue(others.classifierDestinations.contains("Cat10"))
+    }
+
     func testInitialSortBatchUndoSurvivesRestartAndChangedFileIsLeftInPlace() async throws {
         let sandbox = try FirstRunSandbox()
         defer { sandbox.cleanup() }

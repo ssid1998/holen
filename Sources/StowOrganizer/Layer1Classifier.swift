@@ -357,7 +357,7 @@ public struct Layer1Configuration: Codable, Equatable, Sendable {
     /// Layer 2 AI to guess at (an explicit user rule still wins).
     public static let mediaFileExtensions: Set<String> = [
         "mp4", "mov", "mkv", "avi", "webm", "m4v",
-        "mp3", "wav", "flac", "aac", "m4a", "ogg",
+        "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma", "aiff", "aif",
     ]
 
     /// Video endings for the Video file-kind predicate (.ts stays Code,

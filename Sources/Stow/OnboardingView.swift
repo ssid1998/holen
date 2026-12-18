@@ -104,7 +104,6 @@ struct OnboardingView: View {
     @State private var pendingDropJobs: [DropJob] = []
     @State private var activeDrops: [ActiveDrop] = []
     @State private var dropPumpRunning = false
-    @State private var animatedDropCount = 0
     @State private var pulseFolder: String?
     @State private var latestMovedFileName = ""
     @State private var showAllTidyToast = false
@@ -1310,6 +1309,14 @@ struct OnboardingView: View {
             let chosen = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
             if draft.isOthers {
                 othersName = chosen
+                // Overflow categories (more named folders than the census
+                // proposal cap) were counted into Others at census time.
+                // Map their classifier destinations to the chosen Others
+                // folder so they tidy there when Others is ticked and stay
+                // put when it is not.
+                for destination in draft.classifierDestinations {
+                    mappings[destination] = chosen
+                }
             } else if draft.isAdded {
                 mappings[chosen] = chosen
             } else {
@@ -1336,7 +1343,6 @@ struct OnboardingView: View {
         pendingDropJobs = []
         activeDrops = []
         pulseFolder = nil
-        animatedDropCount = 0
         dropPumpRunning = false
 
         Task {
@@ -1437,8 +1443,11 @@ struct OnboardingView: View {
             return
         }
 
-        if animatedDropCount < 12 {
-            animatedDropCount += 1
+        // Rolling cap, not a lifetime cap: while the pump has room, show a
+        // fresh flying card; beyond that, count the move immediately. The
+        // old lifetime cap (first 12 moves only) looked broken on large
+        // sorts — cards stopped entirely while folder counts kept rising.
+        if activeDrops.count + pendingDropJobs.count < 4 {
             pendingDropJobs.append(DropJob(fileName: fileName, folder: folder, bucketIndex: index))
             if !dropPumpRunning {
                 dropPumpRunning = true

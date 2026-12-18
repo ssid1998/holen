@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 public struct SafetyGateConfiguration: Equatable, Sendable {
     public var knownDownloadCooldown: TimeInterval
@@ -339,19 +340,46 @@ public actor SafetyGate {
         return keys
     }
 
+    private static let snapshotLog = Logger(subsystem: "com.siddhanth.stow", category: "sort")
+
     /// `openFileIdentitiesSnapshot()` that proves itself before being trusted:
-    /// the enumeration must contain this process's own executable identity
-    /// (always held open by the kernel) and a sane number of entries. If the
-    /// platform redacts vnode info for this process (observed in restricted /
-    /// sandboxed contexts), returns `nil` so callers fall back to the exact
-    /// per-file `proc_listpidspath` check.
+    /// the enumeration must contain a probe file this process holds open
+    /// itself (or, failing that, this process's own executable identity,
+    /// always held open by the kernel) plus a sane number of entries. The
+    /// probe file matters: checking only the executable's on-disk identity
+    /// fails when the app bundle was replaced while an older copy kept
+    /// running — the kernel then holds the old inode, not the path's — and
+    /// validation wrongly fell back to the slow per-file scan (observed
+    /// live: a 333-file preview taking 64s). If the platform redacts vnode
+    /// info for this process (observed in restricted/sandboxed contexts),
+    /// returns `nil` so callers fall back to the exact per-file
+    /// `proc_listpidspath` check.
     public static func validatedOpenSnapshot() -> Set<String>? {
         let snapshot = openFileIdentitiesSnapshot()
-        guard snapshot.count > 50,
-              let executable = CommandLine.arguments.first,
-              let fingerprint = try? FileFingerprint.inspect(URL(fileURLWithPath: executable)).fingerprint,
-              snapshot.contains(identityKey(volumeID: fingerprint.volumeID, inode: fingerprint.inode))
-        else { return nil }
+        var probeFound = false
+        let probeURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("holen-snapshot-probe-\(UUID().uuidString)")
+        if FileManager.default.createFile(atPath: probeURL.path, contents: Data([0])) {
+            defer { try? FileManager.default.removeItem(at: probeURL) }
+            let fd = open(probeURL.path, O_RDONLY)
+            if fd >= 0 {
+                defer { close(fd) }
+                var info = stat()
+                if fstat(fd, &info) == 0 {
+                    probeFound = snapshot.contains(identityKey(volumeID: UInt64(info.st_dev), inode: UInt64(info.st_ino)))
+                }
+            }
+        }
+        let executableFound: Bool = {
+            guard let executable = CommandLine.arguments.first,
+                  let fingerprint = try? FileFingerprint.inspect(URL(fileURLWithPath: executable)).fingerprint
+            else { return false }
+            return snapshot.contains(identityKey(volumeID: fingerprint.volumeID, inode: fingerprint.inode))
+        }()
+        guard snapshot.count > 50, probeFound || executableFound else {
+            snapshotLog.notice("open-file snapshot fallback entries=\(snapshot.count) probeFound=\(probeFound) executableFound=\(executableFound)")
+            return nil
+        }
         return snapshot
     }
 
