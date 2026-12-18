@@ -3,6 +3,7 @@ import MDMCore
 import StowAppSupport
 import StowOrganizer
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 
 // MARK: - Onboarding v2 (620 × 520 single-window setup)
@@ -1927,6 +1928,9 @@ private struct DockSpotlightStage: View {
     let palette: OnbPalette
     let scheme: ColorScheme
 
+    @State private var fanShown = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
@@ -1939,32 +1943,30 @@ private struct DockSpotlightStage: View {
                     ],
                     startPoint: .top, endPoint: .bottom
                 )
-                RadialGradient(colors: [Color(hex: "F59E0B").opacity(0.50), .clear], center: .center, startRadius: 0, endRadius: 250)
-                    .frame(width: 520, height: 300)
-                    .position(x: geo.size.width * 0.82, y: geo.size.height * 0.16)
-                RadialGradient(colors: [Color(hex: "B45309").opacity(0.34), .clear], center: .center, startRadius: 0, endRadius: 210)
-                    .frame(width: 420, height: 260)
-                    .position(x: geo.size.width * 0.18, y: geo.size.height * 0.08)
 
-                // Mac screen corner
+                // Mac screen, inset evenly so the Dock can sit centred on the "desktop"
+                // (top inset keeps the fake menu bar clear of the real traffic lights)
                 macBezel
-                    .frame(width: max(geo.size.width + 22 - 30, 300), height: max(geo.size.height - 28 - 6, 200))
-                    .offset(x: -22, y: 28)
+                    .frame(width: max(geo.size.width - 52, 300), height: max(geo.size.height - 34, 200))
+                    .offset(x: 26, y: 34)
 
-                // Fanned recent sorted files + Dock, positioned in stage space
-                Color.clear
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .overlay(alignment: .topTrailing) {
-                        fanPopup
-                            .frame(width: 224)
-                            .padding(.trailing, 64)
-                            .padding(.top, 58)
+                // Fan of recent sorted files rising from the Holen tile, Dock centred below it
+                VStack(spacing: 4) {
+                    fanView
+                    macDock
+                }
+                .frame(width: 242)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .padding(.bottom, 20)
+                .onAppear {
+                    if reduceMotion {
+                        fanShown = true
+                    } else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            withAnimation(.spring(response: 0.5, dampingFraction: 0.82)) { fanShown = true }
+                        }
                     }
-                    .overlay(alignment: .bottomTrailing) {
-                        macDock
-                            .padding(.trailing, 46)
-                            .padding(.bottom, 14)
-                    }
+                }
 
                 // Smooth blend into the copy area
                 LinearGradient(
@@ -1975,7 +1977,7 @@ private struct DockSpotlightStage: View {
                     ],
                     startPoint: .top, endPoint: .bottom
                 )
-                .frame(height: 22)
+                .frame(height: 16)
                 .frame(maxWidth: .infinity)
                 .frame(maxHeight: .infinity, alignment: .bottom)
                 .allowsHitTesting(false)
@@ -2026,6 +2028,7 @@ private struct DockSpotlightStage: View {
             }
             .allowsHitTesting(false)
 
+            fakeMenuBar
         }
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .background(
@@ -2039,134 +2042,189 @@ private struct DockSpotlightStage: View {
         .shadow(color: .black.opacity(0.55), radius: 22, y: 14)
     }
 
-    private var fanPopup: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Holen")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(Color(hex: "F5F5F7"))
-                Spacer()
-                Text("Recent sorted files")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(Color(hex: "A1A1A6"))
-            }
-            .padding(.horizontal, 2)
-            .padding(.bottom, 6)
-            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-            HStack(spacing: 4) {
-                fanItem(badge: "PDF", badgeColor: Color(hex: "DC2626"), name: "Invoice-2026.pdf") {
-                    VStack(spacing: 2.5) {
-                        RoundedRectangle(cornerRadius: 1).fill(Color(hex: "C7C7CC")).frame(width: 20, height: 2.5)
-                        RoundedRectangle(cornerRadius: 1).fill(Color(hex: "C7C7CC")).frame(width: 13, height: 2.5)
-                    }
-                }
-                fanItem(badge: nil, badgeColor: .clear, name: "mockup-v2.png") {
-                    Image(systemName: "photo")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white)
-                }
-                fanItem(badge: "DMG", badgeColor: Color(hex: "475569"), name: "Holen-1.0.dmg") {
-                    EmptyView()
-                }
-            }
-            .padding(.top, 7)
+    private var fakeMenuBar: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "applelogo")
+                .font(.system(size: 10, weight: .semibold))
+            Text("Holen")
+                .font(.system(size: 10.5, weight: .bold))
+            Text("File").font(.system(size: 10.5))
+            Text("Edit").font(.system(size: 10.5))
+            Spacer()
+            Image(systemName: "wifi")
+                .font(.system(size: 9, weight: .semibold))
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 9, weight: .semibold))
+            Text("Fri 18 Dec  2:14 AM")
+                .font(.system(size: 9.5, weight: .medium))
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 13).fill(Color(hex: "222226").opacity(0.94)))
-        .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.white.opacity(0.16), lineWidth: 1))
-        .shadow(color: .black.opacity(0.45), radius: 12, y: 8)
+        .foregroundStyle(Color(hex: "E5E5EA").opacity(0.88))
+        .padding(.horizontal, 12)
+        .frame(height: 20)
+        .background(Color.black.opacity(0.30))
+        .accessibilityHidden(true)
     }
 
-    private func fanItem<Art: View>(
-        badge: String?, badgeColor: Color, name: String, @ViewBuilder art: () -> Art
-    ) -> some View {
-        VStack(spacing: 4) {
-            ZStack {
-                if badge == "DMG" {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(LinearGradient(colors: [Color(hex: "E5E7EB"), Color(hex: "CBD5E1")], startPoint: .top, endPoint: .bottom))
-                } else if badge == nil {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(LinearGradient(colors: [Color(hex: "38BDF8"), Color(hex: "2563EB")], startPoint: .topLeading, endPoint: .bottomTrailing))
-                } else {
-                    RoundedRectangle(cornerRadius: 6).fill(Color(hex: "F5F5F7"))
-                }
-                VStack(spacing: 2) {
-                    art()
-                    if let badge {
-                        Text(badge)
-                            .font(.system(size: 6.5, weight: .heavy))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 3)
-                            .padding(.vertical, 1)
-                            .background(RoundedRectangle(cornerRadius: 2).fill(badgeColor))
+    // Real Dock fan: items rise from the Holen tile, nearest first, pill labels to the left.
+    // Icons are the system's own file-type and folder icons.
+    private struct FanEntry {
+        let name: String
+        let utType: UTType?
+        let isFolder: Bool
+        let distance: Int // 0 = nearest the tile
+
+        var icon: NSImage {
+            if isFolder {
+                return NSWorkspace.shared.icon(forFile: NSHomeDirectory() + "/Documents")
+            }
+            if let utType {
+                return NSWorkspace.shared.icon(for: utType)
+            }
+            return NSWorkspace.shared.icon(forFile: "/tmp")
+        }
+    }
+
+    private var fanEntries: [FanEntry] {
+        [
+            FanEntry(name: "Holen-Internal.dmg", utType: UTType("com.apple.disk-image"), isFolder: false, distance: 0),
+            FanEntry(name: "Invoice-2026.pdf", utType: .pdf, isFolder: false, distance: 1),
+            FanEntry(name: "mockup-v2.png", utType: .png, isFolder: false, distance: 2),
+            FanEntry(name: "Documents", utType: nil, isFolder: true, distance: 3),
+            FanEntry(name: "Archives", utType: nil, isFolder: true, distance: 4),
+        ]
+    }
+
+    private var fanView: some View {
+        VStack(spacing: -5) {
+            fanRow(distance: 5) {
+                fanLabel("More in Finder")
+            }
+            ForEach(fanEntries.reversed(), id: \.name) { entry in
+                fanRow(distance: entry.distance) {
+                    HStack(spacing: 8) {
+                        fanLabel(entry.name)
+                        Image(nsImage: entry.icon)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .frame(width: 28, height: 28)
+                            .shadow(color: .black.opacity(0.45), radius: 5, y: 3)
                     }
                 }
-                .padding(4)
             }
-            .frame(width: 42, height: 46)
-            .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
-            Text(name)
-                .font(.system(size: 8))
-                .foregroundStyle(Color(hex: "E5E5EA"))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 62)
         }
-        .frame(maxWidth: .infinity)
+        .frame(width: 242, alignment: .trailing)
+        .accessibilityHidden(true)
+    }
+
+    // One fan row: right edge sits over the Holen tile (65pt in from the trailing
+    // edge of the 242pt-wide column), tilting further as it rises, like the real fan.
+    private func fanRow<Content: View>(distance: Int, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(.trailing, 65)
+            .rotationEffect(.degrees(Double(distance) * 3), anchor: .bottomTrailing)
+            .offset(x: -Double(distance) * 4, y: fanShown ? 0 : 30)
+            .opacity(fanShown ? 1 : 0)
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.82).delay(0.45 + Double(distance) * 0.07),
+                value: fanShown
+            )
+    }
+
+    private func fanLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(Color(hex: "2C2C30").opacity(0.97)))
+            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+            .shadow(color: .black.opacity(0.4), radius: 6, y: 3)
+            .fixedSize()
     }
 
     private var macDock: some View {
-        HStack(spacing: 7) {
+        HStack(alignment: .bottom, spacing: 8) {
             ForEach(Self.dockApps.prefix(2), id: \.id) { app in
-                Image(nsImage: NSWorkspace.shared.icon(forFile: app.appURL.path))
+                dockItem(running: true) {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.appURL.path))
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: 32, height: 32)
+                }
+            }
+            dockSeparator
+            dockItem(running: false) {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: "/Applications"))
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
-                    .frame(width: 28, height: 28)
-                    .accessibilityHidden(true)
+                    .frame(width: 32, height: 32)
             }
-            Image(nsImage: NSWorkspace.shared.icon(forFile: "/Applications"))
-                .resizable()
-                .interpolation(.high)
-                .scaledToFit()
-                .frame(width: 30, height: 30)
-                .accessibilityHidden(true)
-            Rectangle().fill(Color.white.opacity(0.22)).frame(width: 1, height: 24)
-            HolenFolderTile()
-                .frame(width: 32, height: 32)
-                .scaleEffect(1.08)
-                .offset(y: -3)
-                .shadow(color: Color(hex: "F59E0B").opacity(0.6), radius: 8)
-                .accessibilityHidden(true)
-                .overlay(alignment: .top) {
-                    Text("Holen")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .frame(height: 18)
-                        .background(Capsule().fill(Color(hex: "2A2A2E").opacity(0.96)))
-                        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
-                        .fixedSize()
-                        .offset(y: -22)
-                        .accessibilityHidden(true)
-                }
-            ZStack {
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(Color(hex: "3F3F46"))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.14), lineWidth: 1))
-                Image(systemName: "trash")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Color(hex: "D4D4D8"))
+            dockItem(running: true) {
+                HolenFolderTile()
+                    .frame(width: 34, height: 34)
+                    .scaleEffect(1.15)
+                    .offset(y: -4)
+                    .shadow(color: Color(hex: "F59E0B").opacity(0.6), radius: 8)
             }
-            .frame(width: 28, height: 30)
-            .accessibilityHidden(true)
+            dockSeparator
+            dockItem(running: false) {
+                // The actual system Trash icon (full or empty, whichever macOS shows)
+                Image(nsImage: realTrashIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 34, height: 34)
+            }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 44)
-        .background(RoundedRectangle(cornerRadius: 13).fill(Color(hex: "26262A").opacity(0.84)))
-        .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.white.opacity(0.16), lineWidth: 1))
-        .shadow(color: .black.opacity(0.4), radius: 12, y: 6)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.ultraThinMaterial))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.22), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 7)
+        .accessibilityHidden(true)
+    }
+
+    private func dockItem<Content: View>(running: Bool, @ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 2) {
+            content()
+            Circle()
+                .fill(Color.white.opacity(running ? 0.85 : 0))
+                .frame(width: 3.5, height: 3.5)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var dockSeparator: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.25))
+            .frame(width: 1, height: 26)
+            .padding(.bottom, 6)
+            .accessibilityHidden(true)
+    }
+
+    // The actual Dock bin artwork shipped inside Dock.app, empty or full
+    // to match the user's real Trash. Falls back to the Trash folder icon.
+    private var realTrashIcon: NSImage {
+        guard let trashPath = FileManager.default.urls(for: .trashDirectory, in: .userDomainMask).first?.path else {
+            return NSWorkspace.shared.icon(forFile: "/tmp")
+        }
+        // Listing ~/.Trash can fail for a fresh app identity on modern macOS
+        // (protected directory); when the state is unreadable, show the full bin,
+        // which matches most Docks and never a wrongly-empty one.
+        let isEmpty = (try? FileManager.default.contentsOfDirectory(atPath: trashPath).isEmpty) ?? false
+        let base = "/System/Library/CoreServices/Dock.app/Contents/Resources/"
+        let candidates = isEmpty
+            ? ["trashempty@2x.png", "trashempty.png"]
+            : ["trashfull@2x.png", "trashfull.png", "trashempty@2x.png"]
+        for candidate in candidates {
+            if let image = NSImage(contentsOfFile: base + candidate) {
+                return image
+            }
+        }
+        return NSWorkspace.shared.icon(forFile: trashPath)
     }
 
     private static let dockApps: [InstalledBrowser] = {
