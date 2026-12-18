@@ -77,6 +77,19 @@ public enum BrowserConnectionState: Equatable, Sendable {
             return false
         }
     }
+
+    /// Display ordering tier for browser lists: connected browsers first,
+    /// then paired-but-inactive, checking (transient), not connected, and
+    /// setup unavailable last.
+    public var displayPriority: Int {
+        switch self {
+        case .connected: return 0
+        case .pairedInactive: return 1
+        case .checking: return 2
+        case .notConnected: return 3
+        case .setupUnavailable: return 4
+        }
+    }
 }
 
 public struct BrowserRowModel: Identifiable, Equatable, Sendable {
@@ -160,7 +173,7 @@ public enum BrowserCatalog {
             shortName: "Safari",
             engine: .safari,
             extensionsPage: nil,
-            supportsDirectSetup: false,
+            supportsDirectSetup: true,
             aliases: ["safari"]
         ),
     ]
@@ -304,6 +317,21 @@ public enum BrowserCatalog {
         }
 
         return rows
+    }
+
+    /// Connected browsers sort to the top of the browser list (paired but
+    /// inactive next, then not-connected and unavailable). The ordering is
+    /// stable: rows within the same tier keep their catalog order, so the
+    /// 1-second refresh never shuffles unrelated rows, and a browser that
+    /// just connected moves to the top on its own.
+    public static func sortedForDisplay(_ rows: [BrowserRowModel]) -> [BrowserRowModel] {
+        rows.enumerated()
+            .sorted { lhs, rhs in
+                let lp = lhs.element.state.displayPriority
+                let rp = rhs.element.state.displayPriority
+                return lp != rp ? lp < rp : lhs.offset < rhs.offset
+            }
+            .map(\.element)
     }
 }
 

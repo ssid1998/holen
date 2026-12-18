@@ -1458,7 +1458,7 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
         XCTAssertEqual(rowsNow.first { $0.id == "com.google.Chrome" }?.state, .connected(activeCount: 2, totalCount: 2))
         XCTAssertEqual(rowsNow.first { $0.id == "com.officecommun.search" }?.state, .connected(activeCount: 1, totalCount: 1))
         XCTAssertEqual(rowsNow.first { $0.id == "com.brave.Browser" }?.state, .notConnected)
-        XCTAssertEqual(rowsNow.first { $0.id == "com.apple.Safari" }?.state, .setupUnavailable)
+        XCTAssertEqual(rowsNow.first { $0.id == "com.apple.Safari" }?.state, .notConnected)
 
         // Past active window -> Paired · Not active (never lost)
         let rowsLater = BrowserCatalog.resolveRows(
@@ -1520,6 +1520,33 @@ final class S3BridgeAndCLIIntegrationTests: XCTestCase {
         let legacyRowsAfter = BrowserCatalog.resolveRows(installedBrowsers: installed, connections: legacyAuth.allConnections(), now: now)
         XCTAssertFalse(legacyRowsAfter.contains { $0.isOtherConnectionRow })
         XCTAssertEqual(legacyRowsAfter.first { $0.id == "com.officecommun.search" }?.state, .connected(activeCount: 1, totalCount: 1))
+    }
+
+    func testConnectedBrowsersSortToTopForDisplay() {
+        func row(_ id: String, _ state: BrowserConnectionState) -> BrowserRowModel {
+            BrowserRowModel(id: id, installedBrowser: nil, title: id, state: state, connections: [])
+        }
+        let rows = [
+            row("chrome", .notConnected),
+            row("brave", .pairedInactive(totalCount: 1)),
+            row("search", .connected(activeCount: 1, totalCount: 1)),
+            row("arc", .setupUnavailable),
+            row("dia", .connected(activeCount: 1, totalCount: 2)),
+        ]
+        // Connected first (stable within the tier), then paired-inactive,
+        // then not-connected, then setup-unavailable.
+        XCTAssertEqual(
+            BrowserCatalog.sortedForDisplay(rows).map(\.id),
+            ["search", "dia", "brave", "chrome", "arc"]
+        )
+
+        // Checking is transient (every row during Refresh): order is kept,
+        // so a refresh never shuffles the list.
+        let checking = rows.map { row($0.id, .checking) }
+        XCTAssertEqual(
+            BrowserCatalog.sortedForDisplay(checking).map(\.id),
+            rows.map(\.id)
+        )
     }
 
     func testPairingCodeCooldownLifecycleAndCodeValidity() throws {

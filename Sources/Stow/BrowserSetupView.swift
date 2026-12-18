@@ -12,6 +12,7 @@ struct BrowserSetupView: View {
     var connectionChanged: (Bool) -> Void = { _ in }
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var rows: [BrowserRowModel] = []
     @State private var isChecking = false
     @State private var connectTarget: InstalledBrowser?
@@ -89,13 +90,14 @@ struct BrowserSetupView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                    ForEach(Array(displayRows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 {
                             Divider()
                         }
                         browserRow(row)
                     }
                 }
+                .animation(orderAnimation, value: displayRows.map(\.id))
             }
 
             HStack(alignment: .firstTextBaseline) {
@@ -137,7 +139,7 @@ struct BrowserSetupView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(hairlineColor, lineWidth: 1))
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                    ForEach(Array(displayRows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 {
                             Rectangle().fill(hairlineColor).frame(height: 1)
                         }
@@ -146,6 +148,7 @@ struct BrowserSetupView: View {
                 }
                 .background(RoundedRectangle(cornerRadius: 10).fill(surfaceColor))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(hairlineColor, lineWidth: 1))
+                .animation(orderAnimation, value: displayRows.map(\.id))
             }
 
             HStack(alignment: .firstTextBaseline) {
@@ -216,6 +219,17 @@ struct BrowserSetupView: View {
         case .setupUnavailable:
             return row.state.statusText
         }
+    }
+
+    /// Connected browsers first (see BrowserCatalog.sortedForDisplay), so
+    /// a browser that just connected moves to the top of the list on the
+    /// next 1-second refresh.
+    private var displayRows: [BrowserRowModel] {
+        BrowserCatalog.sortedForDisplay(rows)
+    }
+
+    private var orderAnimation: Animation? {
+        reduceMotion ? nil : .easeInOut(duration: 0.3)
     }
 
     private var manageTarget: BrowserRowModel? {
@@ -435,6 +449,18 @@ private struct ConnectBrowserSheet: View {
     @ViewBuilder
     private var stepsView: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if browser.engine == .safari {
+                Text("1. Open Safari, then go to Settings → Extensions and turn on Holen. It is built into the Holen app, so there is nothing to download or load unpacked.")
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("Open Safari") {
+                        openBrowser()
+                    }
+                    .controlSize(.small)
+                }
+                Text("2. Click the Holen toolbar button in Safari and enter this one-time pairing code.")
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
             if let extensionsPage = browser.extensionsPage {
                 HStack(alignment: .center, spacing: 8) {
                     Text("1. Open \(extensionsPage) in \(browser.shortName) and turn on Developer mode.")
@@ -489,6 +515,7 @@ private struct ConnectBrowserSheet: View {
 
             Text("3. Open the Holen toolbar popup in \(browser.shortName) and enter this one-time pairing code.")
                 .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .font(.callout)
     }

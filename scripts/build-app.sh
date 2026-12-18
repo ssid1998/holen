@@ -92,7 +92,7 @@ iconutil -c icns "$OUTPUT_DIR/AppIcon.iconset" -o "$APP/Contents/Resources/AppIc
 # Keep the intermediate iconset in this new build directory for inspection.
 
 if [ -d Extension ]; then
-  rsync -a --exclude test --exclude node_modules Extension/ "$APP/Contents/Resources/Extension/"
+  rsync -a --exclude test --exclude node_modules --exclude safari Extension/ "$APP/Contents/Resources/Extension/"
   sed -i '' "s/\"version\": \"[0-9.]*\"/\"version\": \"$VERSION\"/" "$APP/Contents/Resources/Extension/manifest.json"
 fi
 
@@ -213,6 +213,33 @@ for dylib in "$APP/Contents/Frameworks/"*.dylib; do
 done
 rmdir "$APP/Contents/Frameworks" 2>/dev/null || true
 
+# Safari Web Extension appex. Safari discovers app extensions inside the
+# installed app bundle (Safari Settings, Extensions pane). Resources are
+# the shared web extension with a Safari manifest variant; the native
+# principal class is a deliberate no-op (all logic is JavaScript). The
+# appex is signed inside-out in the signing section below.
+SAFARI_APPEX="$APP/Contents/PlugIns/HolenExtension.appex"
+mkdir -p "$SAFARI_APPEX/Contents/MacOS" "$SAFARI_APPEX/Contents/Resources"
+rsync -a --exclude test --exclude node_modules --exclude safari Extension/ "$SAFARI_APPEX/Contents/Resources/"
+python3 scripts/make-safari-manifest.py Extension/manifest.json "$SAFARI_APPEX/Contents/Resources/manifest.json" "$VERSION"
+clang -arch arm64 -arch x86_64 -framework Foundation Extension/safari/SafariExtensionHandler.m -o "$SAFARI_APPEX/Contents/MacOS/HolenExtension"
+verify_universal_binary "$SAFARI_APPEX/Contents/MacOS/HolenExtension"
+APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
+APPEX_PLIST="$SAFARI_APPEX/Contents/Info.plist"
+# PlistBuddy creates the file on first Add (macOS 27 plutil has no -create).
+/usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Holen" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string HolenExtension" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $APP_ID.SafariExtension" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleInfoDictionaryVersion string 6.0" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleName string HolenExtension" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string XPC!" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $VERSION" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $BUILD_NUMBER" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 14.0" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :NSExtension dict" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :NSExtension:NSExtensionPointIdentifier string com.apple.Safari.extension" "$APPEX_PLIST"
+/usr/libexec/PlistBuddy -c "Add :NSExtension:NSExtensionPrincipalClass string SafariExtensionHandler" "$APPEX_PLIST"
+
 # Inside-out signing (no deprecated --deep for signing): frameworks, helpers, main binary, then the app.
 if [ -n "${HOLEN_SIGN_IDENTITY:-}" ]; then
   [ "$APP" = "$OUTPUT_DIR/Holen.app" ] && [ -n "${HOLEN_VERSION:-}" ] && [ -n "${HOLEN_BUILD:-}" ] || exit 1
@@ -237,6 +264,15 @@ for helper in "$APP/Contents/Helpers/"*; do
   [ -f "$helper" ] || continue
   sign_target "$helper"
 done
+if [ -d "$APP/Contents/PlugIns" ]; then
+  for appex in "$APP/Contents/PlugIns/"*; do
+    [ -d "$appex" ] || continue
+    case "$appex" in
+      *HolenExtension.appex) codesign --force $SIGN_FLAGS --entitlements Extension/safari/HolenExtension.entitlements "$appex" ;;
+      *) sign_target "$appex" ;;
+    esac
+  done
+fi
 sign_target "$APP/Contents/MacOS/Stow"
 sign_target "$APP"
 codesign --verify --deep --strict "$APP"
