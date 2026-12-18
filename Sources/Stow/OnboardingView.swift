@@ -2015,16 +2015,10 @@ private struct DockSpotlightStage: View {
     private func gridCard(pointerOffset: CGFloat) -> some View {
         let outline = DockGridOutline(pointerOffset: pointerOffset)
 
-        return VStack(spacing: 8) {
-            Text("Recent sorted files")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.white.opacity(0.65))
-
-            HStack(spacing: 8) {
-                gridFile("Invoice…26.pdf", type: .pdf)
-                gridFile("mockup-v2.png", type: .png)
-                gridFile("Holen-1.0.dmg", type: UTType("com.apple.disk-image") ?? .data)
-            }
+        return HStack(spacing: 8) {
+            gridFile("Invoice…26.pdf", type: .pdf)
+            gridFile("mockup-v2.png", type: .png)
+            gridFile("Holen-1.0.dmg", type: UTType("com.apple.disk-image") ?? .data)
         }
         .foregroundStyle(Color(hex: "E5E5EA"))
         .padding(.horizontal, 15)
