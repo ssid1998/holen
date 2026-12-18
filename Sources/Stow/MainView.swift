@@ -147,6 +147,9 @@ struct MainView: View {
         }
         }
         .background(WindowModeSizer(onboarding: welcomeOverride ?? (!onboardingComplete && !skipped)))
+        // Root level (not workspace-only): the menu-bar Settings item must
+        // work during onboarding too.
+        .onReceive(NotificationCenter.default.publisher(for: .showSettings)) { _ in openSettings() }
         .onAppear { consumePendingMainAction() }
         .onChange(of: organizer.pendingMainAction) { _, _ in consumePendingMainAction() }
         .onChange(of: onboardingComplete) { _, _ in consumePendingMainAction() }

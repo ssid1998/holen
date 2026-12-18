@@ -1,5 +1,6 @@
 import AppKit
 import MDMCore
+import os
 import StowAppSupport
 import StowOrganizer
 import SwiftUI
@@ -120,8 +121,7 @@ struct StowApp: App {
         .commands {
             // Holen is a menu-bar app: Cmd+Q closes the window and keeps Holen
             // running in the background. The full quit lives in the app menu
-            // as "Quit Holen" (Option+Command+Q); the menu-bar icon itself
-            // has no dropdown — clicking it just opens Holen.
+            // as "Quit Holen" (Option+Command+Q) and in the menu-bar dropdown.
             CommandGroup(replacing: .appTermination) {
                 Button("Close Window") { delegate.hideFromUser() }
                     .keyboardShortcut("q", modifiers: .command)
@@ -483,9 +483,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The menu bar has no dropdown: just the needle icon, plus the total
-    /// download speed beside it while downloads are active. Clicking the
-    /// icon opens Holen; that is all it does.
+    /// Menu-bar presence: just the needle icon, plus the total download
+    /// speed beside it while downloads are active. Clicking the icon drops
+    /// a small menu: Open Holen, Settings, Quit Holen.
     @MainActor private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         guard let button = item.button else { return }
@@ -496,10 +496,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.image = mark
         button.imagePosition = .imageLeading
         button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        button.toolTip = "Open Holen"
-        button.setAccessibilityLabel("Open Holen")
-        button.target = self
-        button.action = #selector(statusItemClicked)
+        button.toolTip = "Holen"
+        button.setAccessibilityLabel("Holen menu")
+        let menu = NSMenu()
+        let openItem = NSMenuItem(title: "Open Holen", action: #selector(statusItemClicked), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+        let settingsItem = NSMenuItem(title: "Settings", action: #selector(openSettingsFromMenu), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+        menu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "Quit Holen", action: #selector(quitHolenFromMenu), keyEquivalent: "q")
+        quitItem.keyEquivalentModifierMask = [.command, .option]
+        quitItem.target = self
+        menu.addItem(quitItem)
+        item.menu = menu
         statusItem = item
         updateStatusSpeed()
         trackStatusSpeed()
@@ -507,6 +518,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func statusItemClicked() {
         showMainWindow()
+    }
+
+    private static let menuLog = Logger(subsystem: "com.siddhanth.stow", category: "menu")
+
+    @objc private func openSettingsFromMenu() {
+        Self.menuLog.notice("menu Settings chosen")
+        // Same path as the toolbar gear, via MainView itself: placement
+        // flag first, then MainView opens the Settings scene. The main
+        // window fronts first because the scene only reliably opens when
+        // the app is active with a key window (verified live: from a
+        // background menu-bar click, both a raw `showSettingsWindow:`
+        // action and a bare openSettings() call silently no-op). The
+        // async send stays as a fallback for when the main window is
+        // closed and MainView is not listening.
+        NotificationCenter.default.post(name: .openSettingsRequested, object: nil)
+        showMainWindow()
+        NotificationCenter.default.post(name: .showSettings, object: nil)
+        DispatchQueue.main.async {
+            NSApp.sendAction(Selector("showSettingsWindow:"), to: nil, from: nil)
+        }
+    }
+
+    @objc private func quitHolenFromMenu() {
+        // Full quit (downloads pause + save in applicationWillTerminate),
+        // unlike Cmd+Q which only closes the window to the background.
+        NSApp.terminate(nil)
     }
 
     @MainActor private func trackStatusSpeed() {
@@ -550,6 +587,7 @@ extension Notification.Name {
     static let showOnboarding = Notification.Name("StowShowOnboarding")
     static let undoLastMove = Notification.Name("StowUndoLastMove")
     static let openSettingsRequested = Notification.Name("StowOpenSettings")
+    static let showSettings = Notification.Name("StowShowSettings")
     static let toggleWatching = Notification.Name("StowToggleWatching")
 }
 
