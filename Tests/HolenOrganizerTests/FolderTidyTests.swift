@@ -88,12 +88,22 @@ final class FolderTidyTests: XCTestCase {
 
         let result = await FolderTidyPlanner.apply(plan: plan, mover: sandbox.mover, journal: sandbox.journal)
         XCTAssertEqual(result.unpackedFiles.count, 3)
-        XCTAssertEqual(result.removedEmptyFolders.count, 1)
+        XCTAssertEqual(result.removedEmptyFolders.count, 0)
+        XCTAssertEqual(result.keptNonEmptyFolders.count, 1)
         XCTAssertTrue(result.failures.isEmpty)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
+        // Emptied shell stays on disk so Undo keeps the original (volumeID, inode)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inbox.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: sandbox.downloads.appendingPathComponent("Documents/report.pdf").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: sandbox.downloads.appendingPathComponent("Images/photo.png").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: sandbox.downloads.appendingPathComponent("Archives/bundle.zip").path))
+
+        // Undo restores every unpacked file back into 00_Inbox
+        let restore = await sandbox.mover.restoreBatch(batchID: result.batchID)
+        XCTAssertEqual(restore.restored.count, 3)
+        XCTAssertTrue(restore.failures.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inbox.appendingPathComponent("report.pdf").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inbox.appendingPathComponent("photo.png").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inbox.appendingPathComponent("bundle.zip").path))
     }
 
     func testDumpFolderWithSkippedBundleStaysOnDisk() async throws {
@@ -202,5 +212,72 @@ final class FolderTidyTests: XCTestCase {
         XCTAssertTrue(restore.restored.isEmpty)
         XCTAssertEqual(restore.failures.count, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: movedURL.appendingPathComponent("other.pdf").path))
+    }
+
+    func testMoveDirectoryRequiresApprovalAndGuardsTorrentStaging() async throws {
+        let sandbox = try await makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let folder = sandbox.downloads.appendingPathComponent("Lecture Notes", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("notes".utf8).write(to: folder.appendingPathComponent("week1.pdf"))
+        let fp = try FileFingerprint.inspect(folder).fingerprint
+
+        // Unapproved existing destination folder must require approval
+        let unapprovedDest = sandbox.downloads.appendingPathComponent("Unapproved", isDirectory: true)
+        try FileManager.default.createDirectory(at: unapprovedDest, withIntermediateDirectories: true)
+        let outcome = try await sandbox.mover.moveDirectory(
+            from: folder,
+            toDirectory: unapprovedDest,
+            desiredName: "Lecture Notes",
+            expectedFingerprint: fp,
+            batchID: UUID(),
+            reason: "test"
+        )
+        XCTAssertEqual(outcome, .requiresFolderApproval(folder: unapprovedDest))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+
+        // Torrent staging destination must be rejected
+        let stagingDest = sandbox.downloads.appendingPathComponent(TorrentStagingGuard.hiddenStagingDirectoryName, isDirectory: true)
+        do {
+            _ = try await sandbox.mover.moveDirectory(
+                from: folder,
+                toDirectory: stagingDest,
+                desiredName: "Lecture Notes",
+                expectedFingerprint: fp,
+                batchID: UUID(),
+                reason: "test"
+            )
+            XCTFail("Expected torrentStagingExcluded error")
+        } catch MoverError.torrentStagingExcluded {
+            // Expected
+        }
+    }
+
+    func testDirectoryRestoreHandlesDottedNamesAndFinderMtimeChange() async throws {
+        let sandbox = try await makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let folder = sandbox.downloads.appendingPathComponent("v1.0 Notes", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("doc".utf8).write(to: folder.appendingPathComponent("spec.pdf"))
+        let originalInode = try FileFingerprint.inspect(folder).fingerprint.inode
+
+        let plan = FolderTidyPlanner.plan(in: sandbox.downloads, allowedFolders: canonicalFolders)
+        let result = await FolderTidyPlanner.apply(plan: plan, mover: sandbox.mover, journal: sandbox.journal)
+        XCTAssertEqual(result.movedFolders.count, 1)
+        let movedURL = result.movedFolders[0].destinationURL
+
+        // Simulate Finder browsing the moved folder (writes .DS_Store, bumps directory mtime)
+        try Data("ds".utf8).write(to: movedURL.appendingPathComponent(".DS_Store"))
+
+        // Simulate an existing folder at the original path so restore must suffix cleanly
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        let restore = await sandbox.mover.restoreBatch(batchID: result.batchID)
+        XCTAssertEqual(restore.restored.count, 1)
+        XCTAssertTrue(restore.failures.isEmpty)
+        XCTAssertEqual(restore.restored[0].restoredURL.lastPathComponent, "v1.0 Notes (restored)")
+        XCTAssertEqual(try FileFingerprint.inspect(restore.restored[0].restoredURL).fingerprint.inode, originalInode)
     }
 }

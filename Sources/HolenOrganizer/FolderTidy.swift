@@ -289,7 +289,7 @@ public enum FolderTidyPlanner {
 
             case .moveIntact:
                 do {
-                    let result = try await mover.moveDirectory(
+                    let outcome = try await mover.moveDirectory(
                         from: item.sourceURL,
                         toDirectory: item.destinationDirectory,
                         desiredName: item.folderName,
@@ -298,7 +298,12 @@ public enum FolderTidyPlanner {
                         reason: item.reason,
                         whyLine: "Moved folder intact into \(item.suggestedDestinationFolder)"
                     )
-                    movedFolders.append(result)
+                    switch outcome {
+                    case .moved(let result):
+                        movedFolders.append(result)
+                    case .requiresFolderApproval(let folder):
+                        failures.append((item.folderName, "Destination folder \(folder.lastPathComponent) needs approval"))
+                    }
                 } catch {
                     failures.append((item.folderName, error.localizedDescription))
                 }
@@ -389,20 +394,11 @@ public enum FolderTidyPlanner {
             }
         }
 
-        // Only remove the outer shell if zero non-.DS_Store entries remain.
+        // Keep the folder shell in place so Undo still finds the exact original (volumeID, inode).
         let remaining = ((try? fileManager.contentsOfDirectory(at: item.sourceURL, includingPropertiesForKeys: nil, options: [])) ?? [])
             .filter { $0.lastPathComponent != ".DS_Store" }
         if remaining.isEmpty {
-            let dsStore = item.sourceURL.appendingPathComponent(".DS_Store")
-            if fileManager.fileExists(atPath: dsStore.path) {
-                try? fileManager.removeItem(at: dsStore)
-            }
-            do {
-                try fileManager.removeItem(at: item.sourceURL)
-                return (moved, failures, item.sourceURL, nil)
-            } catch {
-                return (moved, failures, nil, "Could not remove emptied folder: \(error.localizedDescription)")
-            }
+            return (moved, failures, nil, "Kept empty folder so Undo can restore its files")
         } else {
             return (moved, failures, nil, "\(remaining.count) skipped item\(remaining.count == 1 ? "" : "s") remained inside")
         }

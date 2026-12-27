@@ -778,7 +778,7 @@ public final class OrganizerModel {
                 parts.append("sorted \(folderResult.unpackedFiles.count) file\(folderResult.unpackedFiles.count == 1 ? "" : "s") from subfolders")
             }
             if !folderResult.keptNonEmptyFolders.isEmpty {
-                parts.append("kept \(folderResult.keptNonEmptyFolders.count) non-empty folder\(folderResult.keptNonEmptyFolders.count == 1 ? "" : "s")")
+                parts.append("kept \(folderResult.keptNonEmptyFolders.count) folder\(folderResult.keptNonEmptyFolders.count == 1 ? "" : "s")")
             }
             if !folderResult.failures.isEmpty {
                 parts.append("\(folderResult.failures.count) folder error\(folderResult.failures.count == 1 ? "" : "s")")

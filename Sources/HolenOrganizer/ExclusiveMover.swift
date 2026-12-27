@@ -397,8 +397,8 @@ public actor ExclusiveMover {
         batchID: UUID,
         reason: String,
         whyLine: String? = nil
-    ) async throws -> MoveResult {
-        if TorrentStagingGuard.isTorrentStagingPath(sourceURL) {
+    ) async throws -> MoveOutcome {
+        if TorrentStagingGuard.isTorrentStagingPath(sourceURL) || TorrentStagingGuard.isTorrentStagingPath(destinationDirectory) {
             throw MoverError.torrentStagingExcluded(sourceURL)
         }
         guard !desiredName.isEmpty, desiredName != ".", desiredName != "..",
@@ -422,8 +422,14 @@ public actor ExclusiveMover {
             throw MoverError.sourceChanged("Folder identity changed before move")
         }
 
-        if !fm.fileExists(atPath: destinationDirectory.path) {
+        if fm.fileExists(atPath: destinationDirectory.path) {
+            guard let destIdentity = Self.folderIdentity(destinationDirectory),
+                  approvedExistingFolders[Self.canonicalFolderPath(destinationDirectory)]?.matchesPersisted(destIdentity) == true else {
+                return .requiresFolderApproval(folder: destinationDirectory)
+            }
+        } else {
             try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+            _ = approveExistingFolder(destinationDirectory)
         }
         let destParentFD = open(destinationDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard destParentFD >= 0 else {
@@ -467,13 +473,13 @@ public actor ExclusiveMover {
             let rc = renameatx_np(srcParentFD, sourceURL.lastPathComponent, destParentFD, candidateName, UInt32(RENAME_EXCL))
             if rc == 0 {
                 try await journal.recordDone(id: entryID, actualDestinationURL: candidateURL)
-                return MoveResult(
+                return .moved(MoveResult(
                     entryID: entryID,
                     sourceURL: sourceURL,
                     destinationURL: candidateURL,
                     fingerprint: currentFP,
                     collided: attempt > 1
-                )
+                ))
             }
             lastErrno = errno
             if lastErrno == EEXIST {
@@ -625,16 +631,37 @@ public actor ExclusiveMover {
             throw RestoreError.entryNotRestorable(entry.status)
         }
 
+        let isDirectory = entry.isDirectory == true
+        let matchesEntryIdentity: (URL) -> Bool = { url in
+            guard let inspected = try? FileFingerprint.inspect(url) else { return false }
+            if isDirectory {
+                return (inspected.stat.st_mode & S_IFMT) == S_IFDIR
+                    && inspected.fingerprint.volumeID == entry.fingerprint.volumeID
+                    && inspected.fingerprint.inode == entry.fingerprint.inode
+            }
+            return inspected.fingerprint == entry.fingerprint
+        }
+
         let currentFP: FileFingerprint
+        let currentIsDir: Bool
         do {
             let inspected = try FileFingerprint.inspect(currentDestURL)
             currentFP = inspected.fingerprint
+            currentIsDir = (inspected.stat.st_mode & S_IFMT) == S_IFDIR
         } catch let posix as POSIXError where posix.code == .ENOENT {
             throw RestoreError.destinationMissing(currentDestURL.path)
         }
 
-        guard currentFP == entry.fingerprint else {
-            throw RestoreError.fileModifiedOrReplaced(currentDestURL.path)
+        if isDirectory {
+            guard currentIsDir,
+                  currentFP.volumeID == entry.fingerprint.volumeID,
+                  currentFP.inode == entry.fingerprint.inode else {
+                throw RestoreError.fileModifiedOrReplaced(currentDestURL.path)
+            }
+        } else {
+            guard currentFP == entry.fingerprint else {
+                throw RestoreError.fileModifiedOrReplaced(currentDestURL.path)
+            }
         }
 
         let originalURL = entry.sourceURL
@@ -674,27 +701,27 @@ public actor ExclusiveMover {
 
         var lastErrorCode: Int32 = 0
         for attempt in 1...maxCollisionAttempts {
-            let candidateName = Self.restoreCandidateFileName(baseName: baseName, attempt: attempt)
+            let candidateName = Self.restoreCandidateFileName(baseName: baseName, attempt: attempt, isDirectory: isDirectory)
             let candidateURL = parentDir.appendingPathComponent(candidateName)
             guard originalParent.resolvingSymlinksInPath().path == parentDir.path,
                   Self.folderIdentity(parentDir) == parentIdentity else {
                 throw RestoreError.renameFailed(code: EBUSY, message: "Original folder changed before restore; file left at \(currentDestURL.path)")
             }
-            guard (try? FileFingerprint.inspect(currentDestURL).fingerprint) == currentFP else {
+            guard matchesEntryIdentity(currentDestURL) else {
                 throw RestoreError.fileModifiedOrReplaced(currentDestURL.path)
             }
             try await journal.beginRestore(id: entryID, from: currentDestURL, to: candidateURL, fingerprint: currentFP)
             guard Self.folderIdentity(currentFolder) == currentIdentity,
                   originalParent.resolvingSymlinksInPath().path == parentDir.path,
                   Self.folderIdentity(parentDir) == parentIdentity,
-                  (try? FileFingerprint.inspect(currentDestURL).fingerprint) == currentFP else {
+                  matchesEntryIdentity(currentDestURL) else {
                 try await journal.clearPendingRestore()
                 throw RestoreError.fileModifiedOrReplaced(currentDestURL.path)
             }
             let rc = renameatx_np(currentFD, currentDestURL.lastPathComponent, parentFD, candidateName, UInt32(RENAME_EXCL))
             if rc == 0 {
                 let parentUnchanged = originalParent.resolvingSymlinksInPath().path == parentDir.path && Self.folderIdentity(parentDir) == parentIdentity
-                guard parentUnchanged, (try? FileFingerprint.inspect(candidateURL).fingerprint) == currentFP else {
+                guard parentUnchanged, matchesEntryIdentity(candidateURL) else {
                     let returned = renameatx_np(parentFD, candidateName, currentFD, currentDestURL.lastPathComponent, UInt32(RENAME_EXCL)) == 0
                     if returned { try? await journal.clearPendingRestore() }
                     if !parentUnchanged { throw RestoreError.renameFailed(code: EBUSY, message: "Original folder changed during restore; file preserved at \(returned ? currentDestURL.path : "the original folder (which was moved)")") }
@@ -745,12 +772,13 @@ public actor ExclusiveMover {
         return true
     }
 
-    public static func restoreCandidateFileName(baseName: String, attempt: Int) -> String {
+    public static func restoreCandidateFileName(baseName: String, attempt: Int, isDirectory: Bool = false) -> String {
         guard attempt > 1 else { return baseName }
-        if attempt == 2 {
-            return suffixedName(baseName: baseName, suffix: " (restored)")
+        let suffix = attempt == 2 ? " (restored)" : " (restored \(attempt - 1))"
+        if isDirectory {
+            return "\(baseName)\(suffix)"
         }
-        return suffixedName(baseName: baseName, suffix: " (restored \(attempt - 1))")
+        return suffixedName(baseName: baseName, suffix: suffix)
     }
 
     private static func suffixedName(baseName: String, suffix: String) -> String {
