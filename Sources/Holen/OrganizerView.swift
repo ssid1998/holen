@@ -12,6 +12,7 @@ struct TidyPreviewSheet: View {
     @AppStorage(HolenAccentOption.defaultsKey) private var accentOption = HolenAccentOption.amber.rawValue
     @State private var approved: Set<URL> = []
     @State private var selectedRoot: URL?
+    @State private var showSkippedFiles = false
     @State private var triageFolders: [String] = []
     @State private var triageChoice: [URL: String] = [:]
     @State private var triageSaveRule: Set<URL> = []
@@ -85,17 +86,20 @@ struct TidyPreviewSheet: View {
                                         .font(Theme.captionFont).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer()
-                                Text("→ \(item.destinationFolderName)\(item.requiresFolderApproval && !approved.contains(item.destinationDirectory) ? " · needs folder approval" : "")").font(Theme.bodyFont).foregroundStyle(.secondary)
+                                Text("→ \(item.destinationFolderName)\(item.requiresFolderApproval && !approvedKeys.contains(item.destinationDirectory.standardizedFileURL.path.lowercased()) ? " · needs folder approval" : "")").font(Theme.bodyFont).foregroundStyle(.secondary)
                             }
                         }.frame(minHeight: folderItems.isEmpty ? 180 : 120)
                     }
                     if !folderItems.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Existing folders").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            Text("Existing folders (\(folderItems.count))").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                             List(folderItems) { folder in
+                                let liveFolder = organizer.folderPlan?.items.first(where: { $0.id == folder.id }) ?? folder
+                                let destKey = liveFolder.destinationDirectory.standardizedFileURL.path.lowercased()
+                                let needsApproval = liveFolder.selectedAction == .moveIntact && unapprovedKeys.contains(destKey) && !approvedKeys.contains(destKey)
                                 HStack(spacing: 8) {
                                     Toggle("", isOn: Binding(
-                                        get: { organizer.folderPlan?.items.first(where: { $0.id == folder.id })?.isIncluded ?? false },
+                                        get: { liveFolder.isIncluded },
                                         set: { organizer.setFolderIncluded(folder.id, $0) }
                                     ))
                                     .labelsHidden()
@@ -109,10 +113,12 @@ struct TidyPreviewSheet: View {
                                     if folder.isActionLocked {
                                         Text("Kept at root").font(Theme.captionFont).foregroundStyle(.secondary)
                                     } else {
-                                        Text(folder.selectedAction == .moveIntact ? "→ \(folder.suggestedDestinationFolder)/\(folder.folderName)" : (folder.selectedAction == .unpackContents ? "→ Sort contents" : "Keep at root"))
-                                            .font(Theme.captionFont).foregroundStyle(.secondary).lineLimit(1)
+                                        if liveFolder.selectedAction == .moveIntact {
+                                            Text("→ \(folder.suggestedDestinationFolder)\(needsApproval ? " · needs approval" : "")")
+                                                .font(Theme.captionFont).foregroundStyle(.secondary).lineLimit(1)
+                                        }
                                         Picker("Action", selection: Binding(
-                                            get: { organizer.folderPlan?.items.first(where: { $0.id == folder.id })?.selectedAction ?? folder.selectedAction },
+                                            get: { liveFolder.selectedAction },
                                             set: { organizer.setFolderAction(folder.id, $0) }
                                         )) {
                                             ForEach(FolderTidyAction.allCases, id: \.self) { action in
@@ -123,7 +129,7 @@ struct TidyPreviewSheet: View {
                                         .frame(width: 120)
                                     }
                                 }
-                            }.frame(minHeight: 130)
+                            }.frame(minHeight: 240, maxHeight: .infinity)
                         }
                     }
                 }
@@ -138,32 +144,74 @@ struct TidyPreviewSheet: View {
                     }.font(.caption).foregroundStyle(.secondary)
                 }
                 if !mergedUnapproved.isEmpty {
-                    Text("Allow Holen to add files and folders to these existing folders:").font(.caption)
-                    ForEach(mergedUnapproved, id: \.self) { folder in
-                        Toggle(folder.lastPathComponent, isOn: Binding(get: { approved.contains(folder) }, set: { if $0 { approved.insert(folder) } else { approved.remove(folder) } }))
-                    }
-                }
-                if !plan.skipped.isEmpty {
-                    Text("\(plan.skipped.count) file\(plan.skipped.count == 1 ? "" : "s") skipped or not ready yet:").font(.caption).foregroundStyle(.secondary)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 3) {
-                            ForEach(plan.skipped, id: \.sourceURL) { skipped in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                        Text(skipped.sourceURL.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
-                                        Text(skipped.reason).font(.caption).foregroundStyle(.secondary)
-                                        if let message = triageMessage[skipped.sourceURL] {
-                                            Text(message).font(.caption).foregroundStyle(.secondary)
+                    let allApproved = mergedUnapproved.allSatisfy { approvedKeys.contains($0.standardizedFileURL.path.lowercased()) }
+                    let someApproved = mergedUnapproved.contains { approvedKeys.contains($0.standardizedFileURL.path.lowercased()) }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("Allow Holen to add files and folders to these existing folders:")
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            if !allApproved {
+                                Button("Allow all") {
+                                    approved.formUnion(mergedUnapproved)
+                                }
+                                .controlSize(.small)
+                            }
+                            if someApproved {
+                                Button("Clear") {
+                                    let keys = Set(mergedUnapproved.map { $0.standardizedFileURL.path.lowercased() })
+                                    approved = approved.filter { !keys.contains($0.standardizedFileURL.path.lowercased()) }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), alignment: .leading)], spacing: 6) {
+                            ForEach(mergedUnapproved, id: \.self) { folder in
+                                let key = folder.standardizedFileURL.path.lowercased()
+                                Toggle(folder.lastPathComponent, isOn: Binding(
+                                    get: { approvedKeys.contains(key) },
+                                    set: { isOn in
+                                        if isOn {
+                                            approved.insert(folder)
+                                        } else {
+                                            approved = approved.filter { $0.standardizedFileURL.path.lowercased() != key }
                                         }
                                     }
-                                    if skipped.reason == "No matching rule" {
-                                        triageControls(for: skipped, root: plan.rootURL)
+                                ))
+                                .font(.caption)
+                                .lineLimit(1)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+                if !plan.skipped.isEmpty {
+                    let noRuleCount = plan.skipped.filter { $0.reason == "No matching rule" }.count
+                    let skippedTitle = noRuleCount > 0
+                        ? "\(plan.skipped.count) file\(plan.skipped.count == 1 ? "" : "s") skipped or not ready yet (\(noRuleCount) need\(noRuleCount == 1 ? "s" : "") a rule)"
+                        : "\(plan.skipped.count) file\(plan.skipped.count == 1 ? "" : "s") skipped or not ready yet"
+                    DisclosureGroup(skippedTitle, isExpanded: $showSkippedFiles) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(plan.skipped, id: \.sourceURL) { skipped in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                            Text(skipped.sourceURL.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
+                                            Text(skipped.reason).font(.caption).foregroundStyle(.secondary)
+                                            if let message = triageMessage[skipped.sourceURL] {
+                                                Text(message).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        if skipped.reason == "No matching rule" {
+                                            triageControls(for: skipped, root: plan.rootURL)
+                                        }
                                     }
                                 }
                             }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(maxHeight: 88)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 120)
+                    }.font(.caption).foregroundStyle(.secondary)
                 }
             }
             HStack {
@@ -186,7 +234,9 @@ struct TidyPreviewSheet: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24).frame(width: Theme.Metrics.previewSheetWidth).frame(minHeight: 420)
+        .padding(24)
+        .frame(width: Theme.Metrics.previewSheetWidth)
+        .frame(minHeight: 560, idealHeight: 640, maxHeight: 760)
         .task { await organizer.preview(activeRoot) }
         .task(id: activeRoot) { triageFolders = await organizer.allowedFolders(in: activeRoot) }
     }
