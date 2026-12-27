@@ -178,9 +178,9 @@ public enum Category: String, CaseIterable, Codable, Sendable {
         case .video: "Video"
         case .music: "Music"
         case .documents: "Documents"
-        case .compressed: "Compressed"
+        case .compressed: "Archives"
         case .programs: "Installers"
-        case .other: "Other"
+        case .other: "Others"
         }
     }
 

@@ -19,7 +19,20 @@ enum SidebarItem: Hashable {
             if case .media = download.source { return true }
             return download.category == .video || download.category == .music
         case .category(let category): return download.category == category
-        case .folder(let folder): return download.directory.standardizedFileURL.resolvingSymlinksInPath() == folder.standardizedFileURL.resolvingSymlinksInPath()
+        case .folder(let folder):
+            let target = folder.standardizedFileURL.resolvingSymlinksInPath()
+            let dlDir = download.directory.standardizedFileURL.resolvingSymlinksInPath()
+            let dlPath = download.destination.standardizedFileURL.resolvingSymlinksInPath()
+            if dlDir == target || dlPath.path.hasPrefix(target.path + "/") {
+                return true
+            }
+            if let root = Optional(folder.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()),
+               dlDir == root,
+               let category = SidebarFolders.category(forFolderName: folder.lastPathComponent),
+               download.category == category {
+                return true
+            }
+            return false
         case .rules, .undo: return false
         }
     }
@@ -40,15 +53,21 @@ enum SidebarItem: Hashable {
 
     var glyph: HolenGlyph {
         switch self {
-        case .all: .allDownloads
-        case .unfinished: .active
-        case .torrents: .torrents
-        case .finished: .completed
-        case .media: .media
-        case .category(let category): HolenGlyph(category: category)
-        case .folder: .folder
-        case .rules: .rules
-        case .undo: .undoLog
+        case .all: return .allDownloads
+        case .unfinished: return .active
+        case .torrents: return .torrents
+        case .finished: return .completed
+        case .media: return .media
+        case .category(let category): return HolenGlyph(category: category)
+        case .folder(let folder):
+            let lower = folder.lastPathComponent.lowercased()
+            if lower == "screenshots" { return .images }
+            if let category = SidebarFolders.category(forFolderName: folder.lastPathComponent) {
+                return HolenGlyph(category: category)
+            }
+            return .folder
+        case .rules: return .rules
+        case .undo: return .undoLog
         }
     }
 }
@@ -62,6 +81,7 @@ struct MainView: View {
     @Environment(\.openSettings) private var openSettings
     @State private var sidebar: SidebarItem = .all
     @State private var confirmedFolders: [String] = []
+    @State private var folderCounts: [String: Int] = [:]
     @State private var selection: Set<UUID> = []
     @State private var torrentSelection: Set<UUID> = []
     @State private var showingAdd = false
@@ -250,8 +270,10 @@ struct MainView: View {
             if organizer.isWatching { organizer.startAutomaticSorting(manager: manager) }
         }
         .onChange(of: mediaEnabled) { _, _ in refreshFolders() }
+        .onChange(of: manager.downloads.count) { _, _ in refreshFolders() }
         .onChange(of: manager.downloads.filter(\.status.isActive).count) { _, active in
             NSApp.dockTile.badgeLabel = active > 0 ? String(active) : nil
+            refreshFolders()
         }
     }
 
@@ -301,20 +323,14 @@ struct MainView: View {
                     if mediaEnabled {
                         treeRow(.media, count: manager.downloads.filter { SidebarItem.media.includes($0) }.count)
                     }
-                    sectionHeader("By Type")
-                    ForEach(visibleTypeCategories, id: \.self) { category in
-                        treeRow(.category(category), count: manager.downloads.filter { $0.category == category }.count)
+                    sectionHeader("Folders")
+                    ForEach(confirmedFolders, id: \.self) { name in
+                        let item = SidebarItem.folder(manager.downloadDirectory.appendingPathComponent(name, isDirectory: true))
+                        treeRow(item, count: folderCounts[name] ?? 0)
                     }
                     sectionHeader("Organizer")
                     treeRow(.rules)
                     treeRow(.undo)
-                    if !confirmedFolders.isEmpty {
-                        sectionHeader("Folders")
-                        ForEach(confirmedFolders, id: \.self) { name in
-                            let item = SidebarItem.folder(manager.downloadDirectory.appendingPathComponent(name, isDirectory: true))
-                            treeRow(item, count: manager.downloads.filter { item.includes($0) }.count)
-                        }
-                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.top, Theme.Metrics.toolbarHeight + 1)   // starts under the toolbar line, so "Transfers" shares a row with the "File Name" column header
@@ -330,14 +346,22 @@ struct MainView: View {
         .background(Theme.bgSidebar(scheme))
     }
 
-    private var visibleTypeCategories: [HolenCore.Category] {
-        SidebarFolders.visibleCategories(mediaEnabled: mediaEnabled)
-    }
-
     private func refreshFolders() {
+        let root = manager.downloadDirectory
+        let downloads = manager.downloads
+        let showMedia = mediaEnabled
         Task {
-            let folders = await organizer.planner.confirmedFolderNames(in: manager.downloadDirectory)
-            confirmedFolders = SidebarFolders.filtered(folders, mediaEnabled: mediaEnabled)
+            let rawConfirmed = await organizer.planner.confirmedFolderNames(in: root)
+            let merged = SidebarFolders.mergedFolders(confirmed: rawConfirmed, mediaEnabled: showMedia)
+            let counts = await Task.detached(priority: .utility) {
+                var result: [String: Int] = [:]
+                for name in merged {
+                    result[name] = SidebarFolders.itemCount(forFolder: name, in: root, downloads: downloads)
+                }
+                return result
+            }.value
+            confirmedFolders = merged
+            folderCounts = counts
         }
     }
 
