@@ -489,7 +489,7 @@ private struct ConnectBrowserSheet: View {
             }
 
             if browser.engine == .webkitUnpacked {
-                Text("2. Select Load unpacked and choose the extension folder (if updating, remove and re-load it, then refresh your tab).")
+                Text("2. Click Copy Path below, then select Load unpacked. In the folder picker, press ⇧⌘G (Go to Folder), paste with ⌘V, press Return, and choose the folder (if updating, remove and re-load it, then refresh your tab).")
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("2. Click Copy Path below, then select Load unpacked in your browser. In the folder picker, press ⇧⌘G (Go to Folder), paste with ⌘V, press Return, then choose the folder.")

@@ -628,10 +628,11 @@ struct OnboardingView: View {
                 permissionRow(
                     icon: "checkmark.shield.fill", tint: palette.secondary,
                     title: "Full Disk Access",
-                    detail: "Only needed if you sort into folders outside your home folder."
+                    detail: "Only needed for folders outside your home folder. In Privacy & Security, click Full Disk Access."
                 ) {
                     Button("Open Settings") { openSettingsPane("Privacy_AllFiles") }
                         .buttonStyle(OnbSmallButtonStyle(palette: palette))
+                        .help("Opens System Settings → Privacy & Security. Click Full Disk Access to add Holen (Apple no longer lets apps jump straight inside it on macOS 27.3+).")
                         .accessibilityLabel("Open Settings for Full Disk Access")
                 }
             }
@@ -698,8 +699,18 @@ struct OnboardingView: View {
     }
 
     private func openSettingsPane(_ pane: String) {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return }
-        NSWorkspace.shared.open(url)
+        // macOS 27.3+ removed direct deep-linking into Full Disk Access
+        // (`Privacy_AllFiles`), so both schemes land on Privacy & Security.
+        // Prefer the modern ExtensionKit identifier and fall back to legacy.
+        let candidates = [
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(pane)",
+            "x-apple.systempreferences:com.apple.preference.security?\(pane)",
+        ]
+        for raw in candidates {
+            if let url = URL(string: raw), NSWorkspace.shared.open(url) {
+                return
+            }
+        }
     }
 
     private func refreshPermissions() {
