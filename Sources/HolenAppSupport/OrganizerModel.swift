@@ -32,6 +32,7 @@ public final class OrganizerModel {
     public let dock: DockStackManager
     public var plan: SweepPlan?
     public var folderPlan: FolderTidyPlan?
+    public var unapprovedFolderDestinations: [URL] = []
     /// Incremented whenever sorting or folder tidy changes files on disk,
     /// so the unified sidebar can refresh live folder counts.
     public var folderRevision = 0
@@ -726,8 +727,15 @@ public final class OrganizerModel {
         let filePlan = await planner.preview(in: root)
         let allowed = await allowedFolders(in: root)
         let folders = FolderTidyPlanner.plan(in: root, allowedFolders: allowed)
+        var unapproved: [URL] = []
+        for dest in folders.existingDestinationDirectories() {
+            if !(await mover.isExistingFolderApproved(dest)) {
+                unapproved.append(dest)
+            }
+        }
         plan = filePlan
         folderPlan = folders
+        unapprovedFolderDestinations = unapproved
         busy = false
     }
     public func include(_ id: UUID, _ value: Bool) { plan?.setIncluded(value, for: id) }
@@ -764,6 +772,12 @@ public final class OrganizerModel {
         }
 
         if let folderPlan, !folderPlan.actionableItems.isEmpty {
+            for folder in approvals {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue {
+                    _ = await mover.approveExistingFolder(folder)
+                }
+            }
             let folderResult = await FolderTidyPlanner.apply(
                 plan: folderPlan,
                 mover: mover,
@@ -794,6 +808,7 @@ public final class OrganizerModel {
         message = fileSummary.isEmpty ? "Nothing was moved." : fileSummary
         self.plan = nil
         self.folderPlan = nil
+        self.unapprovedFolderDestinations = []
         folderRevision += 1
         busy = false
         if let manager = automationManager, !movedDestinations.isEmpty {

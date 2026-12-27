@@ -69,6 +69,33 @@ public struct FolderTidyPlan: Sendable, Equatable {
     public var actionableItems: [FolderTidyItem] {
         items.filter { $0.isIncluded && $0.selectedAction != .keepAtRoot && !$0.isActionLocked }
     }
+
+    /// Existing destination folders that `apply` may write into for the currently included actions.
+    public func existingDestinationDirectories(fileManager: FileManager = .default) -> [URL] {
+        var seen = Set<String>()
+        var result: [URL] = []
+        let addIfExisting: (URL) -> Void = { url in
+            let std = url.standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: std.path, isDirectory: &isDir), isDir.boolValue else { return }
+            if seen.insert(std.path.lowercased()).inserted {
+                result.append(std)
+            }
+        }
+        for item in actionableItems {
+            switch item.selectedAction {
+            case .moveIntact:
+                addIfExisting(item.destinationDirectory)
+            case .unpackContents:
+                for name in allowedFolders {
+                    addIfExisting(rootURL.appendingPathComponent(name, isDirectory: true))
+                }
+            case .keepAtRoot:
+                continue
+            }
+        }
+        return result.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
 }
 
 /// Outcome of applying a `FolderTidyPlan`.

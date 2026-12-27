@@ -20,6 +20,18 @@ struct TidyPreviewSheet: View {
     private var activeRoot: URL { selectedRoot ?? manager.downloadDirectory }
     private var accent: HolenAccentOption { HolenAccentOption(rawValue: accentOption) ?? .amber }
 
+    private var mergedUnapprovedFolders: [URL] {
+        var result: [URL] = []
+        var seen = Set<String>()
+        for url in (organizer.plan?.unapprovedExistingFolders ?? []) + organizer.unapprovedFolderDestinations {
+            let key = url.standardizedFileURL.path.lowercased()
+            if seen.insert(key).inserted {
+                result.append(url)
+            }
+        }
+        return result.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
     var body: some View {
         let items = organizer.plan?.items ?? []
         let includedItems = organizer.plan?.includedItems ?? []
@@ -28,14 +40,22 @@ struct TidyPreviewSheet: View {
         // Preview must not promise moves Apply will skip: an included item
         // whose existing destination folder is not yet approved is only
         // ready once its folder toggle below is on.
-        let readyFileCount = includedItems.filter { !$0.requiresFolderApproval || approved.contains($0.destinationDirectory) }.count
-        let readyCount = readyFileCount + actionableFolders.count
-        let awaitingApprovalCount = includedItems.count - readyFileCount
+        let mergedUnapproved = mergedUnapprovedFolders
+        let unapprovedKeys = Set(mergedUnapproved.map { $0.standardizedFileURL.path.lowercased() })
+        let approvedKeys = Set(approved.map { $0.standardizedFileURL.path.lowercased() })
+        let readyFileCount = includedItems.filter { !$0.requiresFolderApproval || approvedKeys.contains($0.destinationDirectory.standardizedFileURL.path.lowercased()) }.count
+        let readyFolderCount = actionableFolders.filter { folder in
+            guard folder.selectedAction == .moveIntact else { return true }
+            let destKey = folder.destinationDirectory.standardizedFileURL.path.lowercased()
+            return !unapprovedKeys.contains(destKey) || approvedKeys.contains(destKey)
+        }.count
+        let readyCount = readyFileCount + readyFolderCount
+        let awaitingApprovalCount = (includedItems.count - readyFileCount) + (actionableFolders.count - readyFolderCount)
         let excludedCount = items.count - includedItems.count
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Preview Tidy").font(Theme.sheetHeading)
-                Text("\(readyFileCount) file\(readyFileCount == 1 ? "" : "s") and \(actionableFolders.count) folder\(actionableFolders.count == 1 ? "" : "s") in \(activeRoot.lastPathComponent) ready to tidy\(awaitingApprovalCount > 0 ? " · \(awaitingApprovalCount) waiting for folder approval below" : "")")
+                Text("\(readyFileCount) file\(readyFileCount == 1 ? "" : "s") and \(readyFolderCount) folder\(readyFolderCount == 1 ? "" : "s") in \(activeRoot.lastPathComponent) ready to tidy\(awaitingApprovalCount > 0 ? " · \(awaitingApprovalCount) waiting for folder approval below" : "")")
                     .font(Theme.captionFont).foregroundStyle(.secondary)
             }
             if organizer.watchDesktop {
@@ -117,9 +137,9 @@ struct TidyPreviewSheet: View {
                         }
                     }.font(.caption).foregroundStyle(.secondary)
                 }
-                if !plan.unapprovedExistingFolders.isEmpty {
-                    Text("Allow Holen to add files to these existing folders:").font(.caption)
-                    ForEach(plan.unapprovedExistingFolders, id: \.self) { folder in
+                if !mergedUnapproved.isEmpty {
+                    Text("Allow Holen to add files and folders to these existing folders:").font(.caption)
+                    ForEach(mergedUnapproved, id: \.self) { folder in
                         Toggle(folder.lastPathComponent, isOn: Binding(get: { approved.contains(folder) }, set: { if $0 { approved.insert(folder) } else { approved.remove(folder) } }))
                     }
                 }

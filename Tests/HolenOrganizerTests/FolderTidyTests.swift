@@ -280,4 +280,25 @@ final class FolderTidyTests: XCTestCase {
         XCTAssertEqual(restore.restored[0].restoredURL.lastPathComponent, "v1.0 Notes (restored)")
         XCTAssertEqual(try FileFingerprint.inspect(restore.restored[0].restoredURL).fingerprint.inode, originalInode)
     }
+
+    func testExistingDestinationDirectoriesAndApprovalHelper() async throws {
+        let sandbox = try await makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let notes = sandbox.downloads.appendingPathComponent("Course Notes", isDirectory: true)
+        try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+        try Data("pdf".utf8).write(to: notes.appendingPathComponent("ch1.pdf"))
+
+        let plan = FolderTidyPlanner.plan(in: sandbox.downloads, allowedFolders: canonicalFolders)
+        let destinations = plan.existingDestinationDirectories()
+        XCTAssertEqual(destinations.map(\.lastPathComponent), ["Documents"])
+
+        let unapproved = sandbox.downloads.appendingPathComponent("UnapprovedTarget", isDirectory: true)
+        try FileManager.default.createDirectory(at: unapproved, withIntermediateDirectories: true)
+        let before = await sandbox.mover.isExistingFolderApproved(unapproved)
+        XCTAssertFalse(before)
+        _ = await sandbox.mover.approveExistingFolder(unapproved)
+        let after = await sandbox.mover.isExistingFolderApproved(unapproved)
+        XCTAssertTrue(after)
+    }
 }

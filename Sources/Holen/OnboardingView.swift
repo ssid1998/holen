@@ -91,6 +91,9 @@ struct OnboardingView: View {
     @State private var justMoved: String?
     @State private var sortResult: SweepApplyResult?
     @State private var sortPlan: SweepPlan?
+    @State private var onboardingFolderPlan: FolderTidyPlan?
+    @State private var includeExistingFolders = true
+    @State private var folderApplyResult: FolderTidyApplyResult?
     @State private var batchID: UUID?
     @State private var stayedDisplayCount = 0
     @State private var showStayedList = false
@@ -130,8 +133,17 @@ struct OnboardingView: View {
         relocationReason != nil && !relocationDismissed
     }
 
+    private var selectedFolderCount: Int {
+        guard includeExistingFolders else { return 0 }
+        return onboardingFolderPlan?.actionableItems.count ?? 0
+    }
+
     private var selectedSortCount: Int {
         drafts.filter(\.selected).reduce(0) { $0 + $1.count }
+    }
+
+    private var totalSelectedSortCount: Int {
+        selectedSortCount + selectedFolderCount
     }
 
     var body: some View {
@@ -270,12 +282,20 @@ struct OnboardingView: View {
             if preparingSort {
                 ProgressView().controlSize(.small).accessibilityLabel("Preparing selected files")
                 Text("Preparing sort…").foregroundStyle(palette.secondary)
-            } else if selectedSortCount == 0 {
+            } else if totalSelectedSortCount == 0 {
                 Button("Continue") { step = .browser }
                     .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
                     .keyboardShortcut(.defaultAction)
             } else {
-                Button("Sort \(selectedSortCount) \(fileWord(selectedSortCount))") { performInitialSort() }
+                let buttonTitle: String = {
+                    if selectedSortCount > 0 && selectedFolderCount > 0 {
+                        return "Sort \(selectedSortCount) \(fileWord(selectedSortCount)) & \(selectedFolderCount) \(folderWord(selectedFolderCount))"
+                    } else if selectedFolderCount > 0 {
+                        return "Sort \(selectedFolderCount) \(folderWord(selectedFolderCount))"
+                    }
+                    return "Sort \(selectedSortCount) \(fileWord(selectedSortCount))"
+                }()
+                Button(buttonTitle) { performInitialSort() }
                     .buttonStyle(OnbPrimaryButtonStyle(palette: palette))
                     .keyboardShortcut(.defaultAction)
             }
@@ -868,11 +888,26 @@ struct OnboardingView: View {
     private var proposalContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let census {
-                Text("\(census.sortableCount) of \(census.totalFoundCount) \(fileWord(census.totalFoundCount)) ready to sort. Click a folder name to rename, or untick to keep it in Downloads.")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(palette.secondary)
-                    .lineSpacing(1.5)
-                    .fixedSize(horizontal: false, vertical: true)
+                let folderCount = onboardingFolderPlan?.actionableItems.count ?? 0
+                if census.totalFoundCount > 0 && folderCount > 0 {
+                    Text("\(census.sortableCount) \(fileWord(census.sortableCount)) and \(folderCount) existing \(folderWord(folderCount)) ready to organize. Click a folder name to rename, or untick to leave it in Downloads.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.secondary)
+                        .lineSpacing(1.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if folderCount > 0 {
+                    Text("\(folderCount) existing \(folderWord(folderCount)) ready to organize into your main Downloads folders.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.secondary)
+                        .lineSpacing(1.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("\(census.sortableCount) of \(census.totalFoundCount) \(fileWord(census.totalFoundCount)) ready to sort. Click a folder name to rename, or untick to keep it in Downloads.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.secondary)
+                        .lineSpacing(1.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -903,6 +938,33 @@ struct OnboardingView: View {
                                 .foregroundStyle(palette.muted)
                                 .multilineTextAlignment(.trailing)
                         }
+                    }
+
+                    if let fp = onboardingFolderPlan, !fp.actionableItems.isEmpty {
+                        let actionable = fp.actionableItems
+                        let protectedCount = fp.items.filter(\.isActionLocked).count + fp.skipped.count
+                        VStack(alignment: .leading, spacing: 6) {
+                            Toggle("Also tidy \(actionable.count) existing \(folderWord(actionable.count)) & subfolders", isOn: $includeExistingFolders)
+                                .toggleStyle(AmberCheckboxToggleStyle(palette: palette, showLabel: true))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.primary)
+                            Text("Coherent folders move intact inside their matching folder; dump folders can have contents sorted later in Preview Tidy.\(protectedCount > 0 ? " \(protectedCount) protected/system \(folderWord(protectedCount)) stay untouched." : "")")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                            let previewItems = Array(actionable.prefix(4))
+                            if includeExistingFolders && !previewItems.isEmpty {
+                                Text(previewItems.map { "\($0.folderName) → \($0.suggestedDestinationFolder)" }.joined(separator: " · ") + (actionable.count > previewItems.count ? " · +\(actionable.count - previewItems.count) more" : ""))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(palette.secondary)
+                                    .lineLimit(2)
+                                    .truncationMode(.tail)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.surface))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.hairline, lineWidth: 1))
                     }
 
                     if let census, census.isTruncated {
@@ -963,7 +1025,11 @@ struct OnboardingView: View {
             let verb = census.stayedCount == 1 ? "stays" : "stay"
             parts.append("\(census.stayedCount) \(fileWord(census.stayedCount)) \(verb) (hidden, unfinished, or still being written)")
         }
-        if census.existingFolderCount > 0 {
+        if let fp = onboardingFolderPlan, !fp.actionableItems.isEmpty {
+            if !includeExistingFolders {
+                parts.append("\(fp.actionableItems.count) existing \(folderWord(fp.actionableItems.count)) untouched")
+            }
+        } else if census.existingFolderCount > 0 {
             parts.append("\(census.existingFolderCount) existing \(census.existingFolderCount == 1 ? "folder" : "folders") untouched")
         }
         return parts.joined(separator: " · ")
@@ -986,14 +1052,31 @@ struct OnboardingView: View {
     @ViewBuilder private var resultContent: some View {
         if let result = sortResult {
             VStack(alignment: .leading, spacing: 10) {
-                if result.failures.isEmpty && result.skippedGateOrChanged.isEmpty {
-                    Text("\(result.moved.count) \(fileWord(result.moved.count)) organized into \(movedFolderCounts.count) \(folderWord(movedFolderCounts.count)). New downloads will sort automatically.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(palette.secondary)
-                        .lineSpacing(1.5)
-                        .fixedSize(horizontal: false, vertical: true)
+                let folderMoved = folderApplyResult?.movedFolders.count ?? 0
+                let folderFailures = folderApplyResult?.failures.count ?? 0
+                let totalFailures = result.failures.count + result.skippedGateOrChanged.count + folderFailures
+                if totalFailures == 0 {
+                    if folderMoved > 0 && result.moved.count > 0 {
+                        Text("\(result.moved.count) \(fileWord(result.moved.count)) and \(folderMoved) \(folderWord(folderMoved)) organized. New downloads will sort automatically.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.secondary)
+                            .lineSpacing(1.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if folderMoved > 0 {
+                        Text("\(folderMoved) \(folderWord(folderMoved)) organized into your main Downloads folders. New downloads will sort automatically.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.secondary)
+                            .lineSpacing(1.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("\(result.moved.count) \(fileWord(result.moved.count)) organized into \(movedFolderCounts.count) \(folderWord(movedFolderCounts.count)). New downloads will sort automatically.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.secondary)
+                            .lineSpacing(1.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 } else {
-                    Text("\(result.moved.count) sorted. \(result.failures.count + result.skippedGateOrChanged.count) couldn’t be moved.")
+                    Text("\(result.moved.count + folderMoved) sorted. \(totalFailures) couldn’t be moved.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(palette.secondary)
                     Text("New downloads will sort automatically.")
@@ -1279,11 +1362,16 @@ struct OnboardingView: View {
                     classifierDestinations: $0.classifierDestinations
                 )
             }
+            let allowedForFolders = await organizer.allowedFolders(in: manager.downloadDirectory)
+            let detectedFolders = FolderTidyPlanner.plan(in: manager.downloadDirectory, allowedFolders: allowedForFolders)
+            onboardingFolderPlan = detectedFolders
+            includeExistingFolders = !detectedFolders.actionableItems.isEmpty
+            folderApplyResult = nil
             sortResult = nil
             sortPlan = nil
             batchID = nil
             showStayedList = false
-            if found.totalFoundCount == 0 {
+            if found.totalFoundCount == 0 && detectedFolders.actionableItems.isEmpty {
                 sortPhase = .empty
             } else {
                 sortPhase = .proposal
@@ -1387,14 +1475,36 @@ struct OnboardingView: View {
                     dropPumpRunning = false
                 }
 
+                var appliedFolders: FolderTidyApplyResult?
+                if includeExistingFolders, let currentFolderPlan = onboardingFolderPlan, !currentFolderPlan.actionableItems.isEmpty {
+                    let existingTargets = currentFolderPlan.existingDestinationDirectories()
+                    let proposalApproved = Set(tickedExisting.map { $0.lowercased() })
+                    for dest in existingTargets {
+                        let nameLower = dest.lastPathComponent.lowercased()
+                        if proposalApproved.contains(nameLower) || tickedNames.contains(nameLower) || SidebarFolders.category(forFolderName: dest.lastPathComponent) != nil {
+                            _ = await organizer.mover.approveExistingFolder(dest)
+                        }
+                    }
+                    appliedFolders = await FolderTidyPlanner.apply(
+                        plan: currentFolderPlan,
+                        mover: organizer.mover,
+                        journal: organizer.journal,
+                        batchID: result.batchID
+                    )
+                }
+
+                folderApplyResult = appliedFolders
                 batchID = result.batchID
                 sortResult = result
                 sortPlan = plan
                 let union = census.totalFoundCount - result.moved.count
                 stayedDisplayCount = max(0, union)
                 await organizer.seedRecentDownloads(urls: result.moved.map(\.destinationURL))
+                organizer.folderRevision += 1
                 skipSorting = false
-                let succeeded = !(result.moved.isEmpty && plan.includedItems.count > 0)
+                let movedTotal = result.moved.count + (appliedFolders?.totalMoved ?? 0)
+                let intendedTotal = plan.includedItems.count + (includeExistingFolders ? (onboardingFolderPlan?.actionableItems.count ?? 0) : 0)
+                let succeeded = !(movedTotal == 0 && intendedTotal > 0)
                 sortPhase = succeeded ? .result : .failed
                 if succeeded {
                     presentAllTidyToast(result)
