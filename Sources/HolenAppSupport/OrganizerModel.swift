@@ -31,6 +31,10 @@ public final class OrganizerModel {
     public let recent: RecentDownloadsHardlinkStore
     public let dock: DockStackManager
     public var plan: SweepPlan?
+    public var folderPlan: FolderTidyPlan?
+    /// Incremented whenever sorting or folder tidy changes files on disk,
+    /// so the unified sidebar can refresh live folder counts.
+    public var folderRevision = 0
     public var busy = false
     public var message: String?
     public func dismissMessage() {
@@ -719,24 +723,81 @@ public final class OrganizerModel {
     public func preview(_ root: URL) async {
         guard !busy else { return }
         busy = true
-        plan = await planner.preview(in: root)
+        let filePlan = await planner.preview(in: root)
+        let allowed = await allowedFolders(in: root)
+        let folders = FolderTidyPlanner.plan(in: root, allowedFolders: allowed)
+        plan = filePlan
+        folderPlan = folders
         busy = false
     }
     public func include(_ id: UUID, _ value: Bool) { plan?.setIncluded(value, for: id) }
+    public func setFolderIncluded(_ id: UUID, _ value: Bool) {
+        guard var current = folderPlan,
+              let idx = current.items.firstIndex(where: { $0.id == id }),
+              !current.items[idx].isActionLocked else { return }
+        current.items[idx].isIncluded = value
+        folderPlan = current
+    }
+    public func setFolderAction(_ id: UUID, _ action: FolderTidyAction) {
+        guard var current = folderPlan,
+              let idx = current.items.firstIndex(where: { $0.id == id }),
+              !current.items[idx].isActionLocked else { return }
+        current.items[idx].selectedAction = action
+        current.items[idx].isIncluded = (action != .keepAtRoot)
+        folderPlan = current
+    }
     public func apply(_ approvals: Set<URL>) async {
         guard historyRecovered else { message = "Resolve the interrupted file operation before continuing."; return }
         guard !busy, !scanInProgress else { message = "A file check is running. Please retry in a moment."; return }
-        guard let plan else { return }
+        guard plan != nil || folderPlan != nil else { return }
         busy = true
-        let result = await planner.apply(plan, approvedExistingFolders: approvals)
-        showRestoreAction = !result.moved.isEmpty
-        let pruned = await pruneJournal()
+        var fileSummary = ""
+        var movedAny = false
+        var movedDestinations: [URL] = []
+
+        if let plan {
+            let result = await planner.apply(plan, approvedExistingFolders: approvals)
+            movedAny = movedAny || !result.moved.isEmpty
+            movedDestinations = result.moved.map(\.destinationURL)
+            let pruned = await pruneJournal()
+            fileSummary = Self.applySummary(result: result, pruned: pruned)
+        }
+
+        if let folderPlan, !folderPlan.actionableItems.isEmpty {
+            let folderResult = await FolderTidyPlanner.apply(
+                plan: folderPlan,
+                mover: mover,
+                journal: journal
+            )
+            movedAny = movedAny || folderResult.totalMoved > 0
+            var parts: [String] = []
+            if !folderResult.movedFolders.isEmpty {
+                parts.append("Moved \(folderResult.movedFolders.count) folder\(folderResult.movedFolders.count == 1 ? "" : "s") intact")
+            }
+            if !folderResult.unpackedFiles.isEmpty {
+                parts.append("sorted \(folderResult.unpackedFiles.count) file\(folderResult.unpackedFiles.count == 1 ? "" : "s") from subfolders")
+            }
+            if !folderResult.keptNonEmptyFolders.isEmpty {
+                parts.append("kept \(folderResult.keptNonEmptyFolders.count) non-empty folder\(folderResult.keptNonEmptyFolders.count == 1 ? "" : "s")")
+            }
+            if !folderResult.failures.isEmpty {
+                parts.append("\(folderResult.failures.count) folder error\(folderResult.failures.count == 1 ? "" : "s")")
+            }
+            if !parts.isEmpty {
+                let folderLine = parts.joined(separator: ", ") + "."
+                fileSummary = fileSummary.isEmpty ? folderLine : "\(fileSummary) \(folderLine)"
+            }
+        }
+
+        showRestoreAction = movedAny
         await refreshHistory()
-        message = Self.applySummary(result: result, pruned: pruned)
+        message = fileSummary.isEmpty ? "Nothing was moved." : fileSummary
         self.plan = nil
+        self.folderPlan = nil
+        folderRevision += 1
         busy = false
-        if let manager = automationManager {
-            await runExtractInstallPass(manager: manager, movedDestinations: result.moved.map(\.destinationURL))
+        if let manager = automationManager, !movedDestinations.isEmpty {
+            await runExtractInstallPass(manager: manager, movedDestinations: movedDestinations)
         }
     }
 

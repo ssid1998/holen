@@ -23,16 +23,19 @@ struct TidyPreviewSheet: View {
     var body: some View {
         let items = organizer.plan?.items ?? []
         let includedItems = organizer.plan?.includedItems ?? []
+        let folderItems = organizer.folderPlan?.items ?? []
+        let actionableFolders = organizer.folderPlan?.actionableItems ?? []
         // Preview must not promise moves Apply will skip: an included item
         // whose existing destination folder is not yet approved is only
         // ready once its folder toggle below is on.
-        let readyCount = includedItems.filter { !$0.requiresFolderApproval || approved.contains($0.destinationDirectory) }.count
-        let awaitingApprovalCount = includedItems.count - readyCount
+        let readyFileCount = includedItems.filter { !$0.requiresFolderApproval || approved.contains($0.destinationDirectory) }.count
+        let readyCount = readyFileCount + actionableFolders.count
+        let awaitingApprovalCount = includedItems.count - readyFileCount
         let excludedCount = items.count - includedItems.count
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Preview Tidy").font(Theme.sheetHeading)
-                Text("\(readyCount) loose file\(readyCount == 1 ? "" : "s") in \(activeRoot.lastPathComponent) ready to sort\(awaitingApprovalCount > 0 ? " · \(awaitingApprovalCount) waiting for folder approval below" : "") · Existing subfolders untouched")
+                Text("\(readyFileCount) file\(readyFileCount == 1 ? "" : "s") and \(actionableFolders.count) folder\(actionableFolders.count == 1 ? "" : "s") in \(activeRoot.lastPathComponent) ready to tidy\(awaitingApprovalCount > 0 ? " · \(awaitingApprovalCount) waiting for folder approval below" : "")")
                     .font(Theme.captionFont).foregroundStyle(.secondary)
             }
             if organizer.watchDesktop {
@@ -48,21 +51,71 @@ struct TidyPreviewSheet: View {
             }
             if organizer.busy { ProgressView("Checking files…").frame(maxWidth: .infinity, minHeight: 180) }
             else if let plan = organizer.plan {
-                if plan.items.isEmpty { Text("No files are ready to move.").frame(maxWidth: .infinity, maxHeight: 120) }
-                else {
-                    List(plan.items) { item in
-                        HStack(spacing: 8) {
-                            Toggle("", isOn: Binding(get: { organizer.plan?.items.first(where: { $0.id == item.id })?.isIncluded ?? false }, set: { organizer.include(item.id, $0) }))
-                                .labelsHidden().accessibilityLabel("Move \(item.sourceURL.lastPathComponent)")
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.sourceURL.lastPathComponent).font(Theme.filenameFont).lineLimit(1).truncationMode(.middle)
-                                Text([item.whyLine.isEmpty ? item.reason : item.whyLine, item.sourceApp].compactMap { $0 }.joined(separator: " · "))
-                                    .font(Theme.captionFont).foregroundStyle(.secondary).lineLimit(1)
+                if plan.items.isEmpty && folderItems.isEmpty {
+                    Text("No files or folders are ready to move.").frame(maxWidth: .infinity, maxHeight: 120)
+                } else {
+                    if !plan.items.isEmpty {
+                        List(plan.items) { item in
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: Binding(get: { organizer.plan?.items.first(where: { $0.id == item.id })?.isIncluded ?? false }, set: { organizer.include(item.id, $0) }))
+                                    .labelsHidden().accessibilityLabel("Move \(item.sourceURL.lastPathComponent)")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.sourceURL.lastPathComponent).font(Theme.filenameFont).lineLimit(1).truncationMode(.middle)
+                                    Text([item.whyLine.isEmpty ? item.reason : item.whyLine, item.sourceApp].compactMap { $0 }.joined(separator: " · "))
+                                        .font(Theme.captionFont).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                Text("→ \(item.destinationFolderName)\(item.requiresFolderApproval && !approved.contains(item.destinationDirectory) ? " · needs folder approval" : "")").font(Theme.bodyFont).foregroundStyle(.secondary)
                             }
-                            Spacer()
-                            Text("→ \(item.destinationFolderName)\(item.requiresFolderApproval && !approved.contains(item.destinationDirectory) ? " · needs folder approval" : "")").font(Theme.bodyFont).foregroundStyle(.secondary)
+                        }.frame(minHeight: folderItems.isEmpty ? 180 : 120)
+                    }
+                    if !folderItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Existing folders").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            List(folderItems) { folder in
+                                HStack(spacing: 8) {
+                                    Toggle("", isOn: Binding(
+                                        get: { organizer.folderPlan?.items.first(where: { $0.id == folder.id })?.isIncluded ?? false },
+                                        set: { organizer.setFolderIncluded(folder.id, $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .disabled(folder.isActionLocked)
+                                    .accessibilityLabel("Tidy folder \(folder.folderName)")
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(folder.folderName) (\(folder.fileCount))").font(Theme.filenameFont).lineLimit(1).truncationMode(.middle)
+                                        Text(folder.reason).font(Theme.captionFont).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if folder.isActionLocked {
+                                        Text("Kept at root").font(Theme.captionFont).foregroundStyle(.secondary)
+                                    } else {
+                                        Text(folder.selectedAction == .moveIntact ? "→ \(folder.suggestedDestinationFolder)/\(folder.folderName)" : (folder.selectedAction == .unpackContents ? "→ Sort contents" : "Keep at root"))
+                                            .font(Theme.captionFont).foregroundStyle(.secondary).lineLimit(1)
+                                        Picker("Action", selection: Binding(
+                                            get: { organizer.folderPlan?.items.first(where: { $0.id == folder.id })?.selectedAction ?? folder.selectedAction },
+                                            set: { organizer.setFolderAction(folder.id, $0) }
+                                        )) {
+                                            ForEach(FolderTidyAction.allCases, id: \.self) { action in
+                                                Text(action.label).tag(action)
+                                            }
+                                        }
+                                        .labelsHidden()
+                                        .frame(width: 120)
+                                    }
+                                }
+                            }.frame(minHeight: 130)
                         }
-                    }.frame(minHeight: 180)
+                    }
+                }
+                if let skippedFolders = organizer.folderPlan?.skipped, !skippedFolders.isEmpty {
+                    DisclosureGroup("\(skippedFolders.count) skipped system or protected folder\(skippedFolders.count == 1 ? "" : "s")") {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(skippedFolders) { skipped in
+                                Text("\(skipped.sourceURL.lastPathComponent) — \(skipped.reason)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }.font(.caption).foregroundStyle(.secondary)
                 }
                 if !plan.unapprovedExistingFolders.isEmpty {
                     Text("Allow Holen to add files to these existing folders:").font(.caption)

@@ -386,6 +386,209 @@ public actor ExclusiveMover {
         }
     }
 
+    /// Atomically moves an entire folder (preserving all internal subfolders/files)
+    /// into `destinationDirectory` using `renameatx_np(..., RENAME_EXCL)` with
+    /// collision suffixes and durable `UndoJournal` logging. Never overwrites.
+    public func moveDirectory(
+        from sourceURL: URL,
+        toDirectory destinationDirectory: URL,
+        desiredName: String,
+        expectedFingerprint: FileFingerprint,
+        batchID: UUID,
+        reason: String,
+        whyLine: String? = nil
+    ) async throws -> MoveResult {
+        if TorrentStagingGuard.isTorrentStagingPath(sourceURL) {
+            throw MoverError.torrentStagingExcluded(sourceURL)
+        }
+        guard !desiredName.isEmpty, desiredName != ".", desiredName != "..",
+              !desiredName.contains("/"), !desiredName.contains("\\"), !desiredName.contains(":"),
+              !desiredName.utf8.contains(0) else {
+            throw MoverError.invalidDesiredFileName(desiredName)
+        }
+
+        let fm = FileManager.default
+        let sourceParent = sourceURL.deletingLastPathComponent().resolvingSymlinksInPath()
+        guard let parentIdentity = Self.folderIdentity(sourceParent) else {
+            throw MoverError.sourceChanged("Parent folder missing or not a plain directory")
+        }
+
+        let (currentFP, st) = try FileFingerprint.inspect(sourceURL)
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw MoverError.sourceChanged("Source is no longer a folder")
+        }
+        guard currentFP.inode == expectedFingerprint.inode,
+              currentFP.volumeID == expectedFingerprint.volumeID else {
+            throw MoverError.sourceChanged("Folder identity changed before move")
+        }
+
+        if !fm.fileExists(atPath: destinationDirectory.path) {
+            try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+        }
+        let destParentFD = open(destinationDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard destParentFD >= 0 else {
+            throw MoverError.destinationNotDirectory(destinationDirectory)
+        }
+        defer { close(destParentFD) }
+
+        let srcParentFD = open(sourceParent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard srcParentFD >= 0 else {
+            throw MoverError.sourceChanged("Parent folder could not be opened safely")
+        }
+        defer { close(srcParentFD) }
+
+        var srcParentStat = Darwin.stat()
+        var destParentStat = Darwin.stat()
+        guard fstat(srcParentFD, &srcParentStat) == 0,
+              fstat(destParentFD, &destParentStat) == 0 else {
+            throw MoverError.renameFailed(code: errno, message: String(cString: strerror(errno)))
+        }
+        guard srcParentStat.st_dev == destParentStat.st_dev else {
+            throw MoverError.crossVolumeUnsupported
+        }
+
+        let entryID = try await journal.recordIntent(
+            batchID: batchID,
+            sourceURL: sourceURL,
+            destinationDirectory: destinationDirectory,
+            desiredFileName: desiredName,
+            fingerprint: currentFP,
+            reason: reason,
+            whyLine: whyLine,
+            parentVolumeID: parentIdentity.volumeID,
+            parentInode: parentIdentity.inode,
+            isDirectory: true
+        )
+
+        var lastErrno: Int32 = 0
+        for attempt in 1...maxCollisionAttempts {
+            let candidateName = attempt == 1 ? desiredName : "\(desiredName) (\(attempt))"
+            let candidateURL = destinationDirectory.appendingPathComponent(candidateName, isDirectory: true)
+            let rc = renameatx_np(srcParentFD, sourceURL.lastPathComponent, destParentFD, candidateName, UInt32(RENAME_EXCL))
+            if rc == 0 {
+                try await journal.recordDone(id: entryID, actualDestinationURL: candidateURL)
+                return MoveResult(
+                    entryID: entryID,
+                    sourceURL: sourceURL,
+                    destinationURL: candidateURL,
+                    fingerprint: currentFP,
+                    collided: attempt > 1
+                )
+            }
+            lastErrno = errno
+            if lastErrno == EEXIST {
+                continue
+            }
+            try? await journal.recordFailed(id: entryID, error: String(cString: strerror(lastErrno)))
+            throw MoverError.renameFailed(code: lastErrno, message: String(cString: strerror(lastErrno)))
+        }
+
+        try? await journal.recordFailed(id: entryID, error: "Too many collisions")
+        throw MoverError.tooManyCollisions(destinationDirectory.appendingPathComponent(desiredName))
+    }
+
+    /// Moves a single regular file from a direct subfolder (`root/<subfolder>/<file>`)
+    /// into a sibling approved folder (`root/<target>/<file>`) using atomic `RENAME_EXCL`
+    /// with collision suffixes and durable `UndoJournal` logging.
+    /// Never overwrites and never escapes `root`.
+    public func moveFileFromSubfolder(
+        sourceURL: URL,
+        inRoot root: URL,
+        toDirectory destinationDirectory: URL,
+        batchID: UUID,
+        reason: String,
+        expectedFingerprint: FileFingerprint,
+        whyLine: String? = nil
+    ) async throws -> MoveOutcome {
+        if TorrentStagingGuard.isExcludedFromOrganization(sourceURL) || TorrentStagingGuard.isTorrentStagingPath(destinationDirectory) {
+            throw MoverError.torrentStagingExcluded(sourceURL)
+        }
+        let canonicalRoot = Self.canonicalFolderPath(root)
+        let subfolder = sourceURL.deletingLastPathComponent().resolvingSymlinksInPath()
+        let destParent = destinationDirectory.deletingLastPathComponent().resolvingSymlinksInPath()
+        guard Self.canonicalFolderPath(subfolder.deletingLastPathComponent()) == canonicalRoot,
+              Self.canonicalFolderPath(destParent) == canonicalRoot else {
+            throw MoverError.destinationNotDirectory(destinationDirectory)
+        }
+
+        let (sourceFP, sourceStat) = try FileFingerprint.inspect(sourceURL)
+        guard (sourceStat.st_mode & S_IFMT) == S_IFREG else {
+            throw MoverError.sourceNotRegularFile
+        }
+        guard sourceFP == expectedFingerprint else {
+            throw MoverError.sourceChanged("left at \(sourceURL.path)")
+        }
+
+        guard let subfolderIdentity = Self.folderIdentity(subfolder) else {
+            throw MoverError.sourceChanged("Source subfolder missing or not a plain directory")
+        }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationDirectory.path) {
+            guard let destIdentity = Self.folderIdentity(destinationDirectory),
+                  approvedExistingFolders[Self.canonicalFolderPath(destinationDirectory)]?.matchesPersisted(destIdentity) == true else {
+                return .requiresFolderApproval(folder: destinationDirectory)
+            }
+        } else {
+            try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+            _ = approveExistingFolder(destinationDirectory)
+        }
+
+        let srcFD = open(subfolder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard srcFD >= 0 else { throw MoverError.sourceChanged("Source subfolder could not be opened safely") }
+        defer { close(srcFD) }
+
+        let dstFD = open(destinationDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard dstFD >= 0 else { throw MoverError.destinationNotDirectory(destinationDirectory) }
+        defer { close(dstFD) }
+
+        var srcStat = Darwin.stat()
+        var dstStat = Darwin.stat()
+        guard fstat(srcFD, &srcStat) == 0, fstat(dstFD, &dstStat) == 0 else {
+            throw MoverError.renameFailed(code: errno, message: String(cString: strerror(errno)))
+        }
+        guard srcStat.st_dev == dstStat.st_dev else {
+            throw MoverError.crossVolumeUnsupported
+        }
+
+        let desiredName = sourceURL.lastPathComponent
+        let entryID = try await journal.recordIntent(
+            batchID: batchID,
+            sourceURL: sourceURL,
+            destinationDirectory: destinationDirectory,
+            desiredFileName: desiredName,
+            fingerprint: sourceFP,
+            reason: reason,
+            whyLine: whyLine,
+            parentVolumeID: subfolderIdentity.volumeID,
+            parentInode: subfolderIdentity.inode
+        )
+
+        var lastErrno: Int32 = 0
+        for attempt in 1...maxCollisionAttempts {
+            let candidateName = Self.candidateFileName(baseName: desiredName, attempt: attempt)
+            let candidateURL = destinationDirectory.appendingPathComponent(candidateName)
+            let rc = renameatx_np(srcFD, desiredName, dstFD, candidateName, UInt32(RENAME_EXCL))
+            if rc == 0 {
+                try await journal.recordDone(id: entryID, actualDestinationURL: candidateURL)
+                return .moved(MoveResult(
+                    entryID: entryID,
+                    sourceURL: sourceURL,
+                    destinationURL: candidateURL,
+                    fingerprint: sourceFP,
+                    collided: attempt > 1
+                ))
+            }
+            lastErrno = errno
+            if lastErrno == EEXIST { continue }
+            try? await journal.recordFailed(id: entryID, error: String(cString: strerror(lastErrno)))
+            throw MoverError.renameFailed(code: lastErrno, message: String(cString: strerror(lastErrno)))
+        }
+
+        try? await journal.recordFailed(id: entryID, error: "Too many collisions")
+        throw MoverError.tooManyCollisions(destinationDirectory.appendingPathComponent(desiredName))
+    }
+
     /// Reverses every completed move in one journal batch (the first-run
     /// onboarding sort is one batch) in reverse order, so a single
     /// "Undo sort" restores the whole group. Each file keeps the

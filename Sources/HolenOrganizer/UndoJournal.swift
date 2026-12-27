@@ -25,6 +25,8 @@ public struct UndoJournalEntry: Codable, Equatable, Sendable, Identifiable {
     public var errorMessage: String?
     /// Plain-language why line recorded at move time; nil for older entries.
     public let whyLine: String?
+    /// True when this journal entry represents an atomic whole-folder move.
+    public var isDirectory: Bool? = nil
 
     public var sourceURL: URL { URL(fileURLWithPath: sourcePath) }
     public var destinationURL: URL? { actualDestinationPath.map { URL(fileURLWithPath: $0) } }
@@ -57,6 +59,7 @@ private struct JournalRecord: Codable {
     let sourceApp: String?
     let tag: String?
     var whyLine: String? = nil
+    var isDirectory: Bool? = nil
     let errorMessage: String?
 }
 
@@ -126,7 +129,8 @@ public actor UndoJournal {
         whyLine: String? = nil,
         timestamp: Date = Date(),
         parentVolumeID: UInt64? = nil,
-        parentInode: UInt64? = nil
+        parentInode: UInt64? = nil,
+        isDirectory: Bool? = nil
     ) throws -> UUID {
         let history = try entries() // Refuse to move files if undo history is unreadable.
         guard !history.contains(where: { $0.status == .pending }), !hasPendingRestore() else { throw UndoJournalError.recoveryRequired }
@@ -146,6 +150,7 @@ public actor UndoJournal {
             sourceApp: sourceApp,
             tag: tag,
             whyLine: whyLine,
+            isDirectory: isDirectory,
             errorMessage: nil
         )
         try append(record)
@@ -283,7 +288,8 @@ public actor UndoJournal {
                     tag: record.tag,
                     status: .pending,
                     errorMessage: nil,
-                    whyLine: record.whyLine
+                    whyLine: record.whyLine,
+                    isDirectory: record.isDirectory
                 )
                 if byID[record.id] == nil { order.append(record.id) }
                 byID[record.id] = entry

@@ -270,6 +270,7 @@ struct MainView: View {
             if organizer.isWatching { organizer.startAutomaticSorting(manager: manager) }
         }
         .onChange(of: mediaEnabled) { _, _ in refreshFolders() }
+        .onChange(of: organizer.folderRevision) { _, _ in refreshFolders() }
         .onChange(of: manager.downloads.count) { _, _ in refreshFolders() }
         .onChange(of: manager.downloads.filter(\.status.isActive).count) { _, active in
             NSApp.dockTile.badgeLabel = active > 0 ? String(active) : nil
