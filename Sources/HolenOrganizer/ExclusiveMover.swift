@@ -82,6 +82,27 @@ public actor ExclusiveMover {
     struct FolderIdentity: Codable, Equatable, Sendable {
         let volumeID: UInt64
         let inode: UInt64
+        let volumeUUID: String?
+
+        init(volumeID: UInt64, inode: UInt64, volumeUUID: String? = nil) {
+            self.volumeID = volumeID
+            self.inode = inode
+            self.volumeUUID = volumeUUID
+        }
+
+        /// Reboot-safe match: APFS reassigns `st_dev` (`volumeID`) across
+        /// restarts, so prefer `volumeUUID + inode` when available and fall
+        /// back to `inode` for legacy entries saved before `volumeUUID`.
+        func matchesPersisted(_ current: FolderIdentity) -> Bool {
+            if self.volumeID == current.volumeID && self.inode == current.inode {
+                return true
+            }
+            guard self.inode == current.inode else { return false }
+            if let savedUUID = self.volumeUUID, let currentUUID = current.volumeUUID {
+                return savedUUID == currentUUID
+            }
+            return true
+        }
     }
     private var approvedExistingFolders: [String: FolderIdentity] = [:]
     private let approvalsURL: URL
@@ -158,14 +179,16 @@ public actor ExclusiveMover {
     }
 
     public func isExistingFolderApproved(_ folderURL: URL) -> Bool {
-        guard let current = Self.folderIdentity(folderURL) else { return false }
-        return approvedExistingFolders[Self.canonicalFolderPath(folderURL)] == current
+        guard let current = Self.folderIdentity(folderURL),
+              let saved = approvedExistingFolders[Self.canonicalFolderPath(folderURL)] else { return false }
+        return saved.matchesPersisted(current)
     }
 
     static func folderIdentity(_ url: URL) -> FolderIdentity? {
         guard let (fingerprint, stat) = try? FileFingerprint.inspect(url),
               (stat.st_mode & S_IFMT) == S_IFDIR else { return nil }
-        return FolderIdentity(volumeID: fingerprint.volumeID, inode: fingerprint.inode)
+        let uuid = (try? url.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString
+        return FolderIdentity(volumeID: fingerprint.volumeID, inode: fingerprint.inode, volumeUUID: uuid)
     }
 
     /// Moves `sourceURL` into `destinationDirectory` exclusively without ever overwriting existing files.
@@ -220,7 +243,8 @@ public actor ExclusiveMover {
         defer { close(rootFD) }
         var rootStat = Darwin.stat()
         guard fstat(rootFD, &rootStat) == 0,
-              FolderIdentity(volumeID: UInt64(rootStat.st_dev), inode: UInt64(rootStat.st_ino)) == rootIdentity else {
+              UInt64(rootStat.st_dev) == rootIdentity.volumeID,
+              UInt64(rootStat.st_ino) == rootIdentity.inode else {
             throw MoverError.destinationChanged(root.path)
         }
 
@@ -250,7 +274,7 @@ public actor ExclusiveMover {
         defer { close(destinationFD) }
         var st = Darwin.stat()
         guard fstat(destinationFD, &st) == 0 else { throw MoverError.destinationChanged(name) }
-        let destinationIdentity = FolderIdentity(volumeID: UInt64(st.st_dev), inode: UInt64(st.st_ino))
+        let destinationIdentity = FolderIdentity(volumeID: UInt64(st.st_dev), inode: UInt64(st.st_ino), volumeUUID: rootIdentity.volumeUUID)
         guard Self.folderIdentity(root) == rootIdentity,
               Self.folderIdentity(destinationDirectory) == destinationIdentity else {
             throw MoverError.destinationChanged(name)
@@ -262,7 +286,12 @@ public actor ExclusiveMover {
             guard persistApproval(destinationDirectory, destinationIdentity) else {
                 throw MoverError.destinationChanged("Could not save folder identity")
             }
-        } else if approvedExistingFolders[Self.canonicalFolderPath(destinationDirectory)] != destinationIdentity {
+        } else if let saved = approvedExistingFolders[Self.canonicalFolderPath(destinationDirectory)],
+                  saved.matchesPersisted(destinationIdentity) {
+            if saved.volumeUUID == nil || saved.volumeID != destinationIdentity.volumeID {
+                _ = persistApproval(destinationDirectory, destinationIdentity)
+            }
+        } else {
             return .requiresFolderApproval(folder: destinationDirectory)
         }
         guard sourceFP.volumeID == destinationIdentity.volumeID else {
@@ -416,7 +445,8 @@ public actor ExclusiveMover {
             throw RestoreError.originalFolderNotRecorded
         }
         // The original folder must still be the same real directory (never a symlink swapped in), or restore stops.
-        guard let parentIdentity = Self.folderIdentity(parentDir), entry.originalFolder == parentIdentity else {
+        guard let parentIdentity = Self.folderIdentity(parentDir),
+              entry.originalFolder?.matchesPersisted(parentIdentity) == true else {
             throw RestoreError.renameFailed(code: ENOENT, message: "Original folder is missing, replaced, or is not a plain folder")
         }
         let parentFD = open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
@@ -426,7 +456,8 @@ public actor ExclusiveMover {
         defer { close(parentFD) }
         var parentStat = Darwin.stat()
         guard fstat(parentFD, &parentStat) == 0,
-              FolderIdentity(volumeID: UInt64(parentStat.st_dev), inode: UInt64(parentStat.st_ino)) == parentIdentity else {
+              UInt64(parentStat.st_dev) == parentIdentity.volumeID,
+              UInt64(parentStat.st_ino) == parentIdentity.inode else {
             throw RestoreError.renameFailed(code: EBUSY, message: "Original folder changed before restore")
         }
         let currentFolder = currentDestURL.deletingLastPathComponent()
@@ -435,7 +466,7 @@ public actor ExclusiveMover {
         defer { close(currentFD) }
         var currentStat = Darwin.stat()
         guard fstat(currentFD, &currentStat) == 0 else { throw RestoreError.destinationMissing(currentFolder.path) }
-        let currentIdentity = FolderIdentity(volumeID: UInt64(currentStat.st_dev), inode: UInt64(currentStat.st_ino))
+        let currentIdentity = FolderIdentity(volumeID: UInt64(currentStat.st_dev), inode: UInt64(currentStat.st_ino), volumeUUID: parentIdentity.volumeUUID)
         beforeRenameHook?(parentDir)
 
         var lastErrorCode: Int32 = 0

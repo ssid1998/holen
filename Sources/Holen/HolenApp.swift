@@ -172,6 +172,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let torrentManager: TorrentManager
     private var server: LocalServer?
     private var statusItem: NSStatusItem?
+    private var recentPopover: NSPopover?
+    private var statusMenu: NSMenu?
     private var appliedIconAccent: HolenAccentOption?
     private var bundleTrashSource: DispatchSourceFileSystemObject?
     private var bundleTrashPrompted = false
@@ -271,6 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !isolatedTest {
                 setupStatusItem()
                 watchAppBundleForTrash()
+                migrateOffNativeDockStackIfNeeded()
             }
         }
         let flightGate = safetyGate
@@ -489,8 +492,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Menu-bar presence: just the needle icon, plus the total download
-    /// speed beside it while downloads are active. Clicking the icon drops
-    /// a small menu: Open Holen, Settings, Quit Holen.
+    /// speed beside it while downloads are active. Left-clicking opens the
+    /// custom Recent Downloads popover; right-clicking shows the quick menu.
     @MainActor private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         guard let button = item.button else { return }
@@ -502,11 +505,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.imagePosition = .imageLeading
         button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
         button.toolTip = "Holen"
-        button.setAccessibilityLabel("Holen menu")
+        button.setAccessibilityLabel("Holen Recent Downloads")
+        button.target = self
+        button.action = #selector(statusItemButtonClicked(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+
         let menu = NSMenu()
         let openItem = NSMenuItem(title: "Open Holen", action: #selector(statusItemClicked), keyEquivalent: "")
         openItem.target = self
         menu.addItem(openItem)
+        let downloadsItem = NSMenuItem(title: "Open Downloads", action: #selector(openDownloadsFromMenu), keyEquivalent: "")
+        downloadsItem.target = self
+        menu.addItem(downloadsItem)
         let settingsItem = NSMenuItem(title: "Settings", action: #selector(openSettingsFromMenu), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -515,10 +525,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.keyEquivalentModifierMask = [.command, .option]
         quitItem.target = self
         menu.addItem(quitItem)
-        item.menu = menu
+        statusMenu = menu
+
         statusItem = item
         updateStatusSpeed()
         trackStatusSpeed()
+    }
+
+    @MainActor @objc private func statusItemButtonClicked(_ sender: NSStatusBarButton) {
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            closeRecentPopover()
+            guard let item = statusItem, let menu = statusMenu else { return }
+            item.menu = menu
+            item.button?.performClick(nil)
+            item.menu = nil
+            return
+        }
+        toggleRecentPopover(relativeTo: sender)
+    }
+
+    @MainActor private func toggleRecentPopover(relativeTo button: NSStatusBarButton) {
+        if let popover = recentPopover, popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        let popover = recentPopover ?? NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+        let view = RecentDownloadsPopoverView(
+            manager: manager,
+            organizer: organizer,
+            downloadsDirectory: downloadsDir,
+            onOpenDownloads: { [weak self] in self?.openDownloadsFromMenu() },
+            onOpenHolen: { [weak self] in self?.showMainWindow() },
+            onOpenSettings: { [weak self] in self?.openSettingsFromMenu() },
+            onQuit: { [weak self] in self?.quitHolenFromMenu() },
+            onDismiss: { [weak self] in self?.closeRecentPopover() }
+        )
+        let controller = NSHostingController(rootView: view)
+        controller.sizingOptions = .preferredContentSize
+        popover.contentViewController = controller
+        recentPopover = popover
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        NSApp.activate(ignoringOtherApps: false)
+    }
+
+    @MainActor private func closeRecentPopover() {
+        recentPopover?.performClose(nil)
+    }
+
+    @objc private func openDownloadsFromMenu() {
+        let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+        NSWorkspace.shared.open(downloadsDir)
+    }
+
+    /// One-time migration off the native Dock folder stack to the custom
+    /// Recent Downloads menu-bar popover: cleanly removes any Holen Dock
+    /// tile and restores the original Downloads stack when present.
+    @MainActor private func migrateOffNativeDockStackIfNeeded() {
+        let key = "migratedToRecentPopover_v1"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        let org = organizer
+        Task {
+            do {
+                try await org.disableDockForUninstall()
+                UserDefaults.standard.set(true, forKey: key)
+            } catch {
+                Self.menuLog.error("Dock stack migration failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     @objc private func statusItemClicked() {

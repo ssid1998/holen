@@ -267,7 +267,8 @@ public actor SweepPlanner {
             throw CocoaError(.fileReadNoSuchFile)
         }
         let children = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-        if policyState.baselineRootIDs[root.path] == rootID {
+        if let previous = policyState.baselineRootIDs[root.path],
+           Self.baselineIdentityMatches(saved: previous, current: rootID) {
             return children.filter { policyState.baselinePaths.contains(Self.canonicalPath($0)) }.count
         }
 
@@ -292,7 +293,8 @@ public actor SweepPlanner {
     public func discoverCategories(in url: URL, using model: Layer2Classifier? = nil) async throws -> CategoryReview {
         let root = url.resolvingSymlinksInPath()
         guard let rootID = Self.baselineIdentity(of: root, type: S_IFDIR),
-              policyState.baselineRootIDs[root.path] == rootID else {
+              let savedRootID = policyState.baselineRootIDs[root.path],
+              Self.baselineIdentityMatches(saved: savedRootID, current: rootID) else {
             throw CocoaError(.fileReadNoPermission)
         }
         let sample = try CategorySample(root: root)
@@ -329,7 +331,8 @@ public actor SweepPlanner {
               CategorySuggestions.validated(names, limit: names.count, allowTypeTitles: true).count == names.count,
               names.allSatisfy({ Layer1Classifier.sanitizeFolderName($0) == $0 }),
               Self.baselineIdentity(of: review.root, type: S_IFDIR) == review.rootID,
-              policyState.baselineRootIDs[review.root.path] == review.rootID else {
+              let savedRootID = policyState.baselineRootIDs[review.root.path],
+              Self.baselineIdentityMatches(saved: savedRootID, current: review.rootID) else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
 
@@ -364,7 +367,8 @@ public actor SweepPlanner {
     ) throws -> FirstRunCensus {
         let root = url.resolvingSymlinksInPath()
         guard let rootID = Self.baselineIdentity(of: root, type: S_IFDIR),
-              policyState.baselineRootIDs[root.path] == rootID else {
+              let savedRootID = policyState.baselineRootIDs[root.path],
+              Self.baselineIdentityMatches(saved: savedRootID, current: rootID) else {
             throw CocoaError(.fileReadNoPermission)
         }
         var protected = Set(protectedPaths.map {
@@ -439,10 +443,25 @@ public actor SweepPlanner {
         return "\(fp.volumeID):\(fp.inode):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
     }
 
+    /// Matches a persisted `dev:ino:birthtimeSec:birthtimeNsec` identity against
+    /// a live one. macOS APFS reassigns `st_dev` dynamically across reboots, so
+    /// comparing `(ino, birthtimeSec, birthtimeNsec)` keeps auto-sorting alive
+    /// across restarts while still catching deleted/replaced folders or files.
+    static func baselineIdentityMatches(saved: String, current: String) -> Bool {
+        if saved == current { return true }
+        let savedParts = saved.split(separator: ":")
+        let currentParts = current.split(separator: ":")
+        guard savedParts.count == 4, currentParts.count == 4 else { return false }
+        return savedParts[1] == currentParts[1]
+            && savedParts[2] == currentParts[2]
+            && savedParts[3] == currentParts[3]
+    }
+
     private func isRootEnabled(_ url: URL) -> Bool {
         let root = url.resolvingSymlinksInPath()
         if let expected = policyState.baselineRootIDs[root.path] {
-            return Self.baselineIdentity(of: root, type: S_IFDIR) == expected
+            guard let current = Self.baselineIdentity(of: root, type: S_IFDIR) else { return false }
+            return Self.baselineIdentityMatches(saved: expected, current: current)
         }
         return policyState.hasCompletedFirstPreviewSweep && policyState.isRootApproved(root.path)
     }
@@ -451,7 +470,10 @@ public actor SweepPlanner {
         let root = fileURL.deletingLastPathComponent().resolvingSymlinksInPath()
         guard isRootEnabled(root), !policyState.baselinePaths.contains(Self.canonicalPath(fileURL)) else { return false }
         if let id = Self.baselineIdentity(of: fileURL, type: S_IFREG),
-           policyState.baselineFileIDs[root.path]?.contains(id) == true { return false }
+           let savedIDs = policyState.baselineFileIDs[root.path],
+           savedIDs.contains(where: { Self.baselineIdentityMatches(saved: $0, current: id) }) {
+            return false
+        }
         return true
     }
 
