@@ -301,4 +301,63 @@ final class FolderTidyTests: XCTestCase {
         let after = await sandbox.mover.isExistingFolderApproved(unapproved)
         XCTAssertTrue(after)
     }
+
+    func testMissingOthersNeverFallsBackToInstallersAndProtectsCanonicalFolders() async throws {
+        let sandbox = try await makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let fm = FileManager.default
+        // Reproduce live sort-policy.json shape where "Installers" is first and "Others" is absent.
+        let allowedWithoutOthers = ["Installers", "Documents", "Images", "Archives"]
+
+        // Canonical folders absent from allowedWithoutOthers must NEVER be moved.
+        for name in ["Others", "Video", "Music", "Audio", "Screenshots", "Code"] {
+            try fm.createDirectory(at: sandbox.downloads.appendingPathComponent(name, isDirectory: true), withIntermediateDirectories: true)
+        }
+
+        // Mixed/unmatched folder must fall back to "Others", NEVER "Installers".
+        let mixed = sandbox.downloads.appendingPathComponent("Misc Stuff", isDirectory: true)
+        try fm.createDirectory(at: mixed, withIntermediateDirectories: true)
+        try Data("bin".utf8).write(to: mixed.appendingPathComponent("unknown.xyz"))
+        try Data("audio".utf8).write(to: mixed.appendingPathComponent("track.flac"))
+
+        // Dump folder with audio/avif files unpacked must fall back to "Others", NEVER "Installers".
+        let inbox = sandbox.downloads.appendingPathComponent("00_Inbox", isDirectory: true)
+        try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        try Data("wav".utf8).write(to: inbox.appendingPathComponent("clip.wav"))
+        try Data("mp3".utf8).write(to: inbox.appendingPathComponent("song.mp3"))
+        try Data("avif".utf8).write(to: inbox.appendingPathComponent("photo.avif"))
+
+        var plan = FolderTidyPlanner.plan(in: sandbox.downloads, allowedFolders: allowedWithoutOthers)
+        let plannedNames = Set(plan.items.map(\.folderName))
+
+        for protected in ["Others", "Video", "Music", "Audio", "Screenshots", "Code", "Installers", "Documents", "Images", "Archives"] {
+            XCTAssertFalse(plannedNames.contains(protected), "\(protected) must never be scheduled to move")
+        }
+
+        let mixedItem = try XCTUnwrap(plan.items.first(where: { $0.folderName == "Misc Stuff" }))
+        XCTAssertEqual(mixedItem.suggestedDestinationFolder, "Others")
+
+        let inboxIndex = try XCTUnwrap(plan.items.firstIndex(where: { $0.folderName == "00_Inbox" }))
+        plan.items[inboxIndex].selectedAction = .unpackContents
+        // Exclude Misc Stuff so we specifically verify unpack destination routing.
+        if let mixedIdx = plan.items.firstIndex(where: { $0.folderName == "Misc Stuff" }) {
+            plan.items[mixedIdx].isIncluded = false
+        }
+
+        let result = await FolderTidyPlanner.apply(plan: plan, mover: sandbox.mover, journal: sandbox.journal)
+        XCTAssertTrue(result.failures.isEmpty)
+        XCTAssertEqual(result.unpackedFiles.count, 3)
+        for move in result.unpackedFiles {
+            XCTAssertNotEqual(
+                move.destinationURL.deletingLastPathComponent().lastPathComponent,
+                "Installers",
+                "Unpacked file \(move.sourceURL.lastPathComponent) must never fall back to Installers"
+            )
+            XCTAssertEqual(
+                move.destinationURL.deletingLastPathComponent().lastPathComponent,
+                "Others"
+            )
+        }
+    }
 }

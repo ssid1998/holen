@@ -745,6 +745,7 @@ public final class OrganizerModel {
               !current.items[idx].isActionLocked else { return }
         current.items[idx].isIncluded = value
         folderPlan = current
+        Task { await refreshUnapprovedFolderDestinations(for: current) }
     }
     public func setFolderAction(_ id: UUID, _ action: FolderTidyAction) {
         guard var current = folderPlan,
@@ -753,6 +754,18 @@ public final class OrganizerModel {
         current.items[idx].selectedAction = action
         current.items[idx].isIncluded = (action != .keepAtRoot)
         folderPlan = current
+        Task { await refreshUnapprovedFolderDestinations(for: current) }
+    }
+    private func refreshUnapprovedFolderDestinations(for current: FolderTidyPlan) async {
+        var unapproved: [URL] = []
+        for dest in current.existingDestinationDirectories() {
+            if !(await mover.isExistingFolderApproved(dest)) {
+                unapproved.append(dest)
+            }
+        }
+        if folderPlan == current {
+            unapprovedFolderDestinations = unapproved
+        }
     }
     public func apply(_ approvals: Set<URL>) async {
         guard historyRecovered else { message = "Resolve the interrupted file operation before continuing."; return }

@@ -90,6 +90,8 @@ public struct FolderTidyPlan: Sendable, Equatable {
                 for name in allowedFolders {
                     addIfExisting(rootURL.appendingPathComponent(name, isDirectory: true))
                 }
+                addIfExisting(rootURL.appendingPathComponent("Others", isDirectory: true))
+                addIfExisting(rootURL.appendingPathComponent("Other", isDirectory: true))
             case .keepAtRoot:
                 continue
             }
@@ -138,6 +140,20 @@ public enum FolderTidyPlanner {
         return false
     }
 
+    public static let protectedCanonicalFolderNames: Set<String> = Set(
+        (Layer1Configuration.tier1BaseFolderNames
+            + Layer1Configuration.tier1MediaFolderNames
+            + ["Others", "Other", "Screenshots", "Audio", "Code"])
+        .map { CategorySuggestions.normalizedKey($0) }
+    )
+
+    public static func isProtectedCanonicalFolderName(_ name: String) -> Bool {
+        if protectedCanonicalFolderNames.contains(CategorySuggestions.normalizedKey(name)) {
+            return true
+        }
+        return SidebarFolders.category(forFolderName: name) != nil
+    }
+
     public static func isDumpFolderName(_ name: String) -> Bool {
         let lower = name.lowercased()
         let stripped = lower.replacingOccurrences(of: #"^\d+[_\-\s]*"#, with: "", options: .regularExpression)
@@ -156,7 +172,6 @@ public enum FolderTidyPlanner {
         let canonicalRoot = root.standardizedFileURL.resolvingSymlinksInPath()
         let allowedKeys = Set(allowedFolders.map { CategorySuggestions.normalizedKey($0) })
         let fallbackFolder = preferredFolder(matching: ["Others", "Other"], in: allowedFolders)
-            ?? allowedFolders.first
             ?? "Others"
 
         let keys: [URLResourceKey] = [
@@ -200,8 +215,10 @@ public enum FolderTidyPlanner {
                 continue
             }
 
-            // Never sweep Holen's own canonical/approved top-level folders into themselves or each other.
-            if allowedKeys.contains(CategorySuggestions.normalizedKey(name)) {
+            // Never sweep Holen's own canonical/approved top-level folders into themselves or each other,
+            // even when a folder is absent from sort-policy.json's categoryTargets.
+            if allowedKeys.contains(CategorySuggestions.normalizedKey(name))
+                || Self.isProtectedCanonicalFolderName(name) {
                 continue
             }
 
@@ -385,7 +402,7 @@ public enum FolderTidyPlanner {
             return ([], [(item.folderName, "Folder changed or was replaced before unpack")], nil, "Folder changed before unpack")
         }
 
-        let fallback = preferredFolder(matching: ["Others", "Other"], in: allowedFolders) ?? allowedFolders.first ?? "Others"
+        let fallback = preferredFolder(matching: ["Others", "Other"], in: allowedFolders) ?? "Others"
         let children = (try? fileManager.contentsOfDirectory(at: item.sourceURL, includingPropertiesForKeys: nil, options: [])) ?? []
 
         for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
